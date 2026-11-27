@@ -984,7 +984,16 @@ def submit_terminal(terminal, admit, text, *, deadline=None, on_wait=None, claim
             def confirmed_draft(view):
                 return (not resuming or same_draft(view)) and menu_wait.ready(view)
             while time.monotonic()<end:
-                view=capture_input()
+                try:
+                    view=capture_input()
+                except RuntimeError as exc:
+                    # A deadline-bound read can finish just after the poll
+                    # deadline. If the last coherent draft had no verified
+                    # completion, keep that reason without sending a key.
+                    if (problem == 'completion-unverified' and time.monotonic() >= end
+                            and getattr(exc, 'code', None) == 'HERDR_OBSERVATION_TIMEOUT'):
+                        return defer('unknown', 'completion_unverified')
+                    raise
                 if not view or view.identity!=before.identity:return defer('unknown', 'pane_changed')
                 problem=completion_problem(view,text,operator=operator)
                 choice=(view.draft,view.selected_command) if confirmed_draft(view) or problem=='completion-mismatch' else None

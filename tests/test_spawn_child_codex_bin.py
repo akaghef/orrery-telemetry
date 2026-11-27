@@ -335,9 +335,9 @@ def test_the_probe_shell_has_the_guards_the_child_session_has(tmp_path):
     result = subprocess.run(["/bin/bash", "-c", script], env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
-    # The same guard values as the child's tmux session.
+    # The child gets the same guard values before its login shell starts.
     text = SPAWN.read_text(encoding="utf-8")
-    assert text.count('TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1"') == 2
+    assert text.count('HERDR_ENV_ARGS=(--env "CLAUDECODE=1" --env "AGENTSTACK_RESERVED_IDENTITY=1"') == 2
 
 
 @pytest.mark.parametrize("version, expected", [("0.158.0", "gpt-6-sol"), ("0.159.1", "gpt-6.1-sol")])

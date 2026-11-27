@@ -126,7 +126,7 @@ def test_server_substitution_is_reported_and_returned_name_is_authoritative():
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "MossyEagle"
     assert "changed requested identity 'Zesty-Einstein' to 'MossyEagle'" in result.stderr
-    assert "tmux session must use the server-returned name" in result.stderr
+    assert "Herdr binding must use the server-returned name" in result.stderr
 
 
 def test_delegate_skill_no_longer_tells_callers_to_hand_pick_a_name():

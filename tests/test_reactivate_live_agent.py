@@ -125,15 +125,16 @@ def test_reactivate_refuses_an_agent_with_no_live_session():
     """Resume is for sessions that ended. This is only for ones still running."""
     with tempfile.TemporaryDirectory() as directory:
         server = _load(_db_with(pathlib.Path(directory), retired=True))
-        result = server.do_reactivate(LIVE)   # no tmux session by that name
+        server._terminal_status = lambda _name: "absent"
+        result = server.do_reactivate(LIVE)
         assert result["ok"] is False
-        assert "no live tmux session" in result["error"]
+        assert "no live Herdr terminal" in result["error"]
 
 
-def test_reactivate_refuses_an_agent_that_is_not_retired(monkeypatch=None):
+def test_reactivate_refuses_an_agent_that_is_not_retired():
     with tempfile.TemporaryDirectory() as directory:
         server = _load(_db_with(pathlib.Path(directory), retired=False))
-        server._has_session = lambda _name: True
+        server._terminal_status = lambda _name: "live"
         result = server.do_reactivate(LIVE)
         assert result["ok"] is False
         assert "not retired" in result["error"]
@@ -142,7 +143,7 @@ def test_reactivate_refuses_an_agent_that_is_not_retired(monkeypatch=None):
 def test_reactivate_refuses_on_a_schema_that_cannot_retire():
     with tempfile.TemporaryDirectory() as directory:
         server = _load(_db_with(pathlib.Path(directory), retired=False, column=False))
-        server._has_session = lambda _name: True
+        server._terminal_status = lambda _name: "live"
         result = server.do_reactivate(LIVE)
         assert result["ok"] is False
         assert "no retired_at column" in result["error"]
@@ -159,7 +160,7 @@ def test_reactivate_unretires_through_the_mcp_tool():
     third-party mail UI); the published path is the `unretire_agent` tool."""
     with tempfile.TemporaryDirectory() as directory:
         server = _load(_db_with(pathlib.Path(directory), retired=True))
-        server._has_session = lambda _name: True
+        server._terminal_status = lambda _name: "live"
         calls = []
 
         def fake_mcp_call(method, args, timeout=15):
@@ -175,7 +176,7 @@ def test_reactivate_unretires_through_the_mcp_tool():
 def test_reactivate_reports_a_refused_unretire():
     with tempfile.TemporaryDirectory() as directory:
         server = _load(_db_with(pathlib.Path(directory), retired=True))
-        server._has_session = lambda _name: True
+        server._terminal_status = lambda _name: "live"
         server._mcp_call = lambda *_a, **_k: {"ok": False, "error": "HTTP Error 404"}
         result = server.do_reactivate(LIVE)
         assert result["ok"] is False
@@ -183,14 +184,13 @@ def test_reactivate_reports_a_refused_unretire():
 
 
 def test_kill_retires_through_the_mcp_tool():
-    """DECK's RETIRE went through the same missing web route: tmux was killed,
-    the roster never changed. It must use the `retire_agent` tool."""
+    """DECK's RETIRE must use the published `retire_agent` Mail tool."""
     with tempfile.TemporaryDirectory() as directory:
         server = _load(_db_with(pathlib.Path(directory), retired=False))
-        server.lookup_agent = lambda name, _rows=[{
+        server.terminal_sessions = lambda: {}
+        server.lookup_agent = lambda name, *, sessions: {
             "name": LIVE, "running": False, "attached": False, "category": "gone",
-        }]: next((r for r in _rows if r['name'] == name), None)
-        server._has_session = lambda _name: False
+        } if name == LIVE else None
         calls = []
 
         def fake_mcp_call(method, args, timeout=15):
@@ -207,10 +207,10 @@ def test_kill_retires_through_the_mcp_tool():
 def test_kill_reports_a_refused_retire_in_actions():
     with tempfile.TemporaryDirectory() as directory:
         server = _load(_db_with(pathlib.Path(directory), retired=False))
-        server.lookup_agent = lambda name, _rows=[{
+        server.terminal_sessions = lambda: {}
+        server.lookup_agent = lambda name, *, sessions: {
             "name": LIVE, "running": False, "attached": False, "category": "gone",
-        }]: next((r for r in _rows if r['name'] == name), None)
-        server._has_session = lambda _name: False
+        } if name == LIVE else None
         server._mcp_call = lambda *_a, **_k: {"ok": False, "error": "HTTP Error 404"}
         result = server.do_kill(LIVE, mode="retire")
         assert result["ok"] is True

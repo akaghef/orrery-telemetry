@@ -19,7 +19,7 @@ def test_foreground_resume_runs_cleanup_after_nonzero_native_exit(tmp_path):
     (hooks / 'harness_child.py').write_text('print(' + repr(command) + ')\n')
     binary = tmp_path / 'bin'
     binary.mkdir()
-    for name in ('tmux', 'security'):
+    for name in ('herdr', 'security'):
         file = binary / name
         file.write_text('#!/bin/sh\n' + shlex.join(['/usr/bin/touch', str(unwanted)]) + '\nexit 99\n')
         file.chmod(0o755)
@@ -37,4 +37,4 @@ def test_foreground_resume_runs_cleanup_after_nonzero_native_exit(tmp_path):
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 7, result.stderr
     assert cleaned.exists()
-    assert not unwanted.exists(), 'foreground resume must not create a tmux session or acquire credentials'
+    assert not unwanted.exists(), 'foreground resume must not create a Herdr terminal or acquire credentials'
