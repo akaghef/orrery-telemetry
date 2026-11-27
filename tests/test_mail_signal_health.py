@@ -1,106 +1,73 @@
-"""Reproduce #226 with an isolated HOME and a private tmux server."""
+"""Reproduce #226 with an isolated HOME and a private Herdr server."""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import threading
 import time
-import uuid
 import tempfile
-import socket as socket_module
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 from dashboard import server
 from _installed_client_payload import copy_client_library
-from _tmux_prompt_editor import editor_command, wait_for_prompt
+from _herdr_fixture import HerdrError, running_herdr, wait_until
+from test_mail_watcher_stale_signals import installed_watcher
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
 def retired_signals(tmp_path, monkeypatch):
-    home = tmp_path / 'home'
-    home.mkdir()
-    runtime = home / '.agentstack/runtime'
-    signals = home / '.agentstack/mail/signals'
-    agents = signals / 'projects/probe/agents'
-    retired = agents / 'RetiredRecipient'
-    retired.mkdir(parents=True)
-    tmux = shutil.which('tmux')
-    if tmux is None:
-        pytest.skip('tmux is required')
-    private_tmux = tempfile.TemporaryDirectory(prefix='r2mh-',dir='/private/tmp' if Path('/private/tmp').is_dir() else None)
-    monkeypatch.setenv('TMUX_TMPDIR',str(Path(private_tmux.name).resolve()))
-    monkeypatch.delenv('TMUX',raising=False)
-    monkeypatch.delenv('TMUX_PANE',raising=False)
-    commands = tmp_path / 'bin'
-    commands.mkdir()
-    wrapper = commands / 'tmux'
-    wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(tmux) + ' "$@"\n')
-    wrapper.chmod(0o755)
-    monkeypatch.setenv('HOME', str(home))
-    monkeypatch.setenv('PATH', str(commands) + ':' + os.environ['PATH'])
-    monkeypatch.setenv('AGENTSTACK_RUNTIME_DIR', str(runtime))
-    monkeypatch.setenv('AGENTSTACK_SIGNALS_DIR', str(signals))
-    monkeypatch.setenv('AGENTSTACK_PERSISTENT_DELIVER', str(tmp_path / 'no-headless-helper'))
-    source = (ROOT / 'hooks/watch_agent_mail_signals.sh').read_text()
-    # Execute the real delivery functions once; no service/lock or watch loop.
-    source = source[:source.index('if command -v fswatch &>/dev/null; then')]
-    source = source.replace('\nacquire_lock\n', '\n# fixture: no service lock\n')
-    install_root = home / '.agentstack'
-    copy_client_library(install_root)
-    runner = install_root / 'hooks/watch-once.sh'
-    runner.parent.mkdir(parents=True, exist_ok=True)
-    runner.write_text(source + '\nprocess_existing_signals\nwait\n')
-    def call(*args):
-        return subprocess.run([str(wrapper), *args], capture_output=True, text=True, timeout=10, check=True)
-    def write_signal(number, recipient=retired, old=False):
-        recipient.mkdir(parents=True, exist_ok=True)
-        path = recipient / f'{number}.signal'
-        path.write_text(json.dumps({'message': {'id': number, 'from': 'FixtureSender', 'subject': 'fixture'}}))
-        if old:
-            stamp = time.time() - 2 * 86400
-            os.utime(path, (stamp, stamp))
-        return path
-    try:
-        call('new-session', '-d', '-s', 'Control', 'sleep 300')
-        pane = call('new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'RetiredRecipient',
-                    editor_command(tmp_path/'watcher-submissions.jsonl')).stdout.strip()
-        wait_for_prompt([str(wrapper)], pane)
-        write_signal(1)
-        completed = subprocess.run(['/bin/bash', str(runner)], capture_output=True, text=True, timeout=45)
-        assert completed.returncode == 0, completed.stderr
-        state = json.loads((runtime / 'notify-state.json').read_text())
-        assert state['RetiredRecipient:1']['last_result'] == 'success'
-        assert not (retired / '1.signal').exists()
-        call('kill-session', '-t', '=RetiredRecipient')
+    home = tmp_path / "home"
+    editor = Path(__file__).with_name("_herdr_prompt_editor.py")
+    submitted = tmp_path / "watcher-submissions.jsonl"
+    with installed_watcher(home) as watcher:
+        runtime, agents = watcher.runtime, watcher.agents
+        signals = agents.parents[2]
+        retired = agents / "RetiredRecipient"
+
+        def write_signal(number, recipient=retired, old=False):
+            path = watcher.signal(recipient.name, number)
+            if old:
+                stamp = time.time() - 2 * 86400
+                os.utime(path, (stamp, stamp))
+            return path
+
+        target = watcher.launch("RetiredRecipient", editor, str(submitted))
+        wait_until(lambda: "❯" in watcher.client.read(target))
+        first = write_signal(1)
+        watcher.run()
+        assert watcher.state()["RetiredRecipient:1"]["last_result"] == "success"
+        assert not first.exists()
+        assert json.loads(submitted.read_text()).startswith("ORRERY Mail notification:")
+        watcher.client.close(target)
+        wait_until(lambda: watcher.bindings.status("RetiredRecipient") == "replaced")
         for number in range(2, 53):
             write_signal(number, old=True)
-        completed = subprocess.run(['/bin/bash', str(runner)], capture_output=True, text=True, timeout=60)
-        assert completed.returncode == 0, completed.stderr
-        state = json.loads((runtime / 'notify-state.json').read_text())
-        assert all(state[f'RetiredRecipient:{n}']['last_result'] == 'session_not_found' for n in range(2, 53))
-        assert not list(retired.glob('*.signal'))
-        # Inventory/doctor still diagnose leftovers from an older watcher.
+        watcher.run()
+        state = watcher.state()
+        assert all(state[f"RetiredRecipient:{n}"]["last_result"] == "session_not_found" for n in range(2, 53))
+        assert not list(retired.glob("*.signal"))
+
+        # Inventory and doctor also diagnose leftovers from an older watcher.
         for number in range(2, 53):
             write_signal(number, old=True)
-        assert len(list(retired.glob('*.signal'))) == 51
-        monkeypatch.setattr(server, '_signal_agent_dirs', lambda: [str(agents)])
-        monkeypatch.setattr(server, 'NOTIFY_STATE_FILE', str(runtime / 'notify-state.json'))
-        monkeypatch.setattr(server, 'RUNTIME_DIR', str(runtime))
-        monkeypatch.setattr(server, '_launchctl_job_running', lambda label: False)
-        monkeypatch.setattr(server, '_systemd_user_unit_running', lambda label: False)
-        monkeypatch.setattr(server, '_pidfile_process_running', lambda *a: (True, 1234))
-        monkeypatch.setattr(server, '_MAIL_HEALTH_CACHE', {'ts': 0., 'data': None})
+        assert len(list(retired.glob("*.signal"))) == 51
+        for name in ("HOME", "AGENTSTACK_RUNTIME_DIR", "AGENTSTACK_HERDR_SOCKET", "AGENTSTACK_HOME"):
+            monkeypatch.setenv(name, watcher.env[name])
+        monkeypatch.setattr(server, "_signal_agent_dirs", lambda: [str(agents)])
+        monkeypatch.setattr(server, "NOTIFY_STATE_FILE", str(runtime / "notify-state.json"))
+        monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+        monkeypatch.setattr(server, "_launchctl_job_running", lambda label: False)
+        monkeypatch.setattr(server, "_systemd_user_unit_running", lambda label: False)
+        monkeypatch.setattr(server, "_pidfile_process_running", lambda *a: (True, 1234))
+        monkeypatch.setattr(server, "_MAIL_HEALTH_CACHE", {"ts": 0., "data": None})
         yield home, runtime, signals, agents, write_signal
-    finally:
-        subprocess.run([str(wrapper), 'kill-server'], capture_output=True, timeout=10)
-        private_tmux.cleanup()
 
 
 def test_retired_signal_backlog_does_not_make_healthy_delivery_red(retired_signals):
@@ -248,24 +215,15 @@ def test_an_open_editor_blocks_mail_health_even_after_other_deliveries(tmp_path,
 @pytest.mark.parametrize('failure', ['timeout', 'missing-tool', 'permission'])
 def test_session_measurement_failures_are_not_absence(monkeypatch, failure):
     from dashboard import mail_signals
-    def fail(*args, **kwargs):
-        if failure == 'timeout':
-            raise subprocess.TimeoutExpired('tmux', 3)
-        if failure == 'missing-tool':
-            raise FileNotFoundError('tmux')
-        return subprocess.CompletedProcess(args[0], 1, '', 'permission denied')
-    # A tool failure is distinct from the positively absent default socket.
-    # Own a short-lived fixture socket; never borrow the runner's/live server.
-    with tempfile.TemporaryDirectory(prefix='r2mf-',dir='/private/tmp' if Path('/private/tmp').is_dir() else None) as name:
-        base=Path(name).resolve()
-        parent=base/('tmux-'+str(os.getuid()));parent.mkdir(mode=0o700)
-        with socket_module.socket(socket_module.AF_UNIX) as stream:
-            stream.bind(str(parent/'default'));(parent/'default').chmod(0o600)
-            monkeypatch.setenv('TMUX_TMPDIR',str(base))
-            monkeypatch.delenv('TMUX',raising=False)
-            monkeypatch.delenv('TMUX_PANE',raising=False)
-            monkeypatch.setattr(mail_signals.subprocess, 'run', fail)
-            assert mail_signals.session_names() is None
+    def fail():
+        if failure == "timeout":
+            raise HerdrError("HERDR_TRANSPORT_TIMEOUT")
+        if failure == "missing-tool":
+            raise FileNotFoundError("herdr")
+        raise PermissionError("selected Herdr socket denied")
+
+    monkeypatch.setattr(mail_signals.herdr_state, "client", lambda: SimpleNamespace(snapshot=fail))
+    assert mail_signals.session_names() is None
 
 
 def test_prune_is_opt_in_and_rechecks_sessions_and_signal_identity(tmp_path, monkeypatch):
@@ -334,24 +292,23 @@ def test_prune_cannot_follow_symlinked_signal_ancestors(tmp_path, monkeypatch):
         mail_signals.prune(tmp_path / 'alias', tmp_path / 'runtime', apply=True)
 
 
-@pytest.mark.parametrize('diagnostic', ['no server running on /tmp/fixture-socket', 'no sessions', 'error connecting to /tmp/fixture-socket (No such file or directory)'])
-def test_known_absent_server_means_no_sessions(monkeypatch, diagnostic):
+def test_known_absent_server_means_no_sessions(monkeypatch):
     from dashboard import mail_signals
-    # Exercise the shared consumer rather than duplicating its classification
-    # in an HTTP/dashboard double.
-    with tempfile.TemporaryDirectory(prefix='absent-health-', dir='/private/tmp' if Path('/private/tmp').is_dir() else None) as name:
-        base = Path(name).resolve()
-        parent = base / ('tmux-' + str(os.getuid()))
-        parent.mkdir(mode=0o700)
-        with socket_module.socket(socket_module.AF_UNIX) as stream:
-            stream.bind(str(parent / 'default'))
-            (parent / 'default').chmod(0o600)
-            monkeypatch.setenv('TMUX_TMPDIR', str(base))
-            monkeypatch.delenv('TMUX', raising=False)
-            monkeypatch.delenv('TMUX_PANE', raising=False)
-            monkeypatch.setattr(mail_signals.subprocess, 'run', lambda argv, **kw:
-                                subprocess.CompletedProcess(argv, 1, '', diagnostic))
-            assert mail_signals.session_names() == set()
+
+    with tempfile.TemporaryDirectory(prefix="absent-health-", dir="/tmp") as name:
+        path = Path(name).resolve()
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(path / "not-present.sock"))
+        monkeypatch.setenv("AGENTSTACK_RUNTIME_DIR", str(path / "rt"))
+        assert mail_signals.session_names() == set()
+
+
+def test_live_empty_herdr_server_means_no_sessions(monkeypatch):
+    from dashboard import mail_signals
+
+    with running_herdr() as (path, client):
+        monkeypatch.setenv("AGENTSTACK_RUNTIME_DIR", str(path / "rt"))
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(client.path))
+        assert mail_signals.session_names() == set()
 
 
 def test_legacy_signals_and_exact_session_names(tmp_path, monkeypatch):
@@ -382,11 +339,11 @@ def test_refresh_during_session_recheck_preserves_signal(tmp_path, monkeypatch):
         nonlocal calls
         calls += 1
         if calls == 2:
-            path.write_text('refreshed during tmux probe')
+            path.write_text('refreshed during Herdr probe')
         return set()
     monkeypatch.setattr(mail_signals, 'session_names', sessions)
     assert mail_signals.prune(signals, tmp_path / 'runtime', apply=True) == 0
-    assert path.read_text() == 'refreshed during tmux probe'
+    assert path.read_text() == 'refreshed during Herdr probe'
 
 
 def test_cleanup_cli_uses_installed_environment_and_defaults_to_preview(tmp_path):
@@ -395,6 +352,7 @@ def test_cleanup_cli_uses_installed_environment_and_defaults_to_preview(tmp_path
     helper = home / '.agentstack/dashboard/mail_signals.py'
     helper.parent.mkdir(parents=True)
     shutil.copyfile(ROOT / 'dashboard/mail_signals.py', helper)
+    shutil.copyfile(ROOT / 'dashboard/herdr_state.py', helper.with_name("herdr_state.py"))
     copy_client_library(home / '.agentstack')
     signals = home / 'configured-signals'
     folder = signals / 'projects/probe/agents/Absent'
@@ -403,20 +361,15 @@ def test_cleanup_cli_uses_installed_environment_and_defaults_to_preview(tmp_path
     path.write_text('{}')
     old = time.time() - 2 * 86400
     os.utime(path, (old, old))
-    commands = tmp_path / 'commands'
-    commands.mkdir()
-    tmux = commands / 'tmux'
-    tmux.write_text('#!/bin/sh\necho "no server running on fixture" >&2\nexit 1\n')
-    tmux.chmod(0o755)
-    private_tmux = home / 'private-tmux'; private_tmux.mkdir(mode=0o700)
-    env = {'HOME': str(home), 'PATH': str(commands) + ':' + os.environ['PATH'],
-           'TMUX_TMPDIR': str(private_tmux),
-           'AGENTSTACK_SIGNALS_DIR': '~/configured-signals', 'AGENTSTACK_RUNTIME_DIR': '~/runtime'}
-    preview = subprocess.run([sys.executable, str(helper)], env=env, capture_output=True, text=True, timeout=10)
-    assert preview.returncode == 0, preview.stderr
-    assert '1 signals eligible' in preview.stdout
-    assert path.exists()
-    applied = subprocess.run([sys.executable, str(helper), '--prune'], env=env, capture_output=True, text=True, timeout=10)
-    assert applied.returncode == 0, applied.stderr
-    assert '1 signals removed' in applied.stdout
-    assert not path.exists()
+    with tempfile.TemporaryDirectory(prefix="prune-health-", dir="/tmp") as name:
+        env = {"HOME": str(home), "PATH": os.environ["PATH"],
+               "AGENTSTACK_HERDR_SOCKET": str(Path(name).resolve() / "not-present.sock"),
+               "AGENTSTACK_SIGNALS_DIR": "~/configured-signals", "AGENTSTACK_RUNTIME_DIR": "~/runtime"}
+        preview = subprocess.run([sys.executable, str(helper)], env=env, capture_output=True, text=True, timeout=10)
+        assert preview.returncode == 0, preview.stderr
+        assert "1 signals eligible" in preview.stdout
+        assert path.exists()
+        applied = subprocess.run([sys.executable, str(helper), "--prune"], env=env, capture_output=True, text=True, timeout=10)
+        assert applied.returncode == 0, applied.stderr
+        assert "1 signals removed" in applied.stdout
+        assert not path.exists()

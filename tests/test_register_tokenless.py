@@ -5,7 +5,7 @@ Background
 ----------
 Reported 2026-08-16 against 0.9.0 by a tester running
 `AGENTSTACK_MAIL_HTTP_BEARER_MODE=disabled` (owner-token transport, no legacy
-HTTP bearer). Typing `cc` produced *nothing at all* — no Claude, no tmux
+HTTP bearer). Typing `cc` produced *nothing at all* — no Claude, no terminal
 session, no error — while `cx` still worked, because two separate defects sit
 on the no-token path in `bin/lib/agentstack-register.sh`:
 
@@ -40,6 +40,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import pytest
 
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
 _LIB = _ROOT / "bin" / "lib" / "agentstack-register.sh"
@@ -288,7 +290,7 @@ def _agent_start_env(root: pathlib.Path, bindir: pathlib.Path, workdir: pathlib.
     mail_env = root / "service.env"
     mail_env.write_text("AGENTSTACK_MAIL_HTTP_BEARER_MODE=disabled\n", encoding="utf-8")
     env = dict(os.environ)
-    for key in ("TMUX", "MCP_AGENT_MAIL_TOKEN"):
+    for key in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "MCP_AGENT_MAIL_TOKEN"):
         env.pop(key, None)
     env.update({
         "PATH": f"{bindir}:{os.environ['PATH']}",
@@ -301,7 +303,8 @@ def _agent_start_env(root: pathlib.Path, bindir: pathlib.Path, workdir: pathlib.
         "AGENTSTACK_MAIL_ENV": str(mail_env),
         "AGENTSTACK_PROJECT_KEY": str(workdir),
         "AGENTSTACK_CLAUDE_BIN": str(bindir / "claude"),
-        "AGENTSTACK_HOOKS_DIR": "",           # no mail-watcher tmux session
+        "AGENTSTACK_HOOKS_DIR": "",           # no watcher in this fixture
+        "AGENTSTACK_HERDR_SOCKET": str(root / "herdr.sock"),
         "AGENTSTACK_MANAGED_AGENTS_FILE": str(root / "managed.txt"),
         "CURL_STUB_LOG": str(log),
         "PBCOPY_STUB_LOG": str(root / "pbcopy.txt"),
@@ -310,94 +313,81 @@ def _agent_start_env(root: pathlib.Path, bindir: pathlib.Path, workdir: pathlib.
     return env
 
 
-def test_agent_start_registers_and_reaches_the_launch_stage():
-    """The reported symptom: `cc` exits before Claude or tmux exist, silently.
+def _herdr(env, *args, **kwargs):
+    binary = _AGENT_START.with_name("agentstack-herdr")
+    return subprocess.run([str(binary), *args], env=env, capture_output=True,
+                          text=True, timeout=20, **kwargs)
 
-    Asserting only "the launch line was printed" is too weak on its own — that
-    line is printed before the exec, so it survives a failed launch. Here the
-    registration must also have gone through the tokenless transport and the
-    server-returned name must be the one the session is launched under.
-    """
-    with tempfile.TemporaryDirectory() as td:
+
+def test_agent_start_registers_and_reaches_the_launch_stage():
+    """The reported symptom: cc exits before Claude or the terminal exists."""
+    assert shutil.which("herdr"), "tokenless launcher integration requires real Herdr"
+    with tempfile.TemporaryDirectory(prefix="ot-tokenless-", dir=pathlib.Path("/tmp").resolve()) as td:
         root = pathlib.Path(td)
         bindir = root / "bin"
         log = _stub_bin(bindir)
         workdir = root / "work"
         workdir.mkdir()
-        _write_exec(bindir / "claude", "#!/bin/bash\nprintf 'claude-stub\\n'\n")
+        marker = root / "started"
+        _write_exec(bindir / "claude", f"#!/bin/bash\nprintf '%s\\n' \"$AGENT_NAME\" > '{marker}'\nsleep 120\n")
         env = _agent_start_env(root, bindir, workdir, log)
-        env["TMUX_TMPDIR"] = str(root)        # isolate from the user's tmux server
-        env["SHELL"] = "/usr/bin/false"
-        r = subprocess.run(
-            [_BASH, str(_AGENT_START), str(workdir)],
-            capture_output=True, text=True, env=env,
-            stdin=subprocess.DEVNULL, timeout=120,
-        )
-        calls = _curl_calls(log)
-        copied = (root / "pbcopy.txt").exists()
-    combined = r.stdout + r.stderr
-    assert "unbound variable" not in combined, combined
-    assert "registration failed" not in combined, (
-        "the tokenless pre-registration did not succeed, so this test would not "
-        f"have covered the real launch path.\n{combined}"
-    )
-    registered = [c for c in calls if c["tool"] == "register_agent"]
-    assert registered, [c["tool"] for c in calls]
-    name = registered[-1]["args"].get("name")
-    assert name, registered[-1]
-    assert f"launching Claude agent in tmux session '{name}'" in combined, (
-        "agent-start did not reach the launch stage under the registered identity — "
-        f"this is the reported silent `cc` death.\n{combined}"
-    )
-    assert not copied, "agent-start wrote to the clipboard"
+        env["SHELL"] = "/bin/bash"
+        try:
+            result = subprocess.run(
+                [_BASH, str(_AGENT_START), str(workdir)],
+                capture_output=True, text=True, env=env,
+                stdin=subprocess.DEVNULL, timeout=120,
+            )
+            combined = result.stdout + result.stderr
+            assert result.returncode == 0, combined
+            assert "unbound variable" not in combined, combined
+            assert "registration failed" not in combined, combined
+            calls = _curl_calls(log)
+            registered = [call for call in calls if call["tool"] == "register_agent"]
+            assert registered, [call["tool"] for call in calls]
+            name = registered[-1]["args"].get("name")
+            assert name, registered[-1]
+            deadline = time.monotonic() + 15
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert marker.is_file(), combined
+            assert marker.read_text().strip() == name
+            assert not (root / "pbcopy.txt").exists(), "agent-start wrote to the clipboard"
+        finally:
+            _herdr(env, "stop-server")
 
 
-def test_agent_start_actually_execs_claude_inside_tmux():
-    """End-to-end: the launch line is not proof that anything started.
-
-    A real tmux on a private socket runs agent-start in-pane; the Claude stub
-    drops a marker file. Without this, the string assertion above passes even
-    when tmux fails with "open terminal failed: not a terminal".
-    """
-    tmux = shutil.which("tmux") or "/opt/homebrew/bin/tmux"
-    if not os.path.exists(tmux):
-        print("note: tmux not installed; end-to-end launch not covered here")
-        return
-    socket = "agentstack-tokenless-test"
-    with tempfile.TemporaryDirectory() as td:
+def test_agent_start_actually_execs_claude_inside_herdr():
+    """The existing-pane path runs Claude under the authenticated binding."""
+    assert shutil.which("herdr"), "tokenless in-pane launch requires real Herdr"
+    with tempfile.TemporaryDirectory(prefix="ot-tokenless-", dir=pathlib.Path("/tmp").resolve()) as td:
         root = pathlib.Path(td)
         bindir = root / "bin"
         log = _stub_bin(bindir)
         workdir = root / "work"
         workdir.mkdir()
         marker = root / "claude-ran"
-        _write_exec(
-            bindir / "claude",
-            f"#!/bin/bash\nprintf 'started\\n' > {marker}\nsleep 5\n",
-        )
+        _write_exec(bindir / "claude", f"#!/bin/bash\necho started > '{marker}'\nsleep 120\n")
         env = _agent_start_env(root, bindir, workdir, log)
-        env["TMUX_TMPDIR"] = str(root)
+        launch_env = {
+            k: v for k, v in env.items()
+            if k in {"PATH", "HOME", "CURL_STUB_LOG", "PBCOPY_STUB_LOG"} or k.startswith("AGENTSTACK_")
+        }
+        _herdr(env, "ensure", check=True)
         try:
-            subprocess.run(
-                [tmux, "-L", socket, "new-session", "-d", "-s", "probe",
-                 f"{_BASH} {_AGENT_START} {workdir}"],
-                capture_output=True, text=True, env=env, timeout=60,
-            )
-            deadline = time.time() + 30
-            while time.time() < deadline and not marker.exists():
-                time.sleep(0.5)
-            started = marker.exists()
-            pane = subprocess.run(
-                [tmux, "-L", socket, "list-sessions"],
-                capture_output=True, text=True, env=env, timeout=30,
-            ).stdout
+            launch = _herdr(env, "launch", "--name", "Tokenless probe", "--cwd", str(workdir),
+                            "--env-stdin", "--", _BASH, str(_AGENT_START), str(workdir),
+                            input=json.dumps(launch_env), check=True)
+            terminal = json.loads(launch.stdout)["terminal_id"]
+            deadline = time.monotonic() + 15
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not marker.exists():
+                pytest.fail(_herdr(env, "read", terminal).stdout)
+            assert "started" == marker.read_text().strip()
+            assert any(call["tool"] == "register_agent" for call in _curl_calls(log))
         finally:
-            subprocess.run([tmux, "-L", socket, "kill-server"],
-                           capture_output=True, text=True, env=env, timeout=30)
-    assert started, (
-        "agent-start never exec'd the Claude binary inside tmux on a tokenless "
-        f"transport.\ntmux sessions: {pane}"
-    )
+            _herdr(env, "stop-server", check=True)
 
 
 # --- the callers that must survive a `return 1` from the loader ---------------

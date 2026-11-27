@@ -77,6 +77,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.3.0"
+      - uses: ./.github/actions/build-herdr
       - run: python -m pip install pytest pytest-timeout pytest-asyncio -e ./packages/agentstack_mail pyyaml
       - name: Check references, generators, guards and offline balance
         env:
@@ -135,6 +136,7 @@ jobs:
           python-version: "3.12"
       - name: Install fswatch
         run: sudo apt-get update && sudo apt-get install -y fswatch
+      - uses: ./.github/actions/build-herdr
       - run: python -m pip install pytest pytest-timeout
       - name: Run watcher tests
         run: |
@@ -173,10 +175,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.3.0"
-      # tmux: agents run inside it and tests exercise the real binary.
+      - uses: ./.github/actions/build-herdr
       # uv: the installer provisions ORRERY Mail with it and fails preflight without it.
-      - name: Install tmux and uv
-        run: brew install tmux uv
+      - name: Install uv
+        run: brew install uv
       - name: Install test and package-build tools
         run: python3 -m pip install pytest pytest-timeout pytest-xdist build -e ./packages/agentstack_mail
       # `tests/` だけを指定していた間、integrations/codex_app/tests/ の 111 件は

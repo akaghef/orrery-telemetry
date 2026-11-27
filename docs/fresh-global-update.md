@@ -37,7 +37,7 @@ API34や文書更新だけを根拠に切り替えません。
 
 ## 0. 指揮を別の端末に渡す
 
-- **本人**　常駐 bot から切替を指揮している場合は、自分で別の端末を開き、Claude または Codex に引き継ぎます。この端末は停止対象の bot やサービスの tmux に置きません。
+- **本人**　常駐 bot から切替を指揮している場合は、自分で別の端末を開き、Claude または Codex に引き継ぎます。この端末は停止対象の bot やサービスと同じ端末に置かないでください。
 - **agent**　現行接続の確認結果、続ける仕事、停止・復旧の手順と停止判断を、鍵を含めず別端末へ渡します。指揮していた bot も停止時に Mail を失うので、以降の判断は別端末で行います。
 - **確かめ方**　別端末で引継ぎメモを開き、停止・復旧手順と次の操作が Mail の停止中にも分かることを確認します。
 - **戻し方**　引き継げなければ停止に入らず、旧運用で作業を続けます。
@@ -56,10 +56,14 @@ API34や文書更新だけを根拠に切り替えません。
 
 既存の New Agent を使うため、新側の既存clientを準備元として選び、I/Aとrootをreconnectで確認します。そのclientのprovider HOMEは既存setup／本人のCodex信頼承認で準備します。親付き起動では指定親自身の保護clientとprovider準備も必要です。browserの本文から資格やcontextを探しません。standalone=trueでは準備元への自動報告は付けず、親指定は一意な名前か明示I/Aであることを確認します。
 
-別の保守端末では、確認済みの `orrery_python`、`orrery_install`、`orrery_context`、`orrery_work_root` を再設定してください。最後の変数は許可する作業folderです。`orrery_socket` は本人／agentが既存tmux手順で用意し、所有者・0700親directory・正規pathを確認した私有serverのsocketです（長すぎるpathなら停止）。default/live socketへ代えません。`orrery_dashboard_port` は空きを確認した非live portです。値が未確定なら起動しません。
+別の保守端末で、確認済みの Python、Telemetry の導入先、client context、許可する作業 folder、空き dashboard port を設定します。`orrery_herdr` に [対応する Herdr 実行ファイル](runtime-herdr.md)、`orrery_socket` にこの Mail 環境専用の私有ディレクトリ内の短い絶対 socket path を指定します。
 
 ```sh
+env AGENTSTACK_HERDR_BIN="$orrery_herdr" \
+  "$orrery_python" "$orrery_install/bin/agentstack-herdr" --socket "$orrery_socket" ensure
+
 env AGENTSTACK_PYTHON="$orrery_python" AGENTSTACK_HOME="$orrery_install" \
+  AGENTSTACK_HERDR_BIN="$orrery_herdr" \
   AGENTSTACK_RUNTIME_MODE=fresh AGENTSTACK_CLIENT_CONFIG= AGENTSTACK_GLOBAL_SERVER_CONFIG= \
   AGENTSTACK_FRESH_CLIENT_CONTEXT="$orrery_context" \
   AGENTSTACK_FRESH_DASHBOARD_SOCKET="$orrery_socket" \
@@ -74,21 +78,21 @@ env AGENTSTACK_PYTHON="$orrery_python" AGENTSTACK_HOME="$orrery_install" \
 
 現段階では worktree、browser、独自base/tools、terminalを開く指定、role/group/emoji注釈、dry_runは未接続として拒否します。必要なfolder／provider設定はagentが既存手順で準備してください。通常のClaude/Codex/dsh/Hermes/Localのstandalone／親付き自動起動を手動子作成へ置き換える意味ではありません。rosterのnative receiptだけでは現在のOS生存を証明しません。Mail／graph／Terminalの接続・上限・拒否条件は[API契約](api.md)を確認してください。
 
-dashboardが応答してから、別の保守端末で同じ変数を再設定してCockpitを起動します。`orrery_instance`はhealthで確認した新I、`orrery_cockpit_root`は対応版checkout、`orrery_cockpit_python`はその公開依存を使える承認済みPython、`orrery_cockpit_port`は確認済みの空きport、`orrery_tmux`は確認済みの絶対binaryです。未確定なら起動しません。
+dashboardが応答してから、別の保守端末で同じ変数を再設定してCockpitを起動します。`orrery_instance`はhealthで確認した新I、`orrery_cockpit_root`は対応版checkout、`orrery_cockpit_python`はその公開依存を使える承認済みPython、`orrery_cockpit_port`は確認済みの空きport、`orrery_herdr`は確認済みの絶対binaryです。未確定なら起動しません。
 
 ```sh
 orrery_instance='<healthで確認したmail_instance_id>'
 orrery_cockpit_root='/absolute/path/to/matching/cockpit'
 orrery_cockpit_python='/absolute/path/to/approved/cockpit-python'
 orrery_cockpit_port='<confirmed-free-cockpit-port>'
-orrery_tmux='/absolute/path/to/tmux'
+orrery_herdr='/absolute/path/to/supported-herdr'
 env AGENTSTACK_RUNTIME_MODE=fresh AGENTSTACK_CLIENT_CONFIG= AGENTSTACK_GLOBAL_SERVER_CONFIG= \
   AGENTSTACK_HOME="$orrery_install" AGENTSTACK_PYTHON="$orrery_python" \
   AGENTSTACK_FRESH_CLIENT_CONTEXT="$orrery_context" \
   ORRERY_FRESH_MAIL_INSTANCE_ID="$orrery_instance" \
   ORRERY_DASHBOARD_URL="http://127.0.0.1:$orrery_dashboard_port" \
   "$orrery_cockpit_python" "$orrery_cockpit_root/bridge/orrery_backend.py" \
-    --host 127.0.0.1 --port "$orrery_cockpit_port" --tmux-bin "$orrery_tmux"
+    --host 127.0.0.1 --port "$orrery_cockpit_port" --herdr-bin "$orrery_herdr"
 ```
 
 これは明示backendの起動例です。準備済みcontextと私有socketを明示したinstallerは同じconfig/Iを保存・通常サービスへ渡し、再更新でも保持します。指定Pythonには対応Mail moduleが必要です。Cockpit scriptとFinderは共有loaderで保存設定を読み、同じI/context digest/epochのhealthを照合します。別配布先はCockpitの共有configへtelemetry_homeの絶対pathを指定します。Finderがshellのexportを自動継承するとは扱いません。同じbackendを二重起動しません。R4は[スマホ手順](https://github.com/gyroid-eth/orrery/blob/master/docs/mobile.md#スマホからpaneを確認して送る)の本人opt-inが別途必要です。
@@ -360,7 +364,7 @@ orrery_child_resource='/absolute/path/to/child-work-folder/target.py'
 
 task fileは事前に予約して作り、fresh Mailのprivate rootの外に置きます。本文は保存してnative providerへargvで渡し、shellのコードとして再評価しません。資格・bindingをtaskへ貼りません。準備コマンドの出力はtokenを含まないJSONで、子の名前とcontextを返します。旧 `--token-file-out` やproject指定はこのfresh入口では受けません。資源不要の場合だけ `--resources` の代わりに `--unsafe-no-resources` を明示します。`--prepare-only` をspawnへ付けると、準備・task固定・予約まででproviderは起動しません。
 
-通常spawnは既存tmux transportに新しい子sessionを自動作成します。親のtmux socketを使い、無指定なら既存の通常socketの規則だけを使います。serverが未準備なら `FRESH_CHILD_TMUX_PREPARE_REQUIRED` で止まり、本人が既存のtmux起動手順を確認します。別paneへの入力注入や新watcher／daemonはありません。初期応答の `accepted` はhandoffの記録で、`native_ready` とは別です。同じtask／slotで再送すると同じattemptの状態を返し、二重起動しません。結果不明時はtaskやreceiptを消して再試行せず、本人が実行状況を確認します。task変更や別の子との混在も拒否します。子は渡されたtaskに従い、同instanceの指定親IDへMailで報告します。
+通常の spawn は照合済みの専用 Herdr endpoint に子の端末を作ります。endpoint の準備不足や不整合は `FRESH_CHILD_TERMINAL_PREPARE_REQUIRED` で停止します。初期応答の `accepted` は handoff の記録です。起動は `native_ready` を確認します。同じ task と slot で再送すると既存 attempt を返します。結果が不明な場合は identity を保全して既存 attempt を調べます。
 
 ### Codex Desktop App（切替は未完）
 
@@ -394,7 +398,7 @@ unset AGENTSTACK_CLIENT_CONFIG AGENTSTACK_GLOBAL_SERVER_CONFIG
 
 cold wakeは既存のpolicy／resume方式を使い、観測済みStop後のwaiting／dormant rootだけを同じDesktop HOME／native sessionで再開します。SessionStartやworking中・停止subagentを並行resumeしません。Desktop HOMEの**本人が承認した既存 `hook-plan.json`／native trust／plugin payload**とbinary・cwd・plugin IDの一致が必要です。無ければ既存のCodex hook準備手順をその明示HOMEに対して本人の段まで進め、確認します。agentが承認receiptを作って埋めません。別端末でも確認済み `AGENTSTACK_CODEX_BINARY`／`AGENTSTACK_CODEX_APP_PLUGIN_ID` を設定します。`AGENTSTACK_CODEX_APP_COLD_WAKE=0` はwake停止で、通知／外部子の代替完了ではありません。終了code0は通知受渡しだけ、失敗／timeout／起動不明はpendingを保持します。不明なwakeは自動再起動せず、本人へ停止・調査を依頼します。
 
-Appから外部子を起動する場合、**本人が**先に専用tmux socketを準備します。新しい短い絶対private directoryで既存tmuxを起動し、`AGENTSTACK_CODEX_APP_CHILD_SOCKET` にその実socketを設定してからbridge／Desktopを起動します。起動後の設定変更は拒否されます。default socketや別paneを探しません。この手動準備は子の登録・task移送・自動起動を置き換えません。
+Codex App から外部の子を起動する場合は、本人が別の専用 Herdr API socket を用意し、bridge とアプリの起動前に `AGENTSTACK_CODEX_APP_CHILD_SOCKET` に設定します。保護された起動で記録済み endpoint を照合します。既存設定の path が Herdr で有効で、旧サーバーの停止を確認できれば同じ path を使えます。記録済みの接続先を変える場合は新しい設定を準備します。
 
 同じbootstrapで確認したsession／subagentを、通常の `agentstack-preregister-child` と `spawn_child.sh` の両方へ `--app-session-id`／subagentなら `--app-agent-id` として渡します。本人selector／資格は追加しません。以下は既存delegateと同じ自動子入口で、準備済みprovider／同意／trustが無ければ停止します。別端末では先の確認済み変数と明示App環境を再設定します。
 
@@ -444,17 +448,17 @@ modelのbound `reserve_files` に実対象の絶対pathを渡します。相対p
 
 APFSの日本語profileは [絶対予約の支持範囲](absolute-reservations.md) を参照してください。ASCIIとUnicode3.2で割当済みの指定CJK記号／ひらがな／カタカナ／漢字／全半角範囲に限り、濁点のNFC/NFDとASCII・全角Latinのcase別表記を同じ対象として比較します。NFKCによる幅の同一視はしません。accented Latin／Greek／新しい漢字／emoji等の範囲外や未知FSは拒否を保持し、globの探査先に範囲外名がある場合もunknownで止まることがあります。実Macの一時folderの受入と実vaultの切替確認を分け、現物の作業先を改名・ASCII folderへ移動・FS変換して回避しません。任意Unicode名／全FSの対応ではありません。
 
-Claudeは既存hookで、tmuxは既存watcherと起動時に固定したpaneで通知します。watcherを手で準備する場合も、別の保守端末で上記の変数を同じ確認済みの値へ再設定します。`AGENTSTACK_FRESH_CLIENT_CONTEXT`／`AGENTSTACK_CLIENT_CONFIG`／`AGENTSTACK_GLOBAL_SERVER_CONFIG` を選択していないことを確認し、実装済み入口 `AGENTSTACK_PYTHON="$orrery_python" "$orrery_install/bin/agentstack-runtime-client" watch-fresh --config "$orrery_config"` を使います。1回だけの確認では末尾へ `--once` を付けます。PATHや既定python3へ任せません。通常のforeground terminalにtmux配送先が自動生成されるわけではなく、通常installerは同configだけを渡すwatcherサービスを描画し、本人contextのkeyを除去します。Appやdashboardとの接続確認も限定fixtureであり、実App/providerの受入とは分けます。
+Claudeは既存hookで、Herdrの端末は既存watcherと起動時に固定したpaneで通知します。watcherを手で準備する場合も、別の保守端末で上記の変数を同じ確認済みの値へ再設定します。`AGENTSTACK_FRESH_CLIENT_CONTEXT`／`AGENTSTACK_CLIENT_CONFIG`／`AGENTSTACK_GLOBAL_SERVER_CONFIG` を選択していないことを確認し、実装済み入口 `AGENTSTACK_PYTHON="$orrery_python" "$orrery_install/bin/agentstack-runtime-client" watch-fresh --config "$orrery_config"` を使います。1回だけの確認では末尾へ `--once` を付けます。PATHや既定python3へ任せません。通常のforeground terminalにHerdr配送先が自動生成されるわけではなく、通常installerは同configだけを渡すwatcherサービスを描画し、本人contextのkeyを除去します。Appやdashboardとの接続確認も限定fixtureであり、実App/providerの受入とは分けます。
 
 freshのClaudeのSessionStart hookが通知を渡すのは、`source` が文字列 `startup` のときだけです。resume／clear／compact、未知・欠落・文字列以外の `source` では、本人・現在の起動・所有者の確認はこれまでどおり行いますが、通知の取得・出力・completionはせず、read／ACKも変えず、pendingのまま通常のwatcherへ残します。SessionStartの文脈への引渡しだけでは、nativeのターンが始まることを保証しないためです。PostToolUseでの受渡しは従来どおりです。watcherへ残しても起床の成功は保証しません。watcherは、固定したpane・プロセスの出生と祖先・画面の状態（待機中または作業中）・入力欄が空であることを含む既存の確認を満たしたときだけ配送し、承認画面・未知の状態・入力欄に文字がある場合などは見送ります。
 
-Codexの既知の空欄表示 `› Ask Codex to do anything` は空欄として扱います。利用者が同じ文 `Ask Codex to do anything` を入力している場合も空欄と区別できず、入力へ通知を追記して送信することがある既知の制限があります。未知のplaceholderは入力ありとして見送ります。Claudeの提案の薄い文字も、現在の色なしcaptureでは実入力と区別できないため入力ありとして見送る既知の制限があります。提案文の内容だけで空欄と推測しません。processの出生は記録・照合とも `LC_ALL=C` の `ps` で取得します。既存の別localeの出生記録が一致しなければ `FRESH_TMUX_TARGET_CHANGED` のまま止め、通常の終了を確認してから正規launcherで起動し直します。古い記録を書き換えたり、PIDだけで再接続したりしません。
+Codexの既知の空欄表示 `› Ask Codex to do anything` は空欄として扱います。利用者が同じ文 `Ask Codex to do anything` を入力している場合も空欄と区別できず、入力へ通知を追記して送信することがある既知の制限があります。未知のplaceholderは入力ありとして見送ります。Claudeの提案の薄い文字も、現在の色なしcaptureでは実入力と区別できないため入力ありとして見送る既知の制限があります。提案文の内容だけで空欄と推測しません。processの出生は記録・照合とも `LC_ALL=C` の `ps` で取得します。既存の別localeの出生記録が一致しなければ `FRESH_TERMINAL_TARGET_CHANGED` のまま止め、通常の終了を確認してから正規launcherで起動し直します。古い記録を書き換えたり、PIDだけで再接続したりしません。
 
 通知completionはstdout／paneへの受渡し処理の記録で、read／ACKやagentの理解・仕事完了ではありません。外部入力とDB更新を一度だけにする保証はなく、不明な結果では再通知の可能性があります。Codexの複数file patchは後のfileで拒否されても先行fileのleaseだけ延長される場合があります。編集は許可されませんが、patch全体で時刻が不変とは保証しません。ClaudeのMultiEdit／NotebookEditは現在拒否されます。
 
 ### 常駐 bot の起動と受入
 
-- **agent**　新 Mail と対応する watcher・画面が使え、同じ Telegram bot の旧 poller が終了していることを確認します。既存の常駐管理元の起動コマンドを、確認済みの配布版の `agentstack-persistent run --profile` と新 profile へ切り替えて起動します。試行では試験専用 tmux の前景 pane から起動し、試験 Mail の watcher を使います。Telegram の入力を頼む前に、Channels plugin の接続または Hermes の `telegram-ready` を今回の起動で確認します。
+- **agent**　新 Mail と対応する watcher・画面が使え、同じ Telegram bot の旧 poller が終了していることを確認します。既存の常駐管理元の起動コマンドを、確認済みの配布版の `agentstack-persistent run --profile` と新 profile へ切り替えて起動します。試行では試験専用 Herdr の前景 pane から起動し、試験 Mail の watcher を使います。Telegram の入力を頼む前に、Channels plugin の接続または Hermes の `telegram-ready` を今回の起動で確認します。
 - **本人**　対象の Telegram 会話に見分けられる短い通常メッセージを送り、同じ bot の返信を確認します。試行時は試験専用の会話を使います。
 - **agent**　bot の入力欄が空で待機している間に、新 Mail の別の登録から試験番号と返信先を含む Mail を 1 通送ります。通常の watcher が bot を起こし、同じ番号の返信が新 Mail に戻ることを確認します。対象 bot の Reader を開き、直前の Telegram 入力と返信が今回の会話に表示されることを本人と確認します。
 - **確かめ方**　各 bot の Telegram の 1 往復、Mail の 1 往復、Reader の表示を記録します。新 run の起動や poller の ready だけでは合格にしません。初回に三つを確認するのは、登録・起動の切替後も利用者が同じ経路で会話を続けて読めると確かめるためです。
@@ -485,7 +489,7 @@ Codexの既知の空欄表示 `› Ask Codex to do anything` は空欄として�
 
 fresh Codex CLI の lifecycle hook、予約 guard、鍵読取 guard と `session-hook` は、launcher が `AGENTSTACK_FRESH_PYTHON` に固定した絶対 interpreter を使います。login shell が旧 `AGENTSTACK_PYTHON` を上書きしても、その値や PATH の python3 へ切り替えません。固定値が欠落・空・相対 path・実行不能なら `FRESH_CODEX_PYTHON_UNAVAILABLE` で拒否します。CLI fresh の guard は interpreter/import 失敗でも拒否し、`FRESH_CODEX_GUARD_UNAVAILABLE` を出します。鍵読取 guard はその経路で旧 shell guard の通常コマンド許可 fallback に進みません。Desktop と Claude の既存経路は別です。この変更を含む plugin payload は更新後に人がもう一度 review・承認し、正規の plan／trust apply を済ませてから新しい native process で受け入れます。古い承認や診断用 payload の承認を流用しません。
 
-launcher は `AGENTSTACK_FRESH_WRAPPER_ROOT`／`AGENTSTACK_FRESH_RUNTIME_DIR`／`AGENTSTACK_FRESH_CODEX_HOME`／`AGENTSTACK_FRESH_CODEX_BIN` も固定します。CLI fresh の共通 payload `fresh-cli-env.sh` が login shell 初期化後に core／hooks／runtime／Codex home・binary／mode を復元します。pinの欠落・不正、contextとruntimeの不一致、共通payload欠落は `FRESH_CODEX_ENV_UNAVAILABLE` で拒否し、旧/global contextの混在も既存の拒否を保ちます。provider homeはlauncherが検証して選んだ共有先を使い、子contextから推測し直しません。OSのHOMEやlegacy設定ファイルは変更しません。通常のfresh child tmux入口も、shell初期化後に固定したprovider binary・Python・mode・contextを渡します。
+launcher は `AGENTSTACK_FRESH_WRAPPER_ROOT`／`AGENTSTACK_FRESH_RUNTIME_DIR`／`AGENTSTACK_FRESH_CODEX_HOME`／`AGENTSTACK_FRESH_CODEX_BIN` も固定します。CLI fresh の共通 payload `fresh-cli-env.sh` が login shell 初期化後に core／hooks／runtime／Codex home・binary／mode を復元します。pinの欠落・不正、contextとruntimeの不一致、共通payload欠落は `FRESH_CODEX_ENV_UNAVAILABLE` で拒否し、旧/global contextの混在も既存の拒否を保ちます。provider homeはlauncherが検証して選んだ共有先を使い、子contextから推測し直しません。OSのHOMEやlegacy設定ファイルは変更しません。通常のfresh child Herdr入口も、shell初期化後に固定したprovider binary・Python・mode・contextを渡します。
 
 実hookの自己確認は、承認済みpayloadと上で選んだPythonのまま、次の1回で行います。新しいCodexで本人確認の入力を1回送り、画面に `Hook failed` が出ないことを確認して通常の `/quit` で終了します。起動が成功した場合だけ、起動前の時刻マーカーより新しいsession記録の有無を表示します。context・receipt本文やenv・資格は表示せず、payloadや実行環境に診断コードを差し込みません。
 

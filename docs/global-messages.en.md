@@ -29,7 +29,7 @@ env AGENTSTACK_MAIL_AGENT_NAME_ENFORCEMENT_MODE=passthrough \
   --global-config "$fixture/s2b-candidates/one/candidate/server-config.json"
 ```
 
-Use a dedicated 0700 temporary fixture root, private HOME and TMUX_TMPDIR, and a free loopback port. Do not use a live DB as source. Existing schema2/3 roots without the required receipt fail with `CANDIDATE_SCHEMA_REQUIRES_REPREPARE` before any SQLite connection; their file inventory and bytes stay unchanged. Developers who created candidates with unreleased master APIs must also prepare a new workspace from synthetic source, rather than modify the old root. Startup requires the completed schema4 receipt and matching config. Resume interrupted preparation with the same plan/request ID.
+Use a dedicated 0700 temporary fixture root, a private HOME, and a free loopback port. Do not use a live DB as source. Existing schema2/3 roots without the required receipt fail with `CANDIDATE_SCHEMA_REQUIRES_REPREPARE` before any SQLite connection; their file inventory and bytes stay unchanged. Developers who created candidates with unreleased master APIs must also prepare a new workspace from synthetic source, rather than modify the old root. Startup requires the completed schema4 receipt and matching config. Resume interrupted preparation with the same plan/request ID.
 
 Create a **new client name** pinned to the new instance/candidate/epoch and current enrollment. Point `AGENTSTACK_CLIENT_CONFIG`, wrapper defaults, explicit hook configuration, and profile `client_config` at that same context. Never resend old pending work under a new binding. Follow the existing [old-root resolution and caller redirection procedure](global-server.en.md#when-schema2-is-refused). Actual S2b intent integration with client entrypoints belongs to 4b/4c.
 
@@ -74,7 +74,7 @@ Reply subjects trim the prefix, preserve an existing prefix case-insensitively, 
 
 ## Verify it yourself
 
-With a development venv, run serially, without `-n`. The fixture creates synthetic source, private HOME/TMUX_TMPDIR and a free port; it waits for actual HTTP health and the expected profile, not merely a socket file.
+With a development venv, run serially, without `-n`. The fixture creates synthetic source, a private HOME and a free port; it waits for actual HTTP health and the expected profile, not merely a socket file.
 
 ```sh
 PYTHONPATH=.:packages/agentstack_mail/src .venv/bin/python -m pytest -q \

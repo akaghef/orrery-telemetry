@@ -252,20 +252,18 @@ def child_context(root,session_id,agent_id=None,*,need_transport=False):
     app=AppContext()
     if app.root!=root:raise B1Error('FRESH_APP_SETTINGS_CHANGED')
     client=app.resolve(session_id,agent_id)
-    transport=None
-    if need_transport:
-        import runpy
-        value=app.settings['child_socket']
-        if not value:raise B1Error('FRESH_CHILD_TMUX_PREPARE_REQUIRED')
-        tmux=runpy.run_path(str(root/'bin/lib/runtime_tmux.py'))
-        try:
-            transport=tmux['Transport'](Path(value))
-            result=transport.command('display-message','-p','#{socket_path}|#{pid}')
-            fields=result.stdout.strip().rsplit('|',1)
-            if (result.returncode or len(fields)!=2 or fields[0]!=str(transport.path)
-                    or not fields[1].isdigit()):raise B1Error('FRESH_CHILD_TMUX_PREPARE_REQUIRED')
-            transport.server_pid=int(fields[1])
-        except tmux['TargetError']:raise B1Error('FRESH_CHILD_TMUX_PREPARE_REQUIRED') from None
+    if not need_transport:
+        return client, None
+
+    from agentstack_mail.fresh_delivery import terminal_client
+
+    endpoint = app.settings['child_socket']
+    if not endpoint:
+        raise B1Error('FRESH_CHILD_TERMINAL_PREPARE_REQUIRED')
+    try:
+        transport = terminal_client(root, Path(endpoint))
+    except (OSError, RuntimeError, ValueError):
+        raise B1Error('FRESH_CHILD_TERMINAL_PREPARE_REQUIRED') from None
     return client,transport
 
 

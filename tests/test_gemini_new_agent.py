@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import types
 
@@ -19,6 +20,8 @@ import dashboard.provider_server as server
 import dashboard.server as canonical_server
 import dashboard.service_runner as service_runner
 from hooks import child_tools
+from _installed_client_payload import copy_client_library
+from test_herdr_gemini_first_task import EDITOR
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -32,6 +35,7 @@ _REAL_POPEN = subprocess.Popen
 def _no_live_gemini_catalog(monkeypatch):
     # Existing launch tests use static fixtures, never the developer's live agy CLI.
     monkeypatch.setattr(gemini_runtime, "_discover_models", lambda: ())
+    monkeypatch.setattr(server, "HOOKS_DIR", str(ROOT / "hooks"))
 
 
 def _git(*args: str, cwd: pathlib.Path) -> str:
@@ -119,8 +123,6 @@ class _Launches:
         return Proc()
 
     def run(self, args, *a, **k):
-        if args and args[0] == "tmux":
-            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
         return _REAL_RUN(args, *a, **k)
 
     def mcp(self, method, args, timeout=15):
@@ -141,13 +143,14 @@ def gemini_env(monkeypatch, tmp_path):
     repo = _make_repo(tmp_path)
     hooks = tmp_path / "agentstack" / "hooks"
     adapter = _executable(hooks / "spawn_gemini_preregistered.sh", "#!/bin/bash\n")
+    for filename in ("child_tools.py", "child_resume.py", "screen_state.py"):
+        shutil.copy2(ROOT / "hooks" / filename, hooks / filename)
     home = tmp_path / "agentstack"
     for name in ("agentstack-gemini-child-mail", "agentstack-gemini-stream",
                  "agentstack-gemini-mcp"):
         _executable(home / "bin" / name, "#!/bin/sh\n")
     fake_bin = tmp_path / "fake-bin"
     _executable(fake_bin / "agy", "#!/bin/sh\n")
-    _executable(fake_bin / "tmux", "#!/bin/sh\n")
     claude_launcher = _executable(tmp_path / "spawn_child.sh", "#!/bin/bash\n")
     runtime = tmp_path / "runtime"
     runtime.mkdir()
@@ -165,6 +168,12 @@ def gemini_env(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "HERE", str(tmp_path))
     monkeypatch.setattr(server, "_project_key", lambda: "/project")
     monkeypatch.setattr(server, "_spawn_name_status", lambda _: "available")
+    def terminal_status(name, *, allow_finished=False):
+        if name in launches.registrations and any(name in args for args, _ in launches.launched):
+            return "live"
+        return "absent"
+
+    monkeypatch.setattr(server, "_terminal_status", terminal_status)
     monkeypatch.setattr(server, "_mcp_call", launches.mcp)
     monkeypatch.setattr(server.time, "sleep", lambda _: None)
     monkeypatch.setattr(server.subprocess, "Popen", launches.popen)
@@ -198,7 +207,7 @@ def test_gemini_dry_run_does_not_create_handoffs_or_launch(monkeypatch, gemini_e
     monkeypatch.setattr(server, "_runtime_agent_token", forbidden)
     monkeypatch.setattr(server, "_mcp_call", forbidden)
     def read_only_run(args, *a, **k):
-        if args and args[0] == "tmux":
+        if args and pathlib.Path(str(args[0])).name == "agentstack-herdr":
             forbidden(args)
         return _REAL_RUN(args, *a, **k)
 
@@ -467,7 +476,6 @@ def test_direct_gemini_delegation_passes_tools_to_the_interactive_adapter(tmp_pa
     home = tmp_path / "install"
     fake_bin = tmp_path / "bin"
     _executable(fake_bin / "agy", "#!/bin/sh\n")
-    _executable(fake_bin / "tmux", "#!/bin/sh\n")
     _executable(fake_bin / "uname", f"#!/bin/sh\nprintf '%s\\n' {kernel}\n")
     hooks = home / "hooks"
     hooks.mkdir(parents=True)
@@ -1559,7 +1567,6 @@ def _adapter_run(tmp_path: pathlib.Path, resources: str, block_reserve: bool = F
     _executable(home / "bin" / "agentstack-gemini-mcp", "#!/bin/sh\n")
     fake_bin = tmp_path / "fake-bin"
     _executable(fake_bin / "agy", "#!/bin/sh\n")
-    _executable(fake_bin / "tmux", "#!/bin/sh\n")
     _executable(fake_bin / "uname", "#!/bin/sh\nprintf 'FreeBSD\\n'\n")
     runtime = tmp_path / "runtime"
     runtime.mkdir()
@@ -1611,7 +1618,7 @@ def _mail_calls(run) -> list[str]:
 
 @pytest.mark.parametrize("isolation", [False, True])
 @pytest.mark.parametrize("kernel", ["Darwin", "Linux"])
-def test_standalone_bash_adapter_runs_without_parent_or_reservations(tmp_path, isolation, kernel):
+def test_standalone_bash_adapter_runs_without_parent_or_reservations(tmp_path, isolation, kernel, monkeypatch):
     selected = _make_repo(tmp_path) if isolation else tmp_path / "vault"
     selected.mkdir(exist_ok=True)
     home = tmp_path / "install"
@@ -1623,74 +1630,48 @@ def test_standalone_bash_adapter_runs_without_parent_or_reservations(tmp_path, i
     (home / "dashboard/agy_history.py").write_text(
         "GROUP='fixture-reader'\nHOOKS=('SessionStart',)\n"
         "if __name__=='__main__': print('fixture-launch')\n")
-    _executable(hooks / "cleanup-child-agent.sh", "#!/bin/sh\nexit 0\n")
+    diagnostic = tmp_path / "terminal.log"
+    _executable(hooks / "cleanup-child-agent.sh", '#!/bin/bash\n'
+                f'. {str(ROOT / "bin/lib/agentstack-launch.sh")!r}\n'
+                f'ags_bound_terminal read "$1" --source recent --lines 32 >{str(diagnostic)!r} 2>&1 || true\n')
     for helper in ("agentstack-gemini-child-mail", "agentstack-gemini-stream", "agentstack-gemini-mcp"):
         _executable(home / "bin" / helper, "#!/bin/sh\nexit 99\n")
     fake_bin = tmp_path / "commands"
     _executable(fake_bin / "uname", f"#!/bin/sh\nprintf '%s\\n' {kernel}\n")
     capture = tmp_path / "launch.json"
-    _executable(fake_bin / "agy", f"#!{sys.executable}\n" + """
-import json, os, sys, time
-from pathlib import Path
+    recorder = f"""
 args = sys.argv[1:]
 added = Path(args[args.index("--add-dir") + 1])
 assert (added / ".agents/hooks.json").is_file()
 assert (added / ".agents/mcp_config.json").is_file()
-Path(os.environ["FIXTURE_CAPTURE"]).write_text(json.dumps(
-    {"cwd": os.getcwd(), "args": args, "parent": os.getenv("PARENT_AGENT"),
-     "node": os.getenv("AGENTSTACK_DSH_NODE")}))
-capture = Path(os.environ["FIXTURE_CAPTURE"])
-submitted = capture.with_suffix(".trigger")
-until = time.monotonic() + 8
-while not submitted.is_file() and time.monotonic() < until:
-    time.sleep(.05)
-assert submitted.read_text() == os.environ["AGENTSTACK_AGY_FIRST_TASK_TRIGGER"]
-staging = Path(os.environ["AGENTSTACK_AGY_FIRST_TASK_DIR"])
-capture.with_suffix(".task").write_text((staging / "payload").read_text())
-(staging / "acknowledged").touch()
-time.sleep(.3)
-""")
-    _executable(fake_bin / "tmux", f"#!{sys.executable}\n" + """
-import json, os, subprocess, sys
-from pathlib import Path
-args = sys.argv[1:]
-identity = "FixtureAgy|$1|1000|123"
-capture = Path(os.environ["FIXTURE_CAPTURE"])
-opened = capture.with_suffix(".menu")
-if args[0] == "display-message":
-    print(identity)
-elif args[0] == "capture-pane":
-    if opened.exists():
-        print("MCP Servers\\n✓ orrery-mail  Tools: send_message\\nKeyboard: ↑/↓ Navigate  enter Actions  esc Exit")
-    else:
-        print("? for shortcuts   Gemini Fixture · low")
-elif args[0] == "submit-input":
-    content = Path(args[2]).read_text()
-    if content == "/mcp":
-        opened.touch()
-    else:
-        assert not opened.exists()
-        capture.with_suffix(".trigger").write_text(content)
-elif args[0] == "send-keys":
-    assert args[-1] == "Escape"
-    opened.unlink()
-elif args[0] == "new-session":
-    workdir = args[args.index("-c") + 1]
-    runner = args.index("/bin/bash")
-    assert args[runner-2:runner] == ["-e", "AGENTSTACK_GEMINI_INTERACTIVE=1"]
-    env = {**os.environ, "TMUX_PANE": "%1"}
-    env.pop("AGENTSTACK_DSH_NODE", None)
-    result = subprocess.run(args[runner:], cwd=workdir, env=env)
-    assert result.returncode == 0
-    status = Path(os.environ["AGENTSTACK_RUNTIME_DIR"]) / "child-agents/FixtureAgy.agy-status.json"
-    status.write_text(json.dumps({"tmux": identity, "activity": "wait"}))
-    status.chmod(0o600)
-else:
-    sys.exit(1)
-""")
-    consumer = home / "bin/lib/runtime_tmux_consumer.py"
-    consumer.parent.mkdir()
-    shutil.copy2(fake_bin / "tmux", consumer)
+capture = Path({str(capture)!r})
+capture.write_text(json.dumps({{"cwd": os.getcwd(), "args": args,
+    "parent": os.getenv("PARENT_AGENT"),
+    "node": os.getenv("AGENTSTACK_DSH_NODE")}}))
+output = capture.with_suffix(".events.jsonl")
+"""
+    finish = """
+            capture.with_suffix(".task").write_text((startup / "payload").read_text())
+            state = Path(os.environ["AGENTSTACK_RUNTIME_DIR"]) / "child-agents/FixtureAgy.agy-status.json"
+            descriptor = os.open(state, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, "w") as stream:
+                json.dump({"terminal": os.environ["AGENTSTACK_GEMINI_TERMINAL_IDENTITY"],
+                           "activity": "wait"}, stream)
+            (startup / "acknowledged").touch()
+            deadline = time.monotonic() + 60
+            while not capture.with_suffix(".adapter-returned").is_file():
+                if time.monotonic() >= deadline:
+                    raise AssertionError("adapter did not confirm the guarded task")
+                time.sleep(0.05)
+            raise SystemExit(0)
+"""
+    editor = EDITOR.replace("output = Path(sys.argv[1])", recorder)
+    begin = editor.index('            (startup / "acknowledged").touch()')
+    end = editor.index('        else:\n            raise AssertionError("unexpected submission")', begin)
+    editor = editor[:begin] + finish.lstrip("\n") + editor[end:]
+    _executable(fake_bin / "agy", f"#!{sys.executable}\n" + editor)
+    copy_client_library(home)
+    shutil.copy2(ROOT / "bin/agentstack-herdr", home / "bin/agentstack-herdr")
     runtime = tmp_path / "runtime"
     runtime.mkdir(mode=0o700)
     token = tmp_path / "handoff.token"
@@ -1702,19 +1683,33 @@ else:
     binding.chmod(0o600)
     task = tmp_path / "task.txt"
     task.write_text("One canonical task.")
-    result = _REAL_RUN(
-        ["/bin/bash", str(ADAPTER), "--pre-registered", "FixtureAgy", "--child-token-file", str(token),
-         "--standalone", *(["--worktree"] if isolation else []), "--model", "gemini-fixture",
-         "preview", str(selected)],
-        env={**os.environ, "HOME":str(tmp_path), "PATH":f"{fake_bin}:{os.environ['PATH']}",
-             "PARENT_AGENT":"Unrelated", "AGENTSTACK_HOME":str(home), "AGENTSTACK_HOOKS_DIR":str(hooks),
-             "AGENTSTACK_LABEL_PREFIX":"org.agentstack.test.gemini-adapter",
-             "AGENTSTACK_PYTHON":sys.executable, "AGENTSTACK_RUNTIME_DIR":str(runtime),
-             "AGENTSTACK_DSH_NODE":str(tmp_path / "local node/bin/node"),
-             "AGENTSTACK_WORKTREE_ROOT":str(tmp_path / "worktrees"), "AGENTSTACK_PROJECT_KEY":"/fixture",
-             "AGENTSTACK_GEMINI_TASK_FILE":str(task), "FIXTURE_CAPTURE":str(capture)},
-        capture_output=True, text=True, timeout=30,
-    )
+    with tempfile.TemporaryDirectory(prefix="ot-agy-", dir=pathlib.Path("/tmp").resolve()) as isolated:
+        socket = pathlib.Path(isolated) / "herdr.sock"
+        try:
+            result = _REAL_RUN(
+                ["/bin/bash", str(ADAPTER), "--pre-registered", "FixtureAgy", "--child-token-file", str(token),
+                 "--standalone", *(["--worktree"] if isolation else []), "--model", "gemini-fixture",
+                 "preview", str(selected)],
+                env={**os.environ, "HOME":str(tmp_path), "PATH":f"{fake_bin}:{os.environ['PATH']}",
+                     "AGENTSTACK_HERDR_SOCKET": str(socket), "PARENT_AGENT":"Unrelated", "AGENTSTACK_HOME":str(home), "AGENTSTACK_HOOKS_DIR":str(hooks),
+                     "AGENTSTACK_LABEL_PREFIX":"org.agentstack.test.gemini-adapter",
+                     "AGENTSTACK_PYTHON":sys.executable, "AGENTSTACK_RUNTIME_DIR":str(runtime),
+                     "AGENTSTACK_DSH_NODE":str(tmp_path / "local node/bin/node"),
+                     "AGENTSTACK_WORKTREE_ROOT":str(tmp_path / "worktrees"), "AGENTSTACK_PROJECT_KEY":"/fixture",
+                     "AGENTSTACK_GEMINI_TASK_FILE":str(task), "FIXTURE_CAPTURE":str(capture)},
+                capture_output=True, text=True, timeout=60,
+            )
+            assert result.returncode == 0, (result.stderr,
+                diagnostic.read_text() if diagnostic.is_file() else "",
+                capture.with_suffix(".events.jsonl").is_file())
+            capture.with_suffix(".adapter-returned").touch()
+            deadline = time.monotonic() + 8
+            while list((runtime / "child-agents").glob("*.agy-config")) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        finally:
+            if socket.exists():
+                _REAL_RUN([sys.executable, str(ROOT / "bin/agentstack-herdr"), "--socket", str(socket),
+                           "stop-server"], capture_output=True, timeout=10, check=True)
     assert result.returncode == 0, result.stderr
     observed = json.loads(capture.read_text())
     launched_folder = tmp_path / "worktrees/FixtureAgy" if isolation else selected
@@ -1728,10 +1723,6 @@ else:
     assert not any((directory / ".agents").exists() for directory in (selected, launched_folder))
     assert not list((runtime / "child-agents").glob("*.agy-config"))
     assert not token.exists() and not binding.exists() and not task.exists()
-
-
-def test_adapter_rejects_absolute_resource_before_worktree(tmp_path):
-    run = _adapter_run(tmp_path, "src/**,/etc/**")
 
 
 @pytest.mark.parametrize("effort", ["medium", "xhigh"])

@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
 """The Mail watcher must run as a service, not only as an agent-start side effect.
 
-hooks/watch_agent_mail_signals.sh is what turns a Mail signal file into a tmux
-prompt injection. Until 2026-09-07 the only things that started it were
-`bin/agent-start` and the Codex bootstrap (a detached tmux session), so a host
-whose agents were all spawned from the dashboard delivered nothing: on WSL2,
-after `wsl --shutdown`, the dashboard reported watcher_running=false with six
-signals stuck while two live agents waited for mail that never came.
-
-These assert that the installer registers a KeepAlive / Restart=always unit
-for the watcher on both platforms, that a failed registration cleans up, that
-the manifest records the unit for uninstall.sh, and that agent-start's tmux
-fallback stands down when a watcher already holds the single-instance lock.
+The watcher submits terminal notifications for running agents. It must stay
+available when agents are launched exclusively from the dashboard or when the
+host restarts. The installer supervises it on macOS and Linux. Standalone
+launches may start the same watcher as a process, using its existing PID lock.
 """
 from __future__ import annotations
 
@@ -23,6 +16,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 INSTALLER = ROOT / "scripts" / "install.sh"
@@ -52,11 +46,6 @@ def _run_enable(
     hooks.mkdir(parents=True)
     (hooks / "watch_agent_mail_signals.sh").write_text("#!/bin/bash\n", encoding="utf-8")
     fake, log = helpers._fake_manager_bin(tmp, platform, fail=fail)
-    # No tmux session to retire; has-session must fail, everything else logs.
-    helpers._write_command(
-        fake, "tmux",
-        f'#!/bin/sh\nprintf "tmux %s\\n" "$*" >> {log}\n[ "$1" = has-session ] && exit 1\nexit 0\n',
-    )
     # Never the real, machine-wide /tmp default: migrate_legacy_mail_watcher_lock
     # reads AGENTSTACK_TEST_LEGACY_MAIL_WATCHER_LOCK_DIR instead when set, so
     # tests can exercise it (live/stale/foreign) without touching a real path.
@@ -68,6 +57,7 @@ def _run_enable(
         "DRY_RUN=false\n"
         f"HOME='{home}'\n"
         f"BIN_DIR='{home}/.agentstack/bin'\n"
+        f"INSTALL_DIR='{home}/.agentstack'\n"
         f"HOOKS_DIR='{hooks}'\n"
         f"RUNTIME_DIR='{home}/.agentstack/runtime'\n"
         f"MAIL_HOME='{home}/.agentstack/mail'\n"
@@ -84,7 +74,6 @@ def _run_enable(
         f"eval \"$(sed -n '/^mail_watcher_environment()/,/^}} # end mail_watcher_environment/p' {INSTALLER})\"\n"
         f"eval \"$(sed -n '/^render_mail_watcher_unit()/,/^}} # end render_mail_watcher_unit/p' {INSTALLER})\"\n"
         f"eval \"$(sed -n '/^migrate_legacy_mail_watcher_lock()/,/^}} # end migrate_legacy_mail_watcher_lock/p' {INSTALLER})\"\n"
-        f"eval \"$(sed -n '/^stop_tmux_mail_watcher()/,/^}} # end stop_tmux_mail_watcher/p' {INSTALLER})\"\n"
         f"eval \"$(sed -n '/^wait_for_launchd_unload()/,/^}} # end wait_for_launchd_unload/p' {INSTALLER})\"\n"
         f"eval \"$(sed -n '/^enable_mail_watcher()/,/^}} # end enable_mail_watcher/p' {INSTALLER})\"\n"
         "enable_mail_watcher\n"
@@ -183,10 +172,6 @@ def test_enable_leaves_a_legacy_lock_owned_by_someone_else_alone():
         hooks.mkdir(parents=True)
         (hooks / "watch_agent_mail_signals.sh").write_text("#!/bin/bash\n", encoding="utf-8")
         fake, log = helpers._fake_manager_bin(tmp, "Darwin")
-        helpers._write_command(
-            fake, "tmux",
-            f'#!/bin/sh\nprintf "tmux %s\\n" "$*" >> {log}\n[ "$1" = has-session ] && exit 1\nexit 0\n',
-        )
         script = tmp / "enable.sh"
         script.write_text(
             "set -euo pipefail\n"
@@ -194,6 +179,7 @@ def test_enable_leaves_a_legacy_lock_owned_by_someone_else_alone():
             "DRY_RUN=false\n"
             f"HOME='{home}'\n"
             f"BIN_DIR='{home}/.agentstack/bin'\n"
+            f"INSTALL_DIR='{home}/.agentstack'\n"
             f"HOOKS_DIR='{hooks}'\n"
             f"RUNTIME_DIR='{home}/.agentstack/runtime'\n"
             f"MAIL_HOME='{home}/.agentstack/mail'\n"
@@ -210,7 +196,6 @@ def test_enable_leaves_a_legacy_lock_owned_by_someone_else_alone():
             f"eval \"$(sed -n '/^mail_watcher_environment()/,/^}} # end mail_watcher_environment/p' {INSTALLER})\"\n"
             f"eval \"$(sed -n '/^render_mail_watcher_unit()/,/^}} # end render_mail_watcher_unit/p' {INSTALLER})\"\n"
             f"eval \"$(sed -n '/^migrate_legacy_mail_watcher_lock()/,/^}} # end migrate_legacy_mail_watcher_lock/p' {INSTALLER})\"\n"
-            f"eval \"$(sed -n '/^stop_tmux_mail_watcher()/,/^}} # end stop_tmux_mail_watcher/p' {INSTALLER})\"\n"
             f"eval \"$(sed -n '/^wait_for_launchd_unload()/,/^}} # end wait_for_launchd_unload/p' {INSTALLER})\"\n"
             f"eval \"$(sed -n '/^enable_mail_watcher()/,/^}} # end enable_mail_watcher/p' {INSTALLER})\"\n"
             "enable_mail_watcher\n"
@@ -253,19 +238,12 @@ def test_installer_registers_the_watcher_after_mail_and_records_it():
     assert re.search(r'"kind": "systemd-user", "unit": f"\{mail_watcher_label\}\.service"', text)
 
 
-def _run_tmux_fallback(tmp: pathlib.Path, pid: int) -> str:
-    fake = tmp / "fake-bin"
-    fake.mkdir()
-    log = tmp / "tmux.log"
-    tmux = fake / "tmux"
-    tmux.write_text(
-        f'#!/bin/sh\nprintf "tmux %s\\n" "$*" >> {log}\n[ "$1" = has-session ] && exit 1\nexit 0\n',
-        encoding="utf-8",
-    )
-    tmux.chmod(0o755)
+def _run_standalone_watcher(tmp: pathlib.Path, pid: int, *, expect_start: bool) -> str:
+    runtime = tmp / "runtime"
+    log = runtime / "logs/mail-watcher.log"
     hooks = tmp / "hooks"
     hooks.mkdir()
-    (hooks / "watch_agent_mail_signals.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (hooks / "watch_agent_mail_signals.sh").write_text("#!/bin/bash\nprintf 'watcher started\\n'\n", encoding="utf-8")
     lock = tmp / "lock"
     lock.mkdir()
     (lock / "watcher.pid").write_text(f"{pid}\n", encoding="utf-8")
@@ -273,28 +251,29 @@ def _run_tmux_fallback(tmp: pathlib.Path, pid: int) -> str:
     script.write_text(
         "set -euo pipefail\n"
         f"export AGENTSTACK_MAIL_WATCHER_PIDFILE='{lock}/watcher.pid'\n"
+        f"export AGENTSTACK_RUNTIME_DIR='{runtime}'\n"
         f"eval \"$(sed -n '/^ags_start_mail_watcher()/,/^}}/p' {REGISTER_LIB})\"\n"
-        f"ags_start_mail_watcher '{tmux}' '{hooks}'\n",
+        f"ags_start_mail_watcher '{hooks}'\n",
         encoding="utf-8",
     )
-    r = subprocess.run(["/bin/bash", str(script)], capture_output=True, text=True, timeout=60)
-    assert r.returncode == 0, r.stdout + r.stderr
+    result = subprocess.run(["/bin/bash", str(script)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    deadline = time.monotonic() + 5
+    while expect_start and (not log.exists() or not log.read_text(encoding="utf-8")):
+        assert time.monotonic() < deadline
+        time.sleep(.02)
     return log.read_text(encoding="utf-8") if log.exists() else ""
 
 
 def test_agent_start_does_not_start_a_second_watcher_when_one_holds_the_lock():
     with tempfile.TemporaryDirectory() as td:
-        calls = _run_tmux_fallback(pathlib.Path(td), os.getpid())
-    assert "new-session" not in calls, (
-        "a service-managed watcher holds the lock; a tmux copy would only exit as a duplicate\n" + calls
-    )
+        assert _run_standalone_watcher(pathlib.Path(td), os.getpid(), expect_start=False) == ""
 
 
 def test_agent_start_still_starts_the_fallback_when_the_lock_is_stale():
     with tempfile.TemporaryDirectory() as td:
-        # A pid that cannot be alive on this host: beyond the kernel's range.
-        calls = _run_tmux_fallback(pathlib.Path(td), 2**31 - 2)
-    assert "new-session -d -s mail-watcher" in calls, calls
+        calls = _run_standalone_watcher(pathlib.Path(td), 2**31 - 2, expect_start=True)
+        assert calls == "watcher started\n"
 
 
 def _load_server():
@@ -417,7 +396,7 @@ def test_watcher_takes_over_a_stale_lock_that_still_holds_a_heartbeat():
     # replaced the process) leaves heartbeat + pidfile inside the lock dir.
     # 2026-09-11: takeover did `rmdir || true` then `mkdir`, so the non-empty dir
     # made every restart exit 1 and launchd relaunched it every 5 s for 32 hours.
-    # Mail kept landing in inboxes; nothing was injected into any tmux session.
+    # Mail kept landing in inboxes; nothing was injected into any terminal.
     with tempfile.TemporaryDirectory() as td:
         lock = pathlib.Path(td) / "lock"
         lock.mkdir()

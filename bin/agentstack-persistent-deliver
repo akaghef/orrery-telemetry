@@ -2,7 +2,7 @@
 """Deliver one Mail wake to a running persistent headless bridge.
 
 Exit 10 means the manifest is absent or confirms a running interactive runtime,
-so the ordinary tmux delivery path may be considered. Exit 20 means the manifest
+so the ordinary Herdr delivery path may be considered. Exit 20 means the manifest
 is invalid or headless delivery failed; callers must retain the Mail signal for retry.
 """
 

@@ -3,6 +3,7 @@
 # Decide explicit global context before loading any legacy environment/state.
 _ags_global_loader="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin/lib" && pwd)/global-client-loader.sh"
 . "$_ags_global_loader" || exit 2
+. "$(dirname "$_ags_global_loader")/agentstack-launch.sh" || exit 2
 if declare -F ags_client_entry >/dev/null; then
   if ags_client_entry spawn-child "$@"; then exit 0; else _ags_global_rc=$?; fi
   if [[ "$_ags_global_rc" != 125 ]]; then
@@ -103,7 +104,6 @@ if [[ ${#GEMINI_TOOLS[@]} -gt 0 ]]; then
   "$PYTHON_BIN" "$HOOKS_DIR/child_tools.py" parse --provider gemini "${GEMINI_TOOLS[@]}" >/dev/null || exit 2
 fi
 
-command -v tmux >/dev/null 2>&1 || { echo "$PROG: tmux not found" >&2; exit 1; }
 command -v "$GEMINI_BIN" >/dev/null 2>&1 || { echo "$PROG: Antigravity CLI (agy) not found on PATH. See https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md" >&2; exit 1; }
 command -v "$PYTHON_BIN" >/dev/null 2>&1 || [[ -x "$PYTHON_BIN" ]] || { echo "$PROG: selected Python is unavailable" >&2; exit 1; }
 [[ -x "$MAIL_HELPER" && -x "$STREAM_HELPER" && -x "$MCP_WRAPPER" ]] || { echo "$PROG: Gemini provider helpers are not installed" >&2; exit 1; }
@@ -357,7 +357,8 @@ RESULT_LOG="$RUNTIME_DIR/gemini-$CHILD_NAME.ndjson"
 STDERR_LOG="$RUNTIME_DIR/gemini-$CHILD_NAME.stderr.log"
 WORKTREE_CREATED=false
 RESERVED=false
-TMUX_STARTED=false
+TERMINAL_STARTED=false
+TERMINAL_START_PENDING=false
 INTERACTIVE_PREPARED=false
 RESERVATION_SCOPE=()
 RESERVATION_TOKEN="$DURABLE_TOKEN"
@@ -377,9 +378,19 @@ mail_helper() {
 cleanup_failure() {
   status=$?
   if [[ $status -ne 0 ]]; then
-    if [[ "$TMUX_STARTED" == true && -n "$CHILD_NAME" ]]; then
-      tmux kill-session -t "=$CHILD_NAME" >/dev/null 2>&1 || true
-      TMUX_STARTED=false
+    if [[ "$TERMINAL_START_PENDING" == true ]]; then
+      echo "$PROG: Herdr launch was not confirmed; the worktree and credentials are retained." >&2
+      return "$status"
+    fi
+    if [[ "$TERMINAL_STARTED" == true && -n "$CHILD_NAME" ]]; then
+      local live=0
+      ags_child_terminal_exists "$CHILD_NAME" || live=$?
+      if [[ "$live" == 0 ]]; then
+        ags_bound_terminal close "$CHILD_NAME" || return "$status"
+        ags_child_terminal_exists "$CHILD_NAME" || live=$?
+      fi
+      [[ "$live" == 1 ]] || return "$status"
+      TERMINAL_STARTED=false
     fi
     if [[ "$RESERVED" == true && -s "$RESERVATION_TOKEN" ]]; then
       mail_helper release --project-key "$PROJECT_KEY" --agent-name "$CHILD_NAME" \
@@ -615,21 +626,24 @@ exit "\$child_status"
 EOF
 chmod 700 "$RUNNER_FILE"
 
-tmux new-session -d -s "$CHILD_NAME" -c "$WORKSPACE_DIR" \
-  -e "AGENT_NAME=$CHILD_NAME" -e "PARENT_AGENT=$PARENT_AGENT" \
-  -e "AGENTSTACK_RESERVED_IDENTITY=1" \
-  -e "AGENTSTACK_GEMINI_INTERACTIVE=$INTERACTIVE" \
-  /bin/bash "$RUNNER_FILE"
-TMUX_STARTED=true
+TERMINAL_START_PENDING=true
+ags_child_terminal_launch "$CHILD_NAME" "$WORKSPACE_DIR" \
+  --env "AGENT_NAME=$CHILD_NAME" --env "PARENT_AGENT=$PARENT_AGENT" \
+  --env "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" --env "AGENTSTACK_HOME=$AGENTSTACK_HOME_DIR" \
+  --env "AGENTSTACK_RESERVED_IDENTITY=1" \
+  --env "AGENTSTACK_GEMINI_INTERACTIVE=$INTERACTIVE" \
+  "/bin/bash $(printf '%q' "$RUNNER_FILE")"
+TERMINAL_START_PENDING=false
+TERMINAL_STARTED=true
 
 if [[ "$INTERACTIVE" == 1 ]]; then
-  identity="$(tmux display-message -p -t "=$CHILD_NAME:" '#{session_name}|#{session_id}|#{session_created}|#{pid}')"
+  identity="$(ags_herdr_bindings name-identity "$CHILD_NAME")"
   deadline=$((SECONDS + 25))
   until startup_status=$(AGENTSTACK_RUNTIME_DIR="$RUNTIME_DIR" "$PYTHON_BIN" "$INTERACTIVE_HELPER" ready "$CHILD_NAME" "$identity"); do
     if [[ -n "$startup_status" ]]; then
       echo "$PROG: $startup_status" >&2
       exit 1
-    elif (( SECONDS >= deadline )) || ! tmux has-session -t "=$CHILD_NAME" 2>/dev/null; then
+    elif (( SECONDS >= deadline )) || ! ags_child_terminal_exists "$CHILD_NAME" 2>/dev/null; then
       echo "$PROG: Antigravity did not accept its first task. Check CLI sign-in, worktree trust and MCP setup." >&2
       exit 1
     fi

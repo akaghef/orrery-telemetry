@@ -77,7 +77,7 @@ def test_both_blocks_carry_the_operational_rules_learned_in_production():
             "`ttl_seconds` must be at least 600",
             "## Messaging Other Agents",
             "Send pointers, not files",
-            "`tmux send-keys`",
+            "Never type into another agent's terminal",
             "## Waiting For Replies",
             "agentstack-await-reply --agent-name",
             "## Reading Notifications",

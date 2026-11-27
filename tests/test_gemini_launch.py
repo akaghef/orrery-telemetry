@@ -102,20 +102,18 @@ def test_launcher_uses_current_antigravity_cli_contract() -> None:
     assert "--dangerously-skip-permissions" not in text
 
 
-def test_top_level_launcher_preserves_shell_after_interactive_exit() -> None:
+def test_top_level_launcher_runs_inside_herdr_without_replacing_its_invoking_shell() -> None:
     text = _LAUNCHER.read_text(encoding="utf-8")
-    in_tmux = text.split(
-        "# Already inside a real tmux pane:", 1
-    )[1].split("\nfi\n\nGEMINI_CMD=", 1)[0]
-    assert 'GEMINI_CMD="$(build_gemini_cmd)"' in in_tmux
-    assert 'eval "$GEMINI_CMD"' in in_tmux
-    assert 'eval "exec ' not in in_tmux
+    in_herdr = text.split(
+        "# The invoking interactive shell remains", 1
+    )[1].split("fi", 1)[0]
+    assert "ags_herdr current" in in_herdr
+    assert '/bin/bash -c "$RUN_GEMINI"' in in_herdr
+    assert 'exec /bin/bash' not in in_herdr
 
-    # The launcher-created top-level tmux path must also leave a login shell
-    # after the Antigravity REPL exits. In both paths the observable lifecycle
-    # is therefore live agy -> shell husk (`finished`), not an implicit child-
-    # style cleanup/session teardown.
-    assert '; exec \\"\\$SHELL\\" -l"' in text
+    # The real Herdr integration suite verifies the provider-to-shell
+    # transition for a newly launched pane and refuses stale name lookups.
+    assert 'ags_herdr_start "$SESSION" "$DIR"' in text
 
 
 def test_bootstrap_registers_antigravity_runtime_and_model() -> None:

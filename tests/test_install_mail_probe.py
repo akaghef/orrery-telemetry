@@ -8,6 +8,7 @@ import os
 import pathlib
 import plistlib
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -102,6 +103,12 @@ def _serve(handler):
     return server
 
 
+def _link_herdr(directory):
+    executable = shutil.which("herdr")
+    assert executable, "the real Herdr runtime is required for installer tests"
+    (directory / "herdr").symlink_to(executable)
+
+
 def _run_installer(tmp_path: pathlib.Path, mail_port: int):
     home = tmp_path / "home"
     home.mkdir()
@@ -109,9 +116,9 @@ def _run_installer(tmp_path: pathlib.Path, mail_port: int):
     project.mkdir()
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
+    _link_herdr(fake_bin)
     for name, body in {
         "systemctl": "#!/bin/sh\nexit 1\n",
-        "tmux": "#!/bin/sh\nexit 0\n",
         "uname": "#!/bin/sh\necho Linux\n",
     }.items():
         command = fake_bin / name
@@ -172,7 +179,6 @@ def _run_legacy_dry_run(
                 {"Label": label, "ProgramArguments": [str(executable)]}, handle
             )
     for name, body in {
-        "tmux": "#!/bin/sh\nexit 0\n",
         "uname": "#!/bin/sh\nprintf '%s\\n' Darwin\n",
         "launchctl": f"""#!/bin/sh
 printf '%s\\n' "$*" >> '{launchctl_log}'
@@ -189,6 +195,7 @@ esac
         command = fake_bin / name
         command.write_text(body, encoding="utf-8")
         command.chmod(0o755)
+    _link_herdr(fake_bin)
 
     env = os.environ.copy()
     for name in tuple(env):
@@ -273,12 +280,12 @@ case " $* " in
 esac
 exit 1
 """,
-        "tmux": "#!/bin/sh\nexit 0\n",
         "uname": "#!/bin/sh\nprintf '%s\\n' Linux\n",
     }.items():
         command = fake_bin / name
         command.write_text(body, encoding="utf-8")
         command.chmod(0o755)
+    _link_herdr(fake_bin)
 
     unit_dir = home / ".config" / "systemd" / "user"
     unit_dir.mkdir(parents=True)

@@ -76,7 +76,7 @@ def test_the_report_answers_the_questions_we_kept_having_to_ask(tmp_path):
         "agents.retired_at column",      # decides whether the deck renders
         "open file limit",               # decides whether the server stays up
         "declared version",
-        "- tmux:",
+        "- herdr:",
         "- python3:",
     ):
         assert field in body, f"{field!r} missing from the report"

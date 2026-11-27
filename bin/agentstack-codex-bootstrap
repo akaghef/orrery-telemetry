@@ -4,10 +4,10 @@
 # Codex has no Claude Code hook system, so unlike `claude` it does not register
 # itself. This script does what the Claude hooks do: health-check ORRERY Mail,
 # ensure the project, register the agent (with an Adjective-Scientist name),
-# rename the tmux session to that name, and export AGENT_NAME for the Codex
+# rename the Herdr terminal to that name, and export AGENT_NAME for the Codex
 # process that runs next.
 #
-# USAGE: source this script inside the target tmux session, before exec'ing
+# USAGE: source this script inside the target Herdr terminal, before exec'ing
 # codex:  source agentstack-codex-bootstrap [WORK_DIR]
 # It preselects and exports AGENT_NAME as Adjective-Scientist before any network
 # call when possible, so Codex can still launch and later register that name
@@ -118,13 +118,7 @@ fi
 # shellcheck source=lib/agentstack-register.sh
 . "$SCRIPT_DIR/lib/agentstack-register.sh"
 
-# Resolve a tmux binary (best effort; rename/watcher are skipped without one).
-TMUX_BIN="$(command -v tmux 2>/dev/null || true)"
-if [[ -z "$TMUX_BIN" ]]; then
-  for _c in /opt/homebrew/bin/tmux /usr/local/bin/tmux; do
-    [[ -x "$_c" ]] && { TMUX_BIN="$_c"; break; }
-  done
-fi
+. "$SCRIPT_DIR/lib/agentstack-launch.sh"
 
 CANDIDATE_AGENT_NAME=""
 REGISTER_MODE="candidate"
@@ -139,41 +133,24 @@ if [[ -n "$CANDIDATE_AGENT_NAME" ]]; then
   export AGENT_NAME
 fi
 
-TMUX_PREFLIGHT_CONFLICT=0
-if [[ -n "${TMUX:-}" && -n "$TMUX_BIN" && -n "${AGENT_NAME:-}" ]]; then
-  CURRENT_TMUX_SESSION="$("$TMUX_BIN" display-message -p '#S' 2>/dev/null || true)"
-  if [[ "$CURRENT_TMUX_SESSION" != "$AGENT_NAME" ]] && \
-     "$TMUX_BIN" has-session -t "=$AGENT_NAME" 2>/dev/null; then
-    TMUX_PREFLIGHT_CONFLICT=1
-    echo "⚠️  refusing identity registration: current tmux session '${CURRENT_TMUX_SESSION:-unknown}', target '$AGENT_NAME' already exists." >&2
-  fi
+# Confirm an existing name has not been bound to a different live
+# terminal or process. The Mail identity is reconciled in the same pane
+# after the server returns the canonical name.
+HERDR_PREFLIGHT_CONFLICT=0
+if [[ -n "${HERDR_PANE_ID:-}" && -n "${AGENT_NAME:-}" ]] &&
+   ! ags_herdr_bindings check-current-name "$AGENT_NAME"; then
+  HERDR_PREFLIGHT_CONFLICT=1
 fi
 
-TMUX_IDENTITY_MATCHED=0
+HERDR_IDENTITY_MATCHED=0
 finalize_agent_name() {
-  local current_session="" renamed_session=""
-  if [[ -n "${TMUX:-}" && -n "$TMUX_BIN" && -n "${AGENT_NAME:-}" ]]; then
-    current_session="$("$TMUX_BIN" display-message -p '#S' 2>/dev/null || true)"
-    if [[ "$current_session" == "$AGENT_NAME" ]]; then
-      TMUX_IDENTITY_MATCHED=1
-    elif "$TMUX_BIN" rename-session "$AGENT_NAME" 2>/dev/null; then
-      renamed_session="$("$TMUX_BIN" display-message -p '#S' 2>/dev/null || true)"
-      if [[ "$renamed_session" == "$AGENT_NAME" ]]; then
-        TMUX_IDENTITY_MATCHED=1
-      else
-        echo "⚠️  tmux rename-session reported success, but current session is '${renamed_session:-unknown}' instead of '$AGENT_NAME'." >&2
-      fi
-    else
-      echo "⚠️  tmux rename-session failed: current session '${current_session:-unknown}', target identity '$AGENT_NAME' (the target session may already exist)." >&2
-    fi
-  elif [[ -n "${AGENT_NAME:-}" ]]; then
-    echo "⚠️  cannot verify tmux session name for agent identity '$AGENT_NAME'." >&2
-  fi
-  if [[ "$TMUX_IDENTITY_MATCHED" == "1" ]]; then
-    ags_record_managed_agent "$MANAGED_FILE" "${AGENT_NAME:-}"
-  fi
   export AGENT_NAME="${AGENT_NAME:-}"
   [[ -n "${CHILD_REGISTRATION_TOKEN:-}" ]] && export CHILD_REGISTRATION_TOKEN
+  if [[ -n "${HERDR_PANE_ID:-}" && -n "$AGENT_NAME" ]] &&
+     ags_herdr_bindings bind-current --owner-pid "$$" "$AGENT_NAME"; then
+    HERDR_IDENTITY_MATCHED=1
+    ags_record_managed_agent "$MANAGED_FILE" "$AGENT_NAME"
+  fi
   return 0
 }
 
@@ -184,7 +161,7 @@ if [[ -z "$PROJECT_KEY" ]]; then
   fi
   echo "⚠️  AGENTSTACK_PROJECT_KEY unset; launching Codex with preselected AGENT_NAME=${AGENT_NAME:-}." >&2
   finalize_agent_name
-  if [[ -n "${TMUX:-}" && -n "${AGENT_NAME:-}" && "$TMUX_IDENTITY_MATCHED" != "1" ]]; then
+  if [[ -n "${HERDR_PANE_ID:-}" && -n "${AGENT_NAME:-}" && "$HERDR_IDENTITY_MATCHED" != "1" ]]; then
     return 1 2>/dev/null || exit 1
   fi
   return 0 2>/dev/null || exit 0
@@ -201,14 +178,14 @@ if ! ags_mcp_call "health_check" >/dev/null 2>&1; then
   fi
   echo "⚠️  ORRERY Mail unreachable at $MCP_URL; launching Codex with preselected AGENT_NAME=${AGENT_NAME:-}." >&2
   finalize_agent_name
-  if [[ -n "${TMUX:-}" && -n "${AGENT_NAME:-}" && "$TMUX_IDENTITY_MATCHED" != "1" ]]; then
+  if [[ -n "${HERDR_PANE_ID:-}" && -n "${AGENT_NAME:-}" && "$HERDR_IDENTITY_MATCHED" != "1" ]]; then
     return 1 2>/dev/null || exit 1
   fi
   return 0 2>/dev/null || exit 0
 fi
 
-# 2. ensure the mail-watcher (delivers inbox signals into this tmux session).
-ags_start_mail_watcher "$TMUX_BIN" "$HOOKS_DIR"
+# 2. ensure the mail-watcher (delivers inbox signals into this Herdr terminal).
+ags_start_mail_watcher "$HOOKS_DIR"
 
 # 3a. Verify a retained Codex child's resume target against its prior receipt
 # *before* registering again. register_agent rewrites the stored program and
@@ -286,7 +263,7 @@ fi
 # 3. ensure_project + register_agent (reuse a child's reserved name if present).
 REGISTERED_AGENT_NAME=""
 REGISTER_STATUS=1
-if [[ "$TMUX_PREFLIGHT_CONFLICT" != "1" ]]; then
+if [[ "$HERDR_PREFLIGHT_CONFLICT" != "1" ]]; then
   if ags_register_session "$PROJECT_KEY" "$CODEX_PROGRAM" "$CODEX_MODEL" "cx" "$WORK_DIR" "$CANDIDATE_AGENT_NAME" "$REGISTER_MODE" >/dev/null 2>&1; then
     REGISTER_STATUS=0
     REGISTERED_AGENT_NAME="${AGS_REGISTERED_AGENT_NAME:-}"
@@ -303,10 +280,10 @@ fi
 if [[ -n "$REGISTERED_AGENT_NAME" ]]; then
   AGENT_NAME="$REGISTERED_AGENT_NAME"
   if [[ "${AGS_AGENT_NAME_SUBSTITUTED:-0}" == "1" ]]; then
-    echo "⚠️  ORRERY Mail changed requested identity '${AGS_REQUESTED_AGENT_NAME:-$CANDIDATE_AGENT_NAME}' to '$REGISTERED_AGENT_NAME'; reconciling the current tmux session to the server-returned name." >&2
+    echo "⚠️  ORRERY Mail changed requested identity '${AGS_REQUESTED_AGENT_NAME:-$CANDIDATE_AGENT_NAME}' to '$REGISTERED_AGENT_NAME'; reconciling the current Herdr terminal to the server-returned name." >&2
   fi
-elif [[ "$TMUX_PREFLIGHT_CONFLICT" == "1" ]]; then
-  echo "⚠️  agent registration skipped because the target tmux session name is already in use." >&2
+elif [[ "$HERDR_PREFLIGHT_CONFLICT" == "1" ]]; then
+  echo "⚠️  agent registration skipped because the target Herdr terminal name is already in use." >&2
 else
   echo "⚠️  agent registration failed; launching Codex with preselected AGENT_NAME=${AGENT_NAME:-}." >&2
 fi
@@ -364,8 +341,11 @@ if [[ -n "$REGISTERED_AGENT_NAME" ]]; then
     return 1 2>/dev/null || exit 1
   fi
 fi
-if [[ -n "${TMUX:-}" && -n "${AGENT_NAME:-}" && "$TMUX_IDENTITY_MATCHED" != "1" ]]; then
+if [[ -n "${HERDR_PANE_ID:-}" && -n "${AGENT_NAME:-}" && "$HERDR_IDENTITY_MATCHED" != "1" ]]; then
   return 1 2>/dev/null || exit 1
+fi
+if [[ "$HERDR_IDENTITY_MATCHED" == "1" ]]; then
+  ags_herdr_bindings bind-current --owner-pid "$$" "$AGENT_NAME" || { return 1 2>/dev/null || exit 1; }
 fi
 RESUME_STATE_BEGUN=0
 RESUME_HELPER="${AGENTSTACK_CHILD_RESUME_HELPER:-$HOOKS_DIR/child_resume.py}"
@@ -383,10 +363,10 @@ if [[ "$CODEX_LAUNCH_KIND" == "resume" && "$CODEX_LAUNCH_ORIGIN" == "child" ]]; 
   fi
   RESUME_STATE_BEGUN=1
 fi
-if [[ -n "$REGISTERED_AGENT_NAME" && "$TMUX_IDENTITY_MATCHED" == "1" ]]; then
+if [[ -n "$REGISTERED_AGENT_NAME" && "$HERDR_IDENTITY_MATCHED" == "1" ]]; then
   echo "✅ ORRERY Mail registered: $AGENT_NAME"
 elif [[ -n "$REGISTERED_AGENT_NAME" ]]; then
-  echo "⚠️  ORRERY Mail registered as $AGENT_NAME, but no tmux session name needed synchronization."
+  echo "⚠️  ORRERY Mail registered as $AGENT_NAME, but no Herdr terminal name needed synchronization."
 else
   echo "ℹ️  ORRERY Mail not registered; AGENT_NAME preselected: ${AGENT_NAME:-}"
 fi

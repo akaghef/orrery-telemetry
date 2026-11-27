@@ -21,7 +21,7 @@ def _patch_agent_inputs(monkeypatch, process_tree):
     root = 70705
     monkeypatch.setattr(
         server,
-        "tmux_state",
+        "terminal_sessions",
         lambda: {
             "MintBoltzmann": {
                 "name": "MintBoltzmann",
@@ -139,7 +139,7 @@ def test_exit_uses_shared_live_classification_for_slash_exit(monkeypatch):
     result, sent = _exit(monkeypatch, process_tree)
     assert result["ok"] is True
     assert "exit-sent" in result["actions"]
-    assert sent == [("paste", "/exit"), ("send-keys", "-t", "%41", "C-m")]
+    assert sent == [("paste", "/exit"), ("key", "enter")]
 
 
 def test_exit_does_not_type_into_a_finished_shell(monkeypatch):
@@ -150,21 +150,12 @@ def test_exit_does_not_type_into_a_finished_shell(monkeypatch):
     assert not sent
 
 
-def test_tmux_state_keeps_legacy_four_field_fake_rows(monkeypatch):
-    sep = server.SEP
-
-    def fake_tmux(args):
-        if args[0] == "list-sessions":
-            return sep.join(("DemoAgent", "100", "200", "$1")) + "\n"
-        if args[0] == "list-panes":
-            return sep.join(("DemoAgent", "11", "zsh", "demo title")) + "\n"
-        if args[0] == "list-clients":
-            return ""
-        return ""
-
-    monkeypatch.setattr(server, "_tmux", fake_tmux)
+def test_terminal_sessions_preserves_unknown_attachment_and_missing_foreground(monkeypatch):
+    metadata = {"name": "DemoAgent", "cmd": "", "pane_pid": 11, "title": "demo title", "attached": None}
+    monkeypatch.setattr(server.herdr_state, "observe", lambda *_: {"DemoAgent": metadata})
     monkeypatch.setattr(server, "_prune_runtime_cache", lambda _sessions: None)
-    state = server.tmux_state()["DemoAgent"]
-    assert state["cmd"] == "zsh"
-    assert state["pane_pid"] == 0
+    state = server.terminal_sessions()["DemoAgent"]
+    assert state["cmd"] == ""
+    assert state["pane_pid"] == 11
     assert state["title"] == "demo title"
+    assert state["attached"] is None

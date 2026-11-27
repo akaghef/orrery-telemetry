@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import socket
+import subprocess
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -118,3 +122,46 @@ def test_reel_phase_beats_have_settle_time_without_retiming_captions():
         {"at": 25.0, "text": "HUMAN IN THE LOOP"},
         {"at": 31.0, "text": "ONE CLICK · SYSTEM MOVES"},
     ]
+
+
+def test_reel_uses_owned_herdr_printers_and_rewinds_the_roster(tmp_path):
+    reel = _load_reel()
+    root = tmp_path / "reel"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+    def command(name, *arguments):
+        result = subprocess.run(
+            [sys.executable, str(REEL_PATH), name, "--install-dir", str(root), *arguments],
+            capture_output=True, text=True, timeout=100,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return json.loads(result.stdout)
+
+    try:
+        initial = command("up", "--port", str(port))["initial"]
+        assert initial["agent_count"] == initial["graph_node_count"] == 1
+        assert set(initial["herdr_capture_lines"]) == set(reel.LEAD_TERMINAL_LABELS)
+        marker = reel._read_marker(root)
+        client = reel.DEMO._demo_client(marker)
+        registry = reel.DEMO.AgentBindings(root / "runtime", client)
+        original = registry.resolve("Bright-Curie")["target"]
+
+        checkpoint = command("frame", "--at", str(reel.HUMAN_LOOP_BEAT_AT))
+        assert set(checkpoint["act_states"]) == {"ask", "question", "wait", "work"}
+
+        final = command("frame", "--at", str(reel.STORY_SECONDS))
+        assert final["agent_count"] == len(reel.AGENTS)
+        assert final["message_count"] == reel.EXPECTED_MESSAGES
+        assert {row["name"] for row in registry.list()} == set(reel.AGENTS)
+        assert registry.resolve("Bright-Curie")["target"] == original
+
+        assert command("frame", "--at", "0")["agent_count"] == 1
+        assert registry.resolve("Swift-Noether") is None
+        assert registry.resolve("pending-orrery-resume-demo-Swift-Noether") is not None
+    finally:
+        command("down")
+
+    assert not root.exists()
+    assert not client.path.exists()

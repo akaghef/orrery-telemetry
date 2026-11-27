@@ -12,11 +12,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import pathlib
-import shlex
-import shutil
-import subprocess
 import sys
-import time
 
 import pytest
 
@@ -78,7 +74,7 @@ def _run_exit(monkeypatch, server, pane_cmd, tree, category, **terminal_options)
     terminal = ExitTerminal(monkeypatch, server, "SandyTuring", pane_command=pane_cmd, **terminal_options)
     original = server._pane_agent_process
     monkeypatch.setattr(server, "_pane_agent_process", lambda pane: original(pane, tree))
-    monkeypatch.setattr(server, "lookup_agent", lambda _: {"category": category, "attached": False})
+    monkeypatch.setattr(server, "lookup_agent", lambda *args, **kwargs: {"category": category, "attached": False})
     return server.do_exit("SandyTuring"), terminal.mutations
 
 
@@ -87,7 +83,7 @@ def test_exit_sends_slash_exit_to_codex_behind_a_bash_wrapper(monkeypatch):
     result, sent = _run_exit(monkeypatch, server, "bash", _WSL_TREE, "agent")
     assert result["ok"], result
     assert "exit-sent" in result["actions"] and "shell-exit-sent" not in result["actions"], result
-    assert sent == [("paste", "/exit"), ("send-keys", "-t", "%41", "C-m")]
+    assert sent == [("paste", "/exit"), ("key", "enter")]
 
 
 def test_exit_keeps_slash_exit_for_a_live_agent_the_classifier_called_finished(monkeypatch):
@@ -102,7 +98,7 @@ def test_exit_keeps_slash_exit_for_a_live_agent_the_classifier_called_finished(m
     assert result["ok"], result
     assert "wrapper-shell:zsh>claude" in result["actions"], result
     assert "exit-sent" in result["actions"] and "shell-exit-sent" not in result["actions"], result
-    assert sent == [("paste", "/exit"), ("send-keys", "-t", "%41", "C-m")]
+    assert sent == [("paste", "/exit"), ("key", "enter")]
 
 
 def test_exit_leaves_a_finished_shell_for_the_operator(monkeypatch):
@@ -113,11 +109,9 @@ def test_exit_leaves_a_finished_shell_for_the_operator(monkeypatch):
     assert not sent
 
 
-@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires tmux")
 @pytest.mark.parametrize("screen", ["model", "approval", "composer"])
-def test_exit_keys_on_a_private_tmux_server(monkeypatch, tmp_path, screen):
-    # Keep the Unix socket path below the platform limit even under xdist.
-    import tempfile
+def test_exit_keys_on_a_private_herdr_server(monkeypatch, tmp_path, screen):
+    from _herdr_fixture import running_herdr, wait_until
 
     server = _load_server()
     received = tmp_path / "input"
@@ -146,31 +140,29 @@ while True:
         else:
             os.write(1, data.replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b""))
 """
-    with tempfile.TemporaryDirectory(prefix="exit-test-", dir=pathlib.Path("/tmp").resolve()) as directory:
-        tmux = ["tmux", "-S", str(pathlib.Path(directory) / "s"), "-f", "/dev/null"]
-        env = {k: v for k, v in os.environ.items() if k not in {"TMUX", "TMUX_PANE", "LC_ALL"}}
-        env["LC_CTYPE"] = "C.UTF-8"
-        subprocess.run([*tmux, "new-session", "-d", "-s", "ExitProbe", "-x", "80", "-y", "20",
-                        shlex.join([sys.executable, "-I", "-c", tui, str(received), screen])],
-                       env=env, check=True, capture_output=True, text=True, timeout=5)
-        try:
-            api = server._MODE_API["runtime_tmux_api"]()
-            transport = api["Transport"](pathlib.Path(directory) / "s")
-            consumer = api["LegacyConsumer"](pathlib.Path(directory), transport=transport,
-                                              proof_reader=lambda *a, **kw: [])
-            monkeypatch.setattr(server, "_legacy_tmux_consumer", lambda: consumer)
-            monkeypatch.setattr(server, "lookup_agent", lambda _: {"category": "agent", "attached": False})
-            monkeypatch.setattr(server, "_agent_program", lambda _: "codex")
-            end = time.monotonic() + 5
-            while not received.exists() and time.monotonic() < end:
-                time.sleep(.02)
-            assert received.exists()
-            result = server.do_exit("ExitProbe")
-            if screen == "composer":
-                assert result["ok"], result
-                assert received.read_bytes() == b"\x1b[200~/exit\x1b[201~\r"
-            else:
-                assert "Close any selection or approval" in result["error"], result
-                assert received.read_bytes() == b""
-        finally:
-            subprocess.run([*tmux, "kill-server"], env=env, capture_output=True, timeout=5)
+    with running_herdr() as (directory, client):
+        runtime = directory / "rt"
+        runtime.mkdir(mode=0o700)
+        project = "/fixtures/exit"
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(client.path))
+        monkeypatch.setenv("AGENTSTACK_RUNTIME_DIR", str(runtime))
+        monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+        monkeypatch.setattr(server, "HOOKS_DIR", str(ROOT / "hooks"))
+        monkeypatch.setattr(server, "PROJECT_KEY", project)
+        monkeypatch.setattr(server, "lookup_agent", lambda *args, **kwargs: {
+            "category": "agent", "program": "codex", "attached": False,
+        })
+        launch = server._launch_terminal_resume(
+            str(directory), [sys.executable, "-I", "-c", tui, str(received), screen],
+            {"AGENTSTACK_PROJECT_KEY": project, "LC_CTYPE": "C.UTF-8"},
+            title="ExitProbe", open_terminal=False,
+        )
+        assert launch["ok"], launch
+        wait_until(received.exists)
+        result = server.do_exit("ExitProbe")
+        if screen == "composer":
+            assert result["ok"], result
+            assert received.read_bytes() == b"\x1b[200~/exit\x1b[201~\r"
+        else:
+            assert "Close any selection or approval" in result["error"], result
+            assert received.read_bytes() == b""

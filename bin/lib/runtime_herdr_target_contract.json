@@ -1,7 +1,7 @@
 {
   "schema_atoms": {
     "contract": {
-      "const": "orrery-tmux-target-v1"
+      "const": "orrery-herdr-target-v2"
     },
     "ok": {
       "type": "boolean"
@@ -34,14 +34,15 @@
             "transport",
             "socket_path",
             "server_pid",
-            "session_id",
-            "session_name",
-            "window_id",
             "pane_id",
             "argv",
-            "environment_unset",
             "kind",
-            "launch"
+            "launch",
+            "terminal_id",
+            "workspace_id",
+            "tab_id",
+            "server_start",
+            "socket_identity"
           ],
           "properties": {
             "agent_id": {
@@ -88,10 +89,7 @@
               "minLength": 1
             },
             "transport": {
-              "enum": [
-                "legacy-default",
-                "global-instance"
-              ]
+              "const": "global-instance"
             },
             "socket_path": {
               "type": "string",
@@ -101,37 +99,18 @@
               "type": "integer",
               "minimum": 1
             },
-            "session_id": {
-              "type": "string",
-              "pattern": "^\\$[0-9]+$"
-            },
-            "session_name": {
-              "type": "string",
-              "minLength": 1
-            },
-            "window_id": {
-              "type": "string",
-              "pattern": "^@[0-9]+$"
-            },
             "pane_id": {
               "type": "string",
-              "pattern": "^%[0-9]+$"
+              "minLength": 1
             },
             "argv": {
               "type": "array",
               "items": {
                 "type": "string"
-              },
-              "minItems": 3
-            },
-            "environment_unset": {
-              "const": [
-                "TMUX",
-                "TMUX_PANE"
-              ]
+              }
             },
             "kind": {
-              "const": "launched-tmux"
+              "const": "launched-herdr"
             },
             "launch": {
               "type": "object",
@@ -150,6 +129,31 @@
                   "minLength": 1
                 }
               }
+            },
+            "terminal_id": {
+              "type": "string",
+              "pattern": "^term_[A-Za-z0-9_-]+$"
+            },
+            "workspace_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tab_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "server_start": {
+              "type": "string",
+              "minLength": 1
+            },
+            "socket_identity": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "minItems": 4,
+              "maxItems": 4
             }
           }
         },
@@ -166,14 +170,15 @@
             "transport",
             "socket_path",
             "server_pid",
-            "session_id",
-            "session_name",
-            "window_id",
             "pane_id",
             "argv",
-            "environment_unset",
             "kind",
-            "launch"
+            "launch",
+            "terminal_id",
+            "workspace_id",
+            "tab_id",
+            "server_start",
+            "socket_identity"
           ],
           "properties": {
             "agent_id": {
@@ -220,10 +225,7 @@
               "minLength": 1
             },
             "transport": {
-              "enum": [
-                "legacy-default",
-                "global-instance"
-              ]
+              "const": "global-instance"
             },
             "socket_path": {
               "type": "string",
@@ -233,40 +235,46 @@
               "type": "integer",
               "minimum": 1
             },
-            "session_id": {
-              "type": "string",
-              "pattern": "^\\$[0-9]+$"
-            },
-            "session_name": {
-              "type": "string",
-              "minLength": 1
-            },
-            "window_id": {
-              "type": "string",
-              "pattern": "^@[0-9]+$"
-            },
             "pane_id": {
               "type": "string",
-              "pattern": "^%[0-9]+$"
+              "minLength": 1
             },
             "argv": {
               "type": "array",
               "items": {
                 "type": "string"
-              },
-              "minItems": 3
-            },
-            "environment_unset": {
-              "const": [
-                "TMUX",
-                "TMUX_PANE"
-              ]
+              }
             },
             "kind": {
-              "const": "standalone-tmux"
+              "const": "standalone-herdr"
             },
             "launch": {
               "const": null
+            },
+            "terminal_id": {
+              "type": "string",
+              "pattern": "^term_[A-Za-z0-9_-]+$"
+            },
+            "workspace_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tab_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "server_start": {
+              "type": "string",
+              "minLength": 1
+            },
+            "socket_identity": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "minItems": 4,
+              "maxItems": 4
             }
           }
         },
@@ -284,13 +292,14 @@
             "transport",
             "socket_path",
             "server_pid",
-            "session_id",
-            "session_name",
-            "window_id",
             "pane_id",
             "launch",
             "argv",
-            "environment_unset"
+            "terminal_id",
+            "workspace_id",
+            "tab_id",
+            "server_start",
+            "socket_identity"
           ],
           "properties": {
             "agent_id": {
@@ -348,17 +357,8 @@
             "server_pid": {
               "const": null
             },
-            "session_id": {
-              "const": null
-            },
-            "session_name": {
-              "const": null
-            },
-            "window_id": {
-              "const": null
-            },
             "pane_id": {
-              "const": null
+              "type": "null"
             },
             "launch": {
               "const": null
@@ -366,11 +366,20 @@
             "argv": {
               "const": []
             },
-            "environment_unset": {
-              "const": [
-                "TMUX",
-                "TMUX_PANE"
-              ]
+            "terminal_id": {
+              "type": "null"
+            },
+            "workspace_id": {
+              "type": "null"
+            },
+            "tab_id": {
+              "type": "null"
+            },
+            "server_start": {
+              "type": "null"
+            },
+            "socket_identity": {
+              "type": "null"
             }
           }
         }
@@ -595,13 +604,14 @@
             "transport",
             "socket_path",
             "server_pid",
-            "session_id",
-            "session_name",
-            "window_id",
             "pane_id",
             "launch",
             "argv",
-            "environment_unset"
+            "terminal_id",
+            "workspace_id",
+            "tab_id",
+            "server_start",
+            "socket_identity"
           ],
           "properties": {
             "agent_id": {
@@ -657,17 +667,8 @@
             "server_pid": {
               "const": null
             },
-            "session_id": {
-              "const": null
-            },
-            "session_name": {
-              "const": null
-            },
-            "window_id": {
-              "const": null
-            },
             "pane_id": {
-              "const": null
+              "type": "null"
             },
             "launch": {
               "type": "object",
@@ -690,11 +691,20 @@
             "argv": {
               "const": []
             },
-            "environment_unset": {
-              "const": [
-                "TMUX",
-                "TMUX_PANE"
-              ]
+            "terminal_id": {
+              "type": "null"
+            },
+            "workspace_id": {
+              "type": "null"
+            },
+            "tab_id": {
+              "type": "null"
+            },
+            "server_start": {
+              "type": "null"
+            },
+            "socket_identity": {
+              "type": "null"
             }
           }
         },
@@ -712,13 +722,14 @@
             "transport",
             "socket_path",
             "server_pid",
-            "session_id",
-            "session_name",
-            "window_id",
             "pane_id",
             "launch",
             "argv",
-            "environment_unset"
+            "terminal_id",
+            "workspace_id",
+            "tab_id",
+            "server_start",
+            "socket_identity"
           ],
           "properties": {
             "agent_id": {
@@ -774,17 +785,8 @@
             "server_pid": {
               "const": null
             },
-            "session_id": {
-              "const": null
-            },
-            "session_name": {
-              "const": null
-            },
-            "window_id": {
-              "const": null
-            },
             "pane_id": {
-              "const": null
+              "type": "null"
             },
             "launch": {
               "const": null
@@ -792,11 +794,20 @@
             "argv": {
               "const": []
             },
-            "environment_unset": {
-              "const": [
-                "TMUX",
-                "TMUX_PANE"
-              ]
+            "terminal_id": {
+              "type": "null"
+            },
+            "workspace_id": {
+              "type": "null"
+            },
+            "tab_id": {
+              "type": "null"
+            },
+            "server_start": {
+              "type": "null"
+            },
+            "socket_identity": {
+              "type": "null"
             }
           }
         }
@@ -1089,7 +1100,7 @@
         "allowed": false,
         "operation": "send-compact",
         "failure_kind": "outcome",
-        "reason": "TMUX_OPERATION_OUTCOME_UNKNOWN",
+        "reason": "HERDR_OPERATION_OUTCOME_UNKNOWN",
         "effects": "unknown",
         "next_operations": [
           "target",
@@ -1184,7 +1195,7 @@
         "ok": false,
         "allowed": false,
         "failure_kind": "outcome",
-        "reason": "TMUX_OPERATION_OUTCOME_UNKNOWN",
+        "reason": "HERDR_OPERATION_OUTCOME_UNKNOWN",
         "effects": "unknown",
         "next_operations": [
           "target"
@@ -1317,22 +1328,28 @@
         "RESPONSE_INVALID"
       ]
     },
-    "TMUX_TARGET_NOT_IDLE": {
+    "HERDR_EDITOR_UNAVAILABLE": {
       "kind": "target",
       "reader_inputs": [
-        "TMUX_TARGET_NOT_IDLE"
+        "HERDR_EDITOR_UNAVAILABLE"
       ]
     },
-    "TMUX_TARGET_INPUT_NOT_EMPTY": {
+    "HERDR_TARGET_NOT_IDLE": {
       "kind": "target",
       "reader_inputs": [
-        "TMUX_TARGET_INPUT_NOT_EMPTY"
+        "HERDR_TARGET_NOT_IDLE"
       ]
     },
-    "TMUX_OPERATION_OUTCOME_UNKNOWN": {
+    "HERDR_TARGET_INPUT_NOT_EMPTY": {
+      "kind": "target",
+      "reader_inputs": [
+        "HERDR_TARGET_INPUT_NOT_EMPTY"
+      ]
+    },
+    "HERDR_OPERATION_OUTCOME_UNKNOWN": {
       "kind": "outcome",
       "reader_inputs": [
-        "TMUX_OPERATION_OUTCOME_UNKNOWN"
+        "HERDR_OPERATION_OUTCOME_UNKNOWN"
       ]
     },
     "IDENTITY_BINDING_MISMATCH": {
@@ -1455,7 +1472,7 @@
         "ENDPOINT_NOT_LOCAL"
       ]
     },
-    "TMUX_SESSION_NAME_CONFLICT": {
+    "HERDR_SESSION_NAME_CONFLICT": {
       "kind": "target",
       "reader_inputs": []
     },
@@ -1467,13 +1484,16 @@
     }
   },
   "inherited_reader_inputs": {
-    "TMUX_HELPER_FAILED": {
+    "HERDR_HELPER_FAILED": {
       "reader_inputs": [
-        "TMUX_HELPER_FAILED",
+        "HERDR_HELPER_FAILED",
         "OBSERVATION_BUSY",
         "OBSERVATION_MUTEX_UNAVAILABLE",
         "OBSERVATION_INCOMPLETE",
-        "SCHEMA_VALIDATOR_UNAVAILABLE"
+        "SCHEMA_VALIDATOR_UNAVAILABLE",
+        "HERDR_OBSERVATION_TIMEOUT",
+        "HERDR_PROTOCOL_UNSUPPORTED",
+        "HERDR_RESPONSE_INVALID"
       ]
     },
     "GLOBAL_TARGET_OWNERSHIP_UNKNOWN": {
@@ -1483,12 +1503,34 @@
         "MULTIPLE_LIVE_SESSIONS"
       ]
     },
-    "TMUX_TARGET_UNAVAILABLE": {
+    "HERDR_TARGET_UNAVAILABLE": {
       "reader_inputs": [
-        "TMUX_TARGET_UNAVAILABLE",
+        "HERDR_TARGET_UNAVAILABLE",
         "SESSION_UNAVAILABLE",
         "CLIENT_ROOT_UNAVAILABLE",
-        "APP_ACTIVITY_UNPROVEN"
+        "APP_ACTIVITY_UNPROVEN",
+        "HERDR_UNAVAILABLE",
+        "HERDR_DIRECTORY_UNSAFE",
+        "HERDR_SOCKET_UNSAFE",
+        "HERDR_CLIENT_HOME_INVALID",
+        "HERDR_INSTANCE_REQUIRED",
+        "HERDR_SOCKET_PATH_TOO_LONG",
+        "GLOBAL_HERDR_REQUIRED",
+        "HERDR_SERVER_UNAVAILABLE",
+        "HERDR_SERVER_NOT_RUNNING"
+      ]
+    },
+    "HERDR_TARGET_CHANGED": {
+      "reader_inputs": [
+        "HERDR_TARGET_CHANGED",
+        "HERDR_SOCKET_CHANGED",
+        "HERDR_SERVER_CHANGED"
+      ]
+    },
+    "HERDR_TARGET_INPUT_INVALID": {
+      "reader_inputs": [
+        "HERDR_TARGET_INPUT_INVALID",
+        "HERDR_TARGET_INVALID"
       ]
     }
   },
@@ -1501,8 +1543,8 @@
   "digest_contract": {
     "identity": "target, principal and existing root/parent snapshot proofs; capture and attach return this digest and compare it before effects",
     "compact": "identity plus readiness, normalized context use and current input suffix; target returns this digest for send-compact confirmation",
-    "excluded": "unrelated terminal prose, spinner, elapsed time and statusline changes",
+    "excluded": "terminal placement, unrelated terminal prose, spinner, elapsed time and statusline changes",
     "confirmation": "human confirmation outside all locks; fresh observation budget afterward, original expected compact digest retained",
-    "proof": "shared pane membership and PID/start verification after final screen observation"
+    "proof": "pinned Herdr server socket and process birth, stable terminal and runner/provider birth after screen reads"
   }
 }

@@ -160,7 +160,7 @@ as tainted values across these surfaces:
 | Messages, profiles, archives, Git, dashboard, and notifications | Store only state, receipt, version, and a fingerprint safe for correlation | A credential sent in mail is already disclosed even if later deleted; Git history is durable |
 | Process argv and process listings | Never place a literal credential in argv; pass bytes through a protected file descriptor, stdin, or a local proxy | Paths and identity names may remain visible, but must not be accepted as authority |
 | Shell history and terminal transcript | Never require `export TOKEN=...`, literal `curl` arguments, command substitution that prints the secret, or echoed prompts | stdin can still be captured if a wrapper enables tracing; scripts must disable secret echo/xtrace around the boundary |
-| Environment | Avoid reusable credentials in inherited or tmux-global environment; if compatibility requires an environment variable, scope it to one process and scrub it before child launch | Crash reports and environment dumps can copy the value |
+| Environment | Avoid reusable credentials in an inherited environment or in environment variables shared across the terminal server; if compatibility requires an environment variable, scope it to one process and scrub it before child launch | Crash reports and environment dumps can copy the value |
 | Secret files and handoff files | Parent directory `0700`; file `0600`; no-follow and regular-file checks; exclusive create; fsync and atomic install; one-shot source removed only after durable success; never commit or sync | The current child state JSON duplicates the token, increasing copies and cleanup obligations |
 | Database and backups | Store the chosen verifier intentionally; omit raw credentials from exports, fixtures, query telemetry, and diagnostics | Current plaintext indexed column and backups remain sensitive until separately migrated |
 
@@ -175,7 +175,7 @@ including failure and retry paths.
 A null-token `Agent` row contains an identity label and mutable operational
 metadata, but no owner secret. Consequently, the row cannot by itself prove
 which caller owns it. The project key, name, task description, program/model,
-timestamps, inbox contents, tmux session name, pane title, hostname, and
+timestamps, inbox contents, Herdr workspace label, terminal ID, pane title, hostname, and
 `AGENT_NAME` are identifiers or ambient facts, not ownership proof.
 
 `WindowIdentity` does not close this gap by itself: its UUID/display-name
@@ -444,7 +444,7 @@ than an open choice.
 - For every accepted proof authority, test correct project/name/row binding,
   wrong identity, wrong project, expiry, cancellation, replay, forged/newly
   created binding, revoked administrator, and unavailable verifier.
-- Attempt claims using only name, project key, `AGENT_NAME`, tmux/window ID,
+- Attempt claims using only name, project key, `AGENT_NAME`, Herdr terminal or pane ID,
   task metadata, historical message, filesystem path, and inbox knowledge;
   each must fail unless the chosen policy explicitly makes a separately
   authenticated control plane—not the fact itself—the authority.

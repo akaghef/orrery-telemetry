@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Regression tests for fail-closed name availability and tmux name collisions.
+"""Regression tests for fail-closed name availability and Herdr terminal identity collisions.
 
 Covers the 2026-07-24 tester report:
   - defect A, section 4.4: whois errors were read as "name is free"
-  - defect B, section 5.4: a same-named tmux session was killed as "stale"
+  - defect B, section 5.4: a name collision displaced an existing terminal owner
 
-Runnable two ways (no third-party dependency required):
+Requires a local Herdr executable. Run either way:
     python3 tests/test_name_availability.py
     pytest tests/test_name_availability.py
 """
@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import stat
 import subprocess
 import sys
 import tempfile
@@ -174,78 +173,71 @@ def test_picker_still_returns_a_name_when_the_server_answers():
     assert separator == "-" and adjective.isalpha() and scientist.isalpha(), name
 
 
-def _tmux_stub(tmpdir: pathlib.Path, *, collision: bool) -> pathlib.Path:
-    """A fake tmux that logs calls and fails rename-session on collision."""
-    log = tmpdir / "tmux.log"
-    stub = tmpdir / "tmux"
-    stub.write_text(
-        "#!/bin/bash\n"
-        f'echo "$@" >> "{log}"\n'
-        'case "$1" in\n'
-        '  display-message)\n'
-        '    case "$*" in *"#{start_time}"*) echo "1|1|%9|/tmp/fake-tmux" ;;\n'
-        '    *) echo "pending-4242" ;; esac ;;\n'
-        f'  rename-session) exit {1 if collision else 0} ;;\n'
-        f'  has-session) exit {0 if collision else 1} ;;\n'
-        "  *) exit 0 ;;\n"
-        "esac\n",
-        encoding="utf-8",
-    )
-    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
-    return log
+_TITLE_CALLER = """
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+hook, name, reply = sys.argv[1:]
+result = subprocess.run([hook, name, '--registered'], capture_output=True, text=True, timeout=10)
+pending = Path(reply + '.tmp')
+pending.write_text(json.dumps([result.returncode, result.stdout, result.stderr]))
+pending.replace(reply)
+time.sleep(120)
+"""
 
 
-def test_tmux_name_collision_never_kills_the_existing_session():
+def _run_title_hook(client, root, *, label, name, reply_name):
+    from _herdr_fixture import wait_until
+
+    # The provider remains the child of the pane's shell after the hook ends,
+    # as in a live SessionStart. Neither the hook's title nor PID is the owner.
+    hold = root / reply_name
     hook = _ROOT / "hooks" / "set-ghostty-title.sh"
-    with tempfile.TemporaryDirectory() as tmp:
-        tmpdir = pathlib.Path(tmp)
-        log = _tmux_stub(tmpdir, collision=True)
-        runtime = tmpdir / "runtime"
-        result = _run_bash(
-            f'"{hook}" Live-Bohr',
-            {
-                "PATH": f"{tmpdir}:{os.environ['PATH']}",
-                "TMUX": "/tmp/fake-tmux,1,0",
-                "TMUX_PANE": "%9",
-                "AGENTSTACK_RUNTIME_DIR": str(runtime),
-                "AGENTSTACK_MANAGED_AGENTS_FILE": str(tmpdir / "managed.txt"),
-                "AGENTSTACK_TERMINAL": "none",
-            },
-            check=False,
-        )
-        calls = log.read_text(encoding="utf-8") if log.exists() else ""
-
-        # The whole point: the live session keeping the name survives.
-        assert "kill-session" not in calls, calls
-        # And the collision is not reported as a successful identity claim.
-        assert result.returncode != 0, result.stdout
-        assert "already exists" in result.stderr
-        # Identity metadata must not be published for an unfinalized name.
-        assert not list(runtime.rglob("agent_name__9"))
+    target = client.launch(label, root, ["/bin/bash", "-c", '"$@" & wait', "fixture",
+        sys.executable, "-c", _TITLE_CALLER, str(hook), name, str(hold)], {
+        "AGENTSTACK_HERDR_SOCKET": str(client.path),
+        "AGENTSTACK_RUNTIME_DIR": str(root / "runtime"),
+        "AGENTSTACK_MANAGED_AGENTS_FILE": str(root / "managed.txt"),
+        "AGENTSTACK_PROJECT_KEY": "/fixture/name-availability",
+        "AGENTSTACK_PYTHON": sys.executable,
+    })
+    wait_until(hold.is_file, timeout=12)
+    return target, json.loads(hold.read_text())
 
 
-def test_successful_rename_still_records_identity():
-    hook = _ROOT / "hooks" / "set-ghostty-title.sh"
-    with tempfile.TemporaryDirectory() as tmp:
-        tmpdir = pathlib.Path(tmp)
-        log = _tmux_stub(tmpdir, collision=False)
-        runtime = tmpdir / "runtime"
-        result = _run_bash(
-            f'"{hook}" Fresh-Bohr',
-            {
-                "PATH": f"{tmpdir}:{os.environ['PATH']}",
-                "TMUX": "/tmp/fake-tmux,1,0",
-                "TMUX_PANE": "%9",
-                "AGENTSTACK_RUNTIME_DIR": str(runtime),
-                "AGENTSTACK_MANAGED_AGENTS_FILE": str(tmpdir / "managed.txt"),
-                "AGENTSTACK_TERMINAL": "none",
-            },
-            check=False,
-        )
-        assert result.returncode == 0, result.stderr
-        assert "rename-session Fresh-Bohr" in log.read_text(encoding="utf-8")
-        record, = runtime.rglob("agent_name__9")
-        assert json.loads(record.read_text(encoding="utf-8")) == {"server": [1, 1], "name": "Fresh-Bohr"}
+def test_herdr_name_collision_never_displaces_the_existing_owner():
+    from _herdr_fixture import running_herdr
+    from herdr_agent_bindings import AgentBindings
+
+    with running_herdr() as (root, client):
+        existing, accepted = _run_title_hook(client, root, label="Original", name="Live-Bohr", reply_name="first")
+        assert accepted[0] == 0, accepted
+        registry = AgentBindings(root / "runtime", client)
+        original = registry.resolve("Live-Bohr")
+        assert original["target"]["terminal_id"] == existing.terminal_id
+        candidate, refused = _run_title_hook(client, root, label="Candidate", name="Live-Bohr", reply_name="second")
+        assert refused[0] != 0 and "already owns this name" in refused[2], refused
+        assert registry.resolve("Live-Bohr") == original
+        assert client.resolve(existing.terminal_id)["label"] == "Live-Bohr"
+        assert client.resolve(candidate.terminal_id)["label"] == "Candidate"
+        assert (root / "managed.txt").read_text().splitlines() == ["Live-Bohr"]
+
+
+def test_successful_herdr_title_hook_binds_its_stable_terminal():
+    from _herdr_fixture import running_herdr
+    from herdr_agent_bindings import AgentBindings
+
+    with running_herdr() as (root, client):
+        target, result = _run_title_hook(client, root, label="Unbound", name="Fresh-Bohr", reply_name="reply")
+        assert result[0] == 0, result
+        bound = AgentBindings(root / "runtime", client).resolve("Fresh-Bohr")
+        assert bound["target"]["terminal_id"] == target.terminal_id
+        assert bound["project_key"] == "/fixture/name-availability"
+        assert client.resolve(target.terminal_id)["label"] == "Fresh-Bohr"
+        assert (root / "managed.txt").read_text().splitlines() == ["Fresh-Bohr"]
 
 
 def _main() -> int:

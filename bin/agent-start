@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# agent-start — launch a Claude Code agent inside a named tmux session in the
-# current terminal tab, so it shows up in the dashboard and is click-to-jump-able.
+# agent-start — launch a Claude Code agent inside an ORRERY Herdr terminal, so it shows up in the dashboard and is click-to-jump-able.
 #
 # Directory selection (where `claude` runs):
 #   agent-start [DIR]    use DIR explicitly
@@ -45,9 +44,7 @@ MCP_URL="${AGENTSTACK_MCP_URL:-http://127.0.0.1:18765/mcp}"
 MANAGED_FILE="${AGENTSTACK_MANAGED_AGENTS_FILE:-}"
 HOOKS_DIR="${AGENTSTACK_HOOKS_DIR:-}"
 
-TMUX_BIN="$(ags_resolve_tmux)"
-[[ -n "$TMUX_BIN" ]] || ags_die "tmux not found (install tmux first)"
-command -v "$CLAUDE_BIN" >/dev/null 2>&1 || ags_die "Claude Code CLI (claude) not found on PATH (set AGENTSTACK_CLAUDE_BIN for an existing install). See https://github.com/gyroid-eth/orrery/blob/master/docs/install.md"
+CLAUDE_BIN="$(command -v "$CLAUDE_BIN")" || ags_die "Claude Code CLI (claude) not found on PATH (set AGENTSTACK_CLAUDE_BIN for an existing install). See https://github.com/gyroid-eth/orrery/blob/master/docs/install.md"
 
 DIR="$(ags_choose_dir "$@")" || { echo "$AGS_PROG: cancelled" >&2; exit 0; }
 [[ -n "$DIR" ]] || exit 0
@@ -55,10 +52,10 @@ ags_prepare_top_level_context "$DIR" "${AGENTSTACK_PROJECT_KEY:-}" || exit $?
 DIR="$AGENTSTACK_PROJECT_WORK_DIR"
 
 # Prevent identity hijack: stale/inherited values must not select another agent
-# or become part of a newly created tmux server's global environment.
+# or become part of a newly created Herdr server's startup environment.
 unset AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY 2>/dev/null || true
 
-SESSION="pending-$$"
+SESSION="Claude Code"
 declare -F ags_wsl_reserve_launch >/dev/null && ags_wsl_reserve_launch agent-start
 CANDIDATE_AGENT_NAME="$(ags_pick_adjective_scientist_name 2>/dev/null || true)"
 if [[ -n "$CANDIDATE_AGENT_NAME" ]]; then
@@ -69,7 +66,7 @@ fi
 if [[ -n "$PROJECT_KEY" ]]; then
   ags_mail_load_token
   if ags_mcp_call "health_check" >/dev/null 2>&1; then
-    ags_start_mail_watcher "$TMUX_BIN" "$HOOKS_DIR"
+    ags_start_mail_watcher "$HOOKS_DIR"
     REGISTERED_AGENT_NAME=""
     if ags_register_session "$PROJECT_KEY" "claude-code" "$CLAUDE_MODEL" "cc" "$DIR" "$CANDIDATE_AGENT_NAME" "candidate" >/dev/null 2>&1; then
       REGISTERED_AGENT_NAME="${AGS_REGISTERED_AGENT_NAME:-}"
@@ -78,7 +75,7 @@ if [[ -n "$PROJECT_KEY" ]]; then
       AGENT_NAME="$REGISTERED_AGENT_NAME"
       SESSION="$AGENT_NAME"
       if [[ "${AGS_AGENT_NAME_SUBSTITUTED:-0}" == "1" ]]; then
-        echo "warning: ORRERY Mail changed requested identity '${AGS_REQUESTED_AGENT_NAME:-$CANDIDATE_AGENT_NAME}' to '$REGISTERED_AGENT_NAME'; the tmux session will use the server-returned name" >&2
+        echo "warning: ORRERY Mail changed requested identity '${AGS_REQUESTED_AGENT_NAME:-$CANDIDATE_AGENT_NAME}' to '$REGISTERED_AGENT_NAME'; the terminal will use the server-returned name" >&2
       fi
     else
       echo "warning: agent registration failed; launching Claude with preselected AGENT_NAME=${AGENT_NAME:-}" >&2
@@ -100,63 +97,35 @@ if [[ -n "${AGENT_NAME:-}" ]]; then
   ags_record_managed_agent "$MANAGED_FILE" "$AGENT_NAME"
 fi
 
-# Already inside a real tmux pane: register + run in place.
-if [[ -n "${TMUX:-}" ]]; then
-  if [[ -n "${AGENT_NAME:-}" ]]; then
-    CURRENT_TMUX_SESSION="$("$TMUX_BIN" display-message -p '#S' 2>/dev/null || true)"
-    if [[ "$CURRENT_TMUX_SESSION" != "$AGENT_NAME" ]]; then
-      if "$TMUX_BIN" has-session -t "=$AGENT_NAME" 2>/dev/null; then
-        ags_die "ORRERY Mail registered as '$AGENT_NAME', but that tmux session already exists; refusing to continue as '$CURRENT_TMUX_SESSION'"
-      fi
-      if ! "$TMUX_BIN" rename-session "$AGENT_NAME" 2>/dev/null; then
-        ags_die "ORRERY Mail registered as '$AGENT_NAME', but tmux could not rename session '${CURRENT_TMUX_SESSION:-unknown}'; refusing an identity split"
-      fi
-      RENAMED_TMUX_SESSION="$("$TMUX_BIN" display-message -p '#S' 2>/dev/null || true)"
-      if [[ "$RENAMED_TMUX_SESSION" != "$AGENT_NAME" ]]; then
-        ags_die "tmux rename reported success but session is '${RENAMED_TMUX_SESSION:-unknown}', not registered identity '$AGENT_NAME'"
-      fi
-    fi
-    export AGENT_NAME
-  fi
+TOKEN_FILE=""
+if [[ -n "${AGENT_NAME:-}" ]]; then
+  TOKEN_FILE="$(ags_registration_token_file "$AGENT_NAME" 2>/dev/null || true)"
+fi
+
+# Bind from within the actual runner before exec. The registration token
+# travels only through the private token file; the launch argv holds its path.
+RUN_CLAUDE='
+. "$1"
+unset PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY
+if [[ -n "$2" ]]; then
+  export AGENT_NAME="$2"
+  ags_herdr_bindings bind-current --owner-pid "$$" "$AGENT_NAME" || exit 1
+fi
+if [[ -n "$3" && -r "$3" ]]; then
+  IFS= read -r CHILD_REGISTRATION_TOKEN < "$3" || true
+  export CHILD_REGISTRATION_TOKEN
+fi
+export CLAUDECODE=1
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR AGENTSTACK_PROJECT_CONTEXT AGENTSTACK_LOOKUP_PROJECT_KEY
+exec "$4"
+'
+# Preserve in-place launch only in the selected ORRERY Herdr server and pane.
+# An inherited Herdr marker from another server cannot establish identity.
+if [[ -n "${HERDR_PANE_ID:-}" ]] && ags_herdr_bindings current-available; then
   cd "$DIR"
-  export CLAUDECODE=1
-  # Warn (do not block) if this pane can't read a macOS privacy-protected project
-  # dir — the child claude will inherit the same EPERM otherwise-undiagnosable.
-  declare -F ags_warn_tcc_access >/dev/null 2>&1 && ags_warn_tcc_access "$DIR"
-  exec "$CLAUDE_BIN"
+  ags_warn_tcc_access "$DIR"
+  exec /bin/bash -c "$RUN_CLAUDE" _ "$AGS_LIB_DIR/agentstack-launch.sh" "${AGENT_NAME:-}" "$TOKEN_FILE" "$CLAUDE_BIN"
 fi
 
-# Otherwise replace the current terminal tab with a fresh tmux session. Keep
-# agent-specific values out of the tmux client environment. The non-secret name
-# is session-scoped with `new-session -e`; the owner token is restored inside the
-# target process from its mode-0600 runtime file, so it is never embedded in this
-# temporary script or a process argument.
-SESSION_AGENT_NAME="${AGENT_NAME:-}"
-SESSION_TOKEN_FILE=""
-if [[ -n "$SESSION_AGENT_NAME" ]]; then
-  SESSION_TOKEN_FILE="$(ags_registration_token_file "$SESSION_AGENT_NAME" 2>/dev/null || true)"
-fi
-unset AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY 2>/dev/null || true
-
-TMUX_PROJECT_OPTIONS="$(ags_tmux_project_options)"
-TMUX_CLEAR_GIT_COMMAND="$(ags_tmux_clear_git_command "$SESSION")"
-TMUX_RESTORE_WORKSPACE_COMMAND="$(ags_tmux_restore_workspace_command)"
-ags_clear_client_project_context
-INNER="$(mktemp -t agent-start.XXXXXX)"
-cat > "$INNER" <<EOF
-#!/usr/bin/env bash
-cd $(printf '%q' "$DIR") || exit 1
-unset AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY 2>/dev/null || true
-$(printf '%q' "$TMUX_BIN") new-session -s $(printf '%q' "$SESSION") -c $(printf '%q' "$DIR") \
-  $TMUX_PROJECT_OPTIONS \
-  -e $(printf '%q' "AGENT_NAME=$SESSION_AGENT_NAME") \
-  -e CLAUDECODE=1 \
-  -e PARENT_AGENT= -e CHILD_REGISTRATION_TOKEN= -e AGENTSTACK_RESERVED_IDENTITY= \
-  "$TMUX_RESTORE_WORKSPACE_COMMAND unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; $TMUX_CLEAR_GIT_COMMAND || exit 1; if [ -n $(printf '%q' "$SESSION_TOKEN_FILE") ] && [ -r $(printf '%q' "$SESSION_TOKEN_FILE") ]; then IFS= read -r CHILD_REGISTRATION_TOKEN < $(printf '%q' "$SESSION_TOKEN_FILE") || true; export CHILD_REGISTRATION_TOKEN; fi; $(printf '%q' "$CLAUDE_BIN"); exec \"\$SHELL\" -l"
-rm -f -- "\$0"
-exec "\$SHELL" -l
-EOF
-chmod +x "$INNER"
-
-echo "$AGS_PROG: launching Claude agent in tmux session '$SESSION' ($DIR)"
-exec "$INNER"
+echo "$AGS_PROG: launching Claude agent in Herdr ($DIR)"
+ags_herdr_start "$SESSION" "$DIR" /bin/bash -c "$RUN_CLAUDE" _ "$AGS_LIB_DIR/agentstack-launch.sh" "${AGENT_NAME:-}" "$TOKEN_FILE" "$CLAUDE_BIN"

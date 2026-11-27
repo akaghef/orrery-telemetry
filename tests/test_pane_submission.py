@@ -1,13 +1,13 @@
-"""Provider prompt recognition for the guarded tmux input protocol."""
+"""Provider prompt recognition for guarded terminal input."""
 
-from pathlib import Path
-import runpy
 from types import SimpleNamespace
 
 import pytest
 
+from _pane_submission_fixture import load_submission
 
-submission = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin/lib/pane_submission.py"))
+
+submission = load_submission()
 frame = submission["frame"]
 BORDER = "─" * 80
 METADATA = "/unused/tmux.sock\t100\t%1\t200\t1\t0\t2\t1\tpython"

@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_spawn_child_embed_task import _fake_launch_env
+from test_spawn_child_embed_task import _fake_launch_env, isolated_herdr_socket
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -254,13 +254,6 @@ def _spawn_watched(tmp_path, mail_url, *, transcript_rows=None, wait="6", extra=
     return env
 
 
-@pytest.fixture(autouse=True)
-def _end_fake_sessions(tmp_path):
-    """A watcher follows its child until the session ends; end it after a test."""
-    yield
-    (tmp_path / "tmux.alive").unlink(missing_ok=True)
-
-
 def _append(env, *rows):
     path = pathlib.Path(env["CLAUDE_CONFIG_DIR"]) / "projects" / "workdir" / "child.jsonl"
     with path.open("a", encoding="utf-8") as handle:
@@ -280,6 +273,12 @@ def _wait_for(predicate, seconds=20.0):
 def _incidents(tmp_path) -> str:
     log = tmp_path / "incidents.log"
     return log.read_text(encoding="utf-8") if log.exists() else ""
+
+
+def _provider_arguments(env):
+    record = pathlib.Path(env["PROVIDER_RECORD"])
+    assert _wait_for(record.is_file), "Claude did not receive a first prompt on the Herdr terminal"
+    return json.loads(record.read_text(encoding="utf-8"))["argv"]
 
 
 def test_a_child_that_declines_is_reported_to_its_parent_by_the_launcher(tmp_path, mail):
@@ -380,10 +379,8 @@ def test_the_launch_says_who_started_the_session_in_the_system_prompt(tmp_path):
         cwd=ROOT, env=env, text=True, capture_output=True, timeout=60, check=False,
     )
     assert result.returncode == 0, result.stderr
-    log = pathlib.Path(env["FAKE_TMUX_LOG"]).read_text(encoding="utf-8")
-    launch = next(chunk for chunk in log.split("CALL")[1:] if chunk.startswith("\034new-session"))
-    args = launch.split("\035", 1)[0].split("\034")
-    system = next(arg for arg in args if arg.startswith("CLAUDE_CHILD_SYSTEM_PROMPT="))
+    args = _provider_arguments(env)
+    system = args[args.index("--append-system-prompt") + 1]
     assert "the ORRERY child agent Told" in system and "parent agent ParentAgent" in system
     assert "mcp__orrery-mail__send_message" in system
     # Re-check of #163, P2-R3: this fixture has no per-child proxy, so the
@@ -395,8 +392,7 @@ def test_the_launch_says_who_started_the_session_in_the_system_prompt(tmp_path):
     assert "at the request" not in system and "person who runs both" not in system
     assert "using your usual judgment" in system
     assert "include_bodies set to true" in system
-    assert 'call fetch_inbox with {"include_bodies": true}' in log
-    assert '--append-system-prompt "$CLAUDE_CHILD_SYSTEM_PROMPT"' in args[-1]
+    assert 'call fetch_inbox with {"include_bodies": true}' in args[-1]
 
 
 def test_a_prompt_too_long_for_one_argument_goes_through_a_private_file(tmp_path):
@@ -418,8 +414,7 @@ def test_a_prompt_too_long_for_one_argument_goes_through_a_private_file(tmp_path
         cwd=ROOT, env=env, text=True, capture_output=True, timeout=60, check=False,
     )
     assert result.returncode == 0, result.stderr
-    log = pathlib.Path(env["FAKE_TMUX_LOG"]).read_text(encoding="utf-8")
-    passed = log.split("ARGV_TASK\034600\034", 1)[1].split("CALL", 1)[0]
+    passed = _provider_arguments(env)[-1]
     # The argument starts as the prompt does (so it is recognised) and points
     # at the file that holds the whole prompt.
     assert passed.startswith("あなたは Long: this launch prompt is too long")
@@ -447,12 +442,13 @@ def test_the_system_prompt_says_bound_only_with_a_proxy():
 
 
 def test_the_watch_counts_from_the_launch_not_from_its_own_start(tmp_path, mail):
-    """Re-check of #163, R2 follow-up: the watcher starts after tmux, the ready
+    """Re-check of #163, R2 follow-up: the watcher starts after Herdr, the ready
     wait and registration; a child that answered before then must still count."""
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    (bindir / "tmux").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")  # session alive
-    (bindir / "tmux").chmod(0o755)
+    env, workdir = _fake_launch_env(tmp_path, codex=False)
+    library = ROOT / "bin/lib/agentstack-launch.sh"
+    subprocess.run(["/bin/bash", "-c", '. "$1"; ags_child_terminal_launch Watched "$2" "exec /bin/sleep 60" '
+                    '&& ags_child_terminal_exists Watched', "_", str(library), str(workdir)],
+                   env=env, cwd=ROOT, check=True, capture_output=True, text=True, timeout=30)
     claude_home = tmp_path / "claude-home"
     launched = time.time() - 30
     written = datetime.fromtimestamp(launched + 2, timezone.utc).isoformat().replace("+00:00", "Z")
@@ -460,10 +456,10 @@ def test_the_watch_counts_from_the_launch_not_from_its_own_start(tmp_path, mail)
                 _assistant(QUESTION, stop="end_turn", message_id="m1"), written=written)
     token = tmp_path / "token"
     token.write_text("child-owner-token", encoding="utf-8")
-    env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", CLAUDE_CONFIG_DIR=str(claude_home),
-               CHILD_START_TOKEN_FILE=str(token), CHILD_START_MCP_URL=mail,
-               CHILD_START_PROJECT_KEY="/shared/project", CHILD_START_WAIT_SECONDS="60",
-               CHILD_START_POLL_SECONDS="1", AGENTSTACK_SPAWN_INCIDENT_LOG=str(tmp_path / "incidents.log"))
+    env.update(CLAUDE_CONFIG_DIR=str(claude_home), CHILD_START_TOKEN_FILE=str(token),
+               CHILD_START_MCP_URL=mail, CHILD_START_PROJECT_KEY="/shared/project",
+               CHILD_START_WAIT_SECONDS="60", CHILD_START_POLL_SECONDS="1",
+               AGENTSTACK_SPAWN_INCIDENT_LOG=str(tmp_path / "incidents.log"))
     subprocess.run([sys.executable, str(HELPER), "watch", "Watched", "ParentAgent", HEAD, str(launched)],
                    env=env, timeout=30, check=True)
     assert [c["params"]["arguments"]["subject"] for c in _Mail.calls] == [
@@ -473,13 +469,10 @@ def test_the_watch_counts_from_the_launch_not_from_its_own_start(tmp_path, mail)
 def test_the_launcher_takes_the_launch_time_before_starting_the_child():
     lines = SPAWN.read_text(encoding="utf-8").splitlines()
     taken = [i for i, line in enumerate(lines) if line.strip().startswith('CLAUDE_LAUNCH_EPOCH="$(date')]
-    # Both cold starts and the warm paste: the next line starts the child.
-    following = sorted(lines[i + 1].strip().split(" ")[0:2][0] + " " + lines[i + 1].strip().split(" ")[1]
-                       for i in taken)
-    assert following == ["send_prompt_to_pane \"$CHILD_NAME\"", "tmux new-session", "tmux new-session"]
-    for i in taken:
-        if lines[i + 1].strip().startswith("tmux new-session"):
-            assert "CLAUDE_CHILD_MODEL" in "\n".join(lines[i + 1:i + 6])
+    cold = [i for i in taken if lines[i + 1].lstrip().startswith('ags_child_terminal_launch "$CHILD_NAME"')]
+    warm = [i for i in taken if lines[i + 1].lstrip().startswith('if ! send_prompt_to_pane "$CHILD_NAME"')]
+    assert len(taken) == 3 and len(cold) == 2 and len(warm) == 1
+    assert all("CLAUDE_CHILD_MODEL" in "\n".join(lines[i + 1:i + 6]) for i in cold)
 
 
 def test_a_chrome_choice_delays_the_first_task_warning_until_after_the_answer(monkeypatch):

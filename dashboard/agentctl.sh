@@ -142,6 +142,8 @@ render_plist() {
     -e "s|__SIGNALS_DIR__|$(sed_escape "$SIGNALS_DIR")|g" \
     -e "s|__MCP_URL__|$(sed_escape "$MCP_URL")|g" \
     -e "s|__TERMINAL__|$(sed_escape "$TERMINAL")|g" \
+    -e "s|__HERDR_BIN__|$(xml_sed_escape "${AGENTSTACK_HERDR_BIN:-}")|g" \
+    -e "s|__HERDR_SOCKET__|$(xml_sed_escape "${AGENTSTACK_HERDR_SOCKET:-}")|g" \
     -e "s|__AUTO_OPEN_CHILD__|$(sed_escape "$AUTO_OPEN_CHILD_SETTING")|g" \
     -e "s|__PROJECT_KEY__|$(sed_escape "$PROJECT_KEY")|g" \
     -e "s|__EXTRA_PROTECTED_ROOTS__|$(xml_sed_escape "$EXTRA_PROTECTED_ROOTS")|g" \

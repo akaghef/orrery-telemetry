@@ -97,55 +97,64 @@ def test_ended_resolution_partial_write_requires_same_resolution_before_new_laun
 
 
 @pytest.mark.parametrize('server_exists',[False,True])
-def test_retry_initial_missing_tmux_server_and_missing_session(server,launch,monkeypatch,server_exists):
-    import subprocess
+def test_retry_initial_missing_herdr_server_or_missing_workspace(launch,monkeypatch,server_exists):
     import tempfile
     client,delivery,row=launch
-    with tempfile.TemporaryDirectory(prefix='r246tmux-',dir='/private/tmp' if Path('/private/tmp').is_dir() else None) as temporary:
-        monkeypatch.setenv('TMUX_TMPDIR',temporary);monkeypatch.delenv('TMUX',raising=False)
-        row['phase']='planned';delivery.save(client.outputs['launch'],row,'launch_intent')
-        tmux=api['runtime_tmux_api']()
-        dedicated=tmux['global_socket'](Path(client.config['agentstack_home']),client.binding['expected_server_instance_id'],create=True)
-        prefix=['tmux','-S',str(dedicated)]
-        run=subprocess.run;calls=[]
-        def fixture_run(args,**kw):
-            if args[:4]==[*prefix,'new-session']:
-                calls.append(args)
-                args=[*args[:-1],'sleep 60']
-            return run(args,**kw)
+    row['phase']='planned'
+    delivery.save(client.outputs['launch'],row,'launch_intent')
+    herdr_api=api['runtime_herdr_api']()
+    terminal_api=herdr_api['module_api']('herdr_runtime')
+    transport=herdr_api['client'](client.config)
+    calls=[]
+    original=terminal_api['HerdrClient'].launch
+    with tempfile.TemporaryDirectory(prefix='r246-herdr-',dir=Path('/tmp').resolve()) as root:
+        control=terminal_api['HerdrClient'](Path(root)/'herdr.sock')
         try:
             if server_exists:
-                # Both controls belong to this fixture. The new client must
-                # select the dedicated one without disturbing the old one.
-                run(['tmux','new-session','-d','-s','fixture-control','sleep 60'],check=True)
-                run([*prefix,'new-session','-d','-s','fixture-control','sleep 60'],check=True)
-                dedicated.chmod(0o600)
-            monkeypatch.setattr(delivery.operator.__globals__['subprocess'],'run',fixture_run)
+                # Both controls are owned by the fixture. A launch must use
+                # the dedicated server even if the legacy address is set.
+                control.ensure_server()
+                transport.ensure_server()
+                original(control,'fixture-control',client.isolation,['/bin/sleep','60'])
+                original(transport,'fixture-control',client.isolation,['/bin/sleep','60'])
+                monkeypatch.setenv('AGENTSTACK_HERDR_SOCKET',str(control.path))
+            def launch_fixture(self,name,cwd,argv,**kwargs):
+                calls.append((self.path,name,argv))
+                return original(self,name,cwd,['/bin/sleep','60'],**kwargs)
+            monkeypatch.setattr(terminal_api['HerdrClient'],'launch',launch_fixture)
             status=delivery.status(row['launch_id'])
-            result=delivery.operator('launch-retry',{'launch_id':row['launch_id'],'expected_state_sha256':status['state_sha256']})
+            result=delivery.operator('launch-retry',{'launch_id':row['launch_id'],
+                                                     'expected_state_sha256':status['state_sha256']})
             assert result['phase']=='gated' and len(calls)==1
-            assert calls[0][:4]==[*prefix,'new-session']
-            assert calls[0][calls[0].index('-s')+1]==client.identity['name'] and '-A' not in calls[0]
-            assert run([*prefix,'has-session','-t','='+client.identity['name']],capture_output=True).returncode==0
+            path,name,argv=calls[0]
+            assert path==transport.path and name==client.identity['name']
+            assert argv[-3:]==['execute-launch',row['launch_id'],row['receipt_nonce']]
+            assert name in {workspace['label'] for workspace in transport.snapshot()['workspaces']}
             if server_exists:
-                assert run(['tmux','has-session','-t','=fixture-control'],capture_output=True).returncode==0
-                assert run([*prefix,'has-session','-t','=fixture-control'],capture_output=True).returncode==0
+                assert {workspace['label'] for workspace in control.snapshot()['workspaces']}=={'fixture-control'}
+                assert 'fixture-control' in {workspace['label'] for workspace in transport.snapshot()['workspaces']}
         finally:
-            run([*prefix,'kill-session','-t','='+client.identity['name']],capture_output=True)
-            if server_exists:
-                run([*prefix,'kill-session','-t','=fixture-control'],capture_output=True)
-                run(['tmux','kill-session','-t','=fixture-control'],capture_output=True)
+            if transport.path.is_socket():
+                transport.stop_server()
+            if control.path.is_socket():
+                control.stop_server()
 
 
 def test_retry_unknown_socket_failure_does_not_exec(launch,monkeypatch):
-    import subprocess
+    from _herdr_global import instance
     client,delivery,row=launch
-    row['phase']='planned';delivery.save(client.outputs['launch'],row,'launch_intent')
-    monkeypatch.setattr(delivery.operator.__globals__['subprocess'],'run',lambda args,**kw:subprocess.CompletedProcess(args,1,stderr=b'unknown endpoint'))
-    status=delivery.status(row['launch_id'])
-    with pytest.raises(api['ClientError'],match='LAUNCH_OUTCOME_UNKNOWN'):
-        delivery.operator('launch-retry',{'launch_id':row['launch_id'],'expected_state_sha256':status['state_sha256']})
-    assert delivery.launch()['phase']=='gated'
+    row['phase']='planned'
+    delivery.save(client.outputs['launch'],row,'launch_intent')
+    with instance(api,client) as transport:
+        def failed(*args,**kwargs):
+            raise OSError('unknown endpoint')
+        monkeypatch.setattr(type(transport),'launch',failed)
+        status=delivery.status(row['launch_id'])
+        with pytest.raises(api['ClientError'],match='LAUNCH_OUTCOME_UNKNOWN'):
+            delivery.operator('launch-retry',{'launch_id':row['launch_id'],
+                                             'expected_state_sha256':status['state_sha256']})
+        assert delivery.launch()['phase']=='gated'
+        assert not transport.snapshot()['workspaces']
 
 
 def test_relaunch_old_unknown_does_not_block_hook_or_watcher(server,launch,monkeypatch):
@@ -168,7 +177,7 @@ def test_relaunch_old_unknown_does_not_block_hook_or_watcher(server,launch,monke
         visited.append(mid)
         if mid==first:raise OSError('fixture watcher failure')
     monkeypatch.setattr(cls,'hints',lambda self:[first,third])
-    monkeypatch.setattr(cls,'deliver_tmux',deliver)
+    monkeypatch.setattr(cls,'deliver_terminal',deliver)
     delivery.watch_once()
     assert visited==[first,third]
 
@@ -182,7 +191,7 @@ def test_watcher_invalid_route_directory_does_not_block_other_agent(server,launc
     foreign.chmod(0o755)
     cls=type(delivery);visited=[]
     monkeypatch.setattr(cls,'hints',lambda self:[123])
-    monkeypatch.setattr(cls,'deliver_tmux',lambda self,mid:visited.append((self.client.identity['agent_id'],mid)))
+    monkeypatch.setattr(cls,'deliver_terminal',lambda self,mid:visited.append((self.client.identity['agent_id'],mid)))
     delivery.watch_once()
     assert visited==[(client.identity['agent_id'],123)]
     assert delivery._watch_errors['999999']=='PRIVATE_DIRECTORY_REQUIRED'
@@ -190,37 +199,37 @@ def test_watcher_invalid_route_directory_does_not_block_other_agent(server,launc
 
 def test_changed_owner_blocked_and_explicit_rebind_or_abandon_recovers(server,launch):
     client,delivery,row=launch;mid=send(server)
-    first=delivery.prepare(mid,'tmux')
+    first=delivery.prepare(mid,'herdr')
     with delivery.message(mid) as path:
         saved=delivery.local(path,'delivery_intent');saved['credential_generation']+=1
         delivery.save(path,saved,'delivery_intent')
-    assert delivery.prepare(mid,'tmux')['state']=='blocked'
+    assert delivery.prepare(mid,'herdr')['state']=='blocked'
     status=delivery.delivery_status(mid)
     result=delivery.operator('resolve-delivery',{'message_id':mid,'expected_state_sha256':status['state_sha256'],'confirm':True,
         'resolution':{'action':'retry-at-least-once','operator_evidence':'current owner verified'}})
     assert result['captured']['credential_generation']==client.identity['credential_generation']
-    assert delivery.prepare(mid,'tmux')['state']=='handoff'
+    assert delivery.prepare(mid,'herdr')['state']=='handoff'
     status=delivery.delivery_status(mid)
     delivery.operator('resolve-delivery',{'message_id':mid,'expected_state_sha256':status['state_sha256'],'confirm':True,
         'resolution':{'action':'abandon-without-consuming','operator_evidence':'leave unread for operator'}})
-    assert delivery.prepare(mid,'tmux')['state']=='blocked'
+    assert delivery.prepare(mid,'herdr')['state']=='blocked'
 
 
 def test_confirmed_previous_launch_only_replays_completion(server,launch,monkeypatch):
-    client,delivery,row=launch;mid=send(server);first=delivery.prepare(mid,'tmux')
+    client,delivery,row=launch;mid=send(server);first=delivery.prepare(mid,'herdr')
     completion=delivery.completion
     monkeypatch.setattr(delivery,'completion',lambda *a,**kw:(_ for _ in ()).throw(OSError('fixture callback loss')))
     with pytest.raises(OSError):delivery.callback(mid,first['attempt_id'],confirmed=True)
     monkeypatch.setattr(delivery,'completion',completion)
     relaunch(client,delivery,row,server['root'])
-    assert delivery.prepare(mid,'tmux')['state']=='noop' and not delivery.pending_messages(mid)
+    assert delivery.prepare(mid,'herdr')['state']=='noop' and not delivery.pending_messages(mid)
 
 
 @pytest.mark.parametrize('mode',['waiting','below','exhausted'])
 def test_local_admission_skips_twenty_fetches_and_threshold_change_rechecks(server,launch,monkeypatch,mode):
     client,delivery,row=launch;mid=send(server)
     if mode=='below':monkeypatch.setenv('AGENTSTACK_MAIL_NOTIFY_MIN_IMPORTANCE','high')
-    first=delivery.prepare(mid,'codex-app' if mode=='exhausted' else 'tmux')
+    first=delivery.prepare(mid,'codex-app' if mode=='exhausted' else 'herdr')
     if mode=='waiting':delivery.callback(mid,first['attempt_id'])
     if mode=='exhausted':
         with delivery.message(mid) as path:
@@ -229,17 +238,17 @@ def test_local_admission_skips_twenty_fetches_and_threshold_change_rechecks(serv
         assert delivery.prepare(mid,'codex-app')['state']=='blocked'
     calls=[];pending=delivery.pending_messages
     monkeypatch.setattr(delivery,'pending_messages',lambda m:(calls.append(m),pending(m))[1])
-    for _ in range(20):assert delivery.prepare(mid,'codex-app' if mode=='exhausted' else 'tmux')['state'] in ('blocked','retry-wait')
+    for _ in range(20):assert delivery.prepare(mid,'codex-app' if mode=='exhausted' else 'herdr')['state'] in ('blocked','retry-wait')
     assert calls==[]
     if mode=='below':
         monkeypatch.setenv('AGENTSTACK_MAIL_NOTIFY_MIN_IMPORTANCE','low')
-        assert delivery.prepare(mid,'tmux')['state']=='handoff' and calls==[mid]
+        assert delivery.prepare(mid,'herdr')['state']=='handoff' and calls==[mid]
 
 
 def test_unknown_duplicate_warning_is_monotonic(server,launch):
     client,delivery,row=launch;mid=send(server)
-    first=delivery.prepare(mid,'tmux');delivery.callback(mid,first['attempt_id']);expire(delivery,mid)
-    second=delivery.prepare(mid,'tmux');delivery.callback(mid,second['attempt_id'],known_failure=True)
+    first=delivery.prepare(mid,'herdr');delivery.callback(mid,first['attempt_id']);expire(delivery,mid)
+    second=delivery.prepare(mid,'herdr');delivery.callback(mid,second['attempt_id'],known_failure=True)
     assert delivery.delivery_status(mid)['duplicate_possible']
 
 
@@ -424,7 +433,7 @@ def test_real_hint_event_reaches_consumer_before_rescue_scan(server,launch,monke
     stop=threading.Event();received=[];errors=[]
     def consume(self,mid):
         received.append((mid,time.monotonic()));stop.set()
-    monkeypatch.setattr(type(delivery),'deliver_tmux',consume)
+    monkeypatch.setattr(type(delivery),'deliver_terminal',consume)
     module=delivery.watch.__globals__;reader=module['legacy_policy']
     monkeypatch.setitem(module,'legacy_policy',lambda:{**reader(),'scan':30})
     def run():

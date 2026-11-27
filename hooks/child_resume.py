@@ -43,7 +43,7 @@ AGY_PROGRAMS = {"antigravity"}
 MCP_PROFILES = {"inherit", "orrery-only"}
 MAX_STATE_BYTES = 65536
 MAX_TOKEN_BYTES = 4096
-# Allow launch setup to reach tmux before a child can be treated as stopped.
+# Allow launch setup to reach Herdr before a child can be treated as stopped.
 CHILD_STARTUP_GRACE = timedelta(seconds=60)
 
 
@@ -1234,7 +1234,7 @@ def purge_one(
         ):
             return False
         with _LeaseLock(runtime_dir) if is_live is not None else nullcontext():
-            # SessionStart can write a lease while the tmux/process probes run.
+            # SessionStart can write a lease while the Herdr/process probes run.
             if is_live is not None and live_lease(runtime_dir, agent_name, boot=boot):
                 return False
             tombstone = {
@@ -1273,7 +1273,7 @@ def discard_generated(runtime_dir: Path, agent_name: str) -> None:
 
 def purge_expired(
     runtime_dir: Path, *, now: datetime | None = None,
-    tmux_run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    observe: Callable[[str], str] | None = None,
 ) -> list[str]:
     removed: list[str] = []
     state_dir = runtime_dir / "child-agents"
@@ -1285,7 +1285,7 @@ def purge_expired(
     boot = boot_time() or 0.0
 
     def is_live(name: str) -> bool | None:
-        return child_session_live(runtime_dir, name, boot=boot, tmux_run=tmux_run)
+        return child_session_live(runtime_dir, name, boot=boot, observe=observe)
 
     for path in candidates:
         name = path.stem
@@ -1341,47 +1341,31 @@ def boot_time() -> float | None:
 
 def child_session_live(
     runtime_dir: Path, name: str, *, boot: float | None,
-    tmux_run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    observe: Callable[[str], str] | None = None,
 ) -> bool | None:
-    """Check the current tmux server and live leases. None means unknown.
-
-    Absence is read from the session list, not from has-session: the tmux
-    consumer refuses a has-session on a missing target (TMUX_TARGET_UNAVAILABLE)
-    instead of returning tmux's "can't find session", which read as "cannot
-    tell" and left every child a reboot stopped unresumable.
-    """
-    if tmux_run is None:
-        def tmux_run(args, **kwargs):
-            return subprocess.run(["tmux", *args], **kwargs)
-
+    """Consult the exact Herdr binding and live leases. None means unknown."""
     try:
-        listed = tmux_run(['list-sessions', '-F', '#{session_name}'],
-                           capture_output=True, text=True, timeout=2)
-    except (OSError, RuntimeError, subprocess.SubprocessError):
+        if observe is None:
+            library = Path(__file__).resolve().parents[1] / "bin/lib"
+            sys.path.insert(0, str(library))
+            try:
+                from herdr_agent_bindings import AgentBindings
+                from herdr_runtime import HerdrClient
+            finally:
+                sys.path.pop(0)
+            observe = AgentBindings(runtime_dir, HerdrClient.from_env()).status
+        status = observe(name)
+    except (OSError, RuntimeError, ValueError):
         return None
-    if listed.returncode == 0:
-        if name not in (listed.stdout or "").splitlines():
-            return live_lease(runtime_dir, name, boot=boot)
-        # Listed: a session of that name exists, and only admission can say
-        # whether it is this child's. Any refusal stays "cannot tell".
-        try:
-            done = tmux_run(['has-session', '-t', f'={name}'], capture_output=True, text=True, timeout=2)
-        except (OSError, RuntimeError, subprocess.SubprocessError):
-            return None
-        return True if done.returncode == 0 else None
-    reason = (listed.stderr or "").lower()
-    # Only these mean "no such session". Any other failure, such as a server
-    # socket this user cannot open ("error connecting … (permission denied)"),
-    # says nothing about the session and must not be read as "gone".
-    gone = (reason.strip() == "no sessions" or "can't find session" in reason or "no server running" in reason
-            or ("error connecting" in reason and "no such file or directory" in reason))
-    if not gone:
+    if status == "live":
+        return True
+    if status not in {"absent", "replaced"}:
         return None
     return live_lease(runtime_dir, name, boot=boot)
 
 
 def child_process_live(agent_name: str) -> bool | None:
-    """Look for this child's terminal-attached process independently of tmux."""
+    """Look for this child's terminal-attached process independently of Herdr."""
     uid = str(os.getuid()) if os.name == "posix" else ""
     marker = f"AGENT_NAME={agent_name}".encode("ascii")
     darwin = sys.platform == "darwin"
@@ -1503,12 +1487,12 @@ def _recover_stopped_children(
             continue
         state_path, token_path, _home, _mcp, lock_path = _paths(runtime_dir, name)
         try:
-            # Limit tmux probes to children that look interrupted.
+            # Limit Herdr probes to children that look interrupted.
             if _read_recovery_candidate(state_path, boot=boot, written_before=written_before) is None:
                 continue
             if is_live(name) is not False:
                 continue
-            # A dashboard jump can stage tmux under a temporary name before
+            # A dashboard jump can stage Herdr under a temporary name before
             # publishing the child's name. Use the same lock as that jump.
             with tools_change_lock(runtime_dir, name), _AgentLock(lock_path, exclusive=True):
                 candidate = _read_recovery_candidate(state_path, boot=boot, written_before=written_before)
@@ -1537,10 +1521,10 @@ def _recover_stopped_children(
                     state.pop("resume_in_progress_at")
                     outcome = "resume_cleared"
                 # A session may have started while this waited for the child's
-                # lock: look again (tmux and leases) before taking the lease lock.
+                # lock: look again (Herdr and leases) before taking the lease lock.
                 if is_live(name) is not False:
                     continue
-                # A different tmux server can still host this child without a lease.
+                # A different Herdr server can still host this child without a lease.
                 if not before_boot and child_process_live(name) is not False:
                     continue
                 # Then only the leases again, and the write, under the lease lock
@@ -1576,7 +1560,7 @@ def _lease_alive(lease: Path, boot: float | None) -> bool:
 class _LeaseLock:
     """Serialize lease writes and pruning with recovery and expiry's last check.
 
-    Holders work on local files. Run tmux and process probes outside the lock.
+    Holders work on local files. Run Herdr and process probes outside the lock.
     A waiter that has waited `warn_after` seconds says so once on stderr and
     keeps waiting.
     """

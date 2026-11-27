@@ -1,7 +1,7 @@
 """Exact legacy Claude transcript bindings from hook-written self receipts.
 
-No database, tmux, process, content-name or cwd discovery takes place here.
-The dashboard supplies the project registration and current tmux launch data.
+No database, Herdr, process, content-name or cwd discovery takes place here.
+The dashboard supplies the project registration and current Herdr launch data.
 """
 from __future__ import annotations
 
@@ -15,14 +15,11 @@ import re
 import stat
 
 
-CONVERSATION_RESUME_OPTION = "@agentstack_claude_conversation_resume"
-
-
 def conversation_resume_receipt(registration: dict, sid: str, path: str, *,
-                                tmux_id: str, created: int, tmux_pid: int) -> str:
-    """Fingerprint the exact conversation passed to this tmux launch."""
+                                terminal_id: str, created: int, process_id: int) -> str:
+    """Fingerprint the exact conversation passed to this Herdr launch."""
     fields = (registration["agent_id"], registration["agent_name"], registration["project_key"],
-              registration["program"], sid, os.path.realpath(path), tmux_id, created, tmux_pid)
+              registration["program"], sid, os.path.realpath(path), terminal_id, created, process_id)
     return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -87,7 +84,7 @@ _CLAUDE_BINDING_REASONS = {
     "ambiguous_binding": "More than one agent claims this Claude conversation.",
     "no_transcript": "The Claude receipt does not name a usable transcript in Claude projects.",
     "id_mismatch": "The Claude session ID, transcript filename and native metadata do not agree.",
-    "receipt_predates_session": "This Claude receipt predates the current tmux session.",
+    "receipt_predates_session": "This Claude receipt predates the current Herdr session.",
 }
 
 
@@ -192,14 +189,14 @@ def history_binding(
     if (receipt_epoch is not None and type(session_created) in (int, float)
             and math.isfinite(session_created) and 0 < session_created
             and receipt_epoch < session_created):
-        # Hooks are disabled in conversation-only mode. Its tmux receipt can
+        # Hooks are disabled in conversation-only mode. Its Herdr receipt can
         # confirm freshness for this launch after the self receipt has proved
         # ownership of the same native conversation.
-        tmux_id, tmux_pid, receipt = conversation_resume or ("", 0, "")
-        if not (re.fullmatch(r"\$\d+", tmux_id) and tmux_pid > 0
+        terminal_id, process_id, receipt = conversation_resume or ("", 0, "")
+        if not (re.fullmatch(r"term_[A-Za-z0-9_-]+", terminal_id) and process_id > 0
                 and receipt == conversation_resume_receipt(
-                    registration, sid, real_path, tmux_id=tmux_id,
-                    created=int(session_created), tmux_pid=tmux_pid)):
+                    registration, sid, real_path, terminal_id=terminal_id,
+                    created=int(session_created), process_id=process_id)):
             result = unbound("receipt_predates_session")
             result.update(metadata, history_binding="stale")
             return result

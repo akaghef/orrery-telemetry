@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # agent-start-gemini — launch Google Antigravity CLI (`agy`) inside a named
-# tmux session, registered with ORRERY Mail so it appears in the dashboard.
+# Herdr terminal, registered with ORRERY Mail so it appears in the dashboard.
 #
 # Directory selection:
 #   agent-start-gemini [DIR]             use DIR explicitly
@@ -57,7 +57,7 @@ ags_prepare_top_level_context "$DIR" "${AGENTSTACK_PROJECT_KEY:-}" || exit $?
 DIR="$AGENTSTACK_PROJECT_WORK_DIR"
 
 # CI and reviewers can exercise the launcher contract without installing the
-# optional Antigravity binary. Dry-run intentionally stops before tmux, Mail
+# optional Antigravity binary. Dry-run intentionally stops before Herdr, Mail
 # registration, bootstrap, or `command -v agy` checks.
 if [[ "$DRY_RUN" == true ]]; then
   printf '%s: dry-run cwd=%s\n' "$AGS_PROG" "$DIR"
@@ -65,50 +65,25 @@ if [[ "$DRY_RUN" == true ]]; then
   exit 0
 fi
 
-TMUX_BIN="$(ags_resolve_tmux)"
-[[ -n "$TMUX_BIN" ]] || ags_die "tmux not found (install tmux first)"
-command -v "$GEMINI_BIN" >/dev/null 2>&1 || ags_die "Antigravity CLI (agy) not found on PATH (set AGENTSTACK_GEMINI_BIN for an existing install). See https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md"
+GEMINI_BIN="$(command -v "$GEMINI_BIN")" || ags_die "Antigravity CLI (agy) not found on PATH (set AGENTSTACK_GEMINI_BIN for an existing install). See https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md"
 [[ -f "$BOOTSTRAP" ]] || ags_die "missing $BOOTSTRAP"
 
 unset AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY 2>/dev/null || true
-SESSION="gemini-pending-$$"
+SESSION="Antigravity"
 
-# Already inside a real tmux pane: register and run in place. Do not `exec`
-# Antigravity here: this is the human-interactive top-level path, so when the
-# REPL exits the invoking shell must remain. The dashboard can then observe the
-# real shell husk as `finished`, matching the normal top-level lifecycle.
-if [[ -n "${TMUX:-}" ]]; then
+RUN_GEMINI='
+export AGENTSTACK_GEMINI_MODEL="$3"
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR AGENTSTACK_PROJECT_CONTEXT AGENTSTACK_LOOKUP_PROJECT_KEY
+source "$1" "$2" || exit $?
+exec "$4" --model "$3" --effort "$5"
+'
+
+# The invoking interactive shell remains after the agent process exits.
+if [[ -n "${HERDR_PANE_ID:-}" ]] && ags_herdr_bindings current-available; then
   cd "$DIR"
-  export AGENTSTACK_GEMINI_MODEL="$GEMINI_MODEL"
-  # shellcheck disable=SC1090
-  source "$BOOTSTRAP" "$DIR"
-  GEMINI_CMD="$(build_gemini_cmd)"
-  eval "$GEMINI_CMD"
+  /bin/bash -c "$RUN_GEMINI" _ "$BOOTSTRAP" "$DIR" "$GEMINI_MODEL" "$GEMINI_BIN" "$GEMINI_EFFORT"
   exit $?
 fi
 
-GEMINI_CMD="$(build_gemini_cmd)"
-TMUX_PROJECT_OPTIONS="$(ags_tmux_project_options)"
-TMUX_CLEAR_GIT_COMMAND="$(ags_tmux_clear_git_command "$SESSION")"
-TMUX_RESTORE_WORKSPACE_COMMAND="$(ags_tmux_restore_workspace_command)"
-ags_clear_client_project_context
-INNER="$(mktemp -t agent-start-gemini.XXXXXX)"
-cat > "$INNER" <<EOF
-#!/usr/bin/env bash
-cd $(printf '%q' "$DIR") || exit 1
-unset AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY 2>/dev/null || true
-$(printf '%q' "$TMUX_BIN") new-session -s $(printf '%q' "$SESSION") -c $(printf '%q' "$DIR") \
-  $TMUX_PROJECT_OPTIONS \
-  -e AGENT_NAME= -e PARENT_AGENT= -e CHILD_REGISTRATION_TOKEN= -e AGENTSTACK_RESERVED_IDENTITY= \
-  -e $(printf '%q' "AGENTSTACK_RUNTIME_MODE=$AGENTSTACK_RUNTIME_MODE") \
-  -e $(printf '%q' "AGENTSTACK_GLOBAL_SERVER_CONFIG=${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}") \
-  -e $(printf '%q' "AGENTSTACK_CLIENT_CONFIG=${AGENTSTACK_CLIENT_CONFIG:-}") \
-  -e $(printf '%q' "AGENTSTACK_GEMINI_MODEL=$GEMINI_MODEL") \
-  "$TMUX_RESTORE_WORKSPACE_COMMAND unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; $TMUX_CLEAR_GIT_COMMAND || exit 1; source $(printf '%q' "$BOOTSTRAP") $(printf '%q' "$DIR") && $GEMINI_CMD; exec \"\$SHELL\" -l"
-rm -f -- "\$0"
-exec "\$SHELL" -l
-EOF
-chmod +x "$INNER"
-
-echo "$AGS_PROG: launching Antigravity agent in tmux session '$SESSION' ($DIR)"
-exec "$INNER"
+echo "$AGS_PROG: launching Antigravity agent in Herdr ($DIR)"
+ags_herdr_start "$SESSION" "$DIR" /bin/bash -c "$RUN_GEMINI" _ "$BOOTSTRAP" "$DIR" "$GEMINI_MODEL" "$GEMINI_BIN" "$GEMINI_EFFORT"

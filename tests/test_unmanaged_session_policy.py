@@ -15,18 +15,21 @@ So two questions are asked separately, and this file pins both:
   identity   does this session have an identity source? While the service is
              answering, a session without one can register, so it is asked to.
 
-Conflating them made the guards decide by launch path: a healthy server still
-waved raw clients through, and an outage still trapped tmux ones.
+Conflating them made the guards decide by launch path, allowing some clients
+through while the service was healthy and blocking others during an outage.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from _herdr_fixture import bound_hook_terminal
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REGISTRATION_GUARD = REPO_ROOT / "hooks" / "check-agent-registered.sh"
@@ -37,7 +40,23 @@ BASE_ENV = {
 }
 
 
-def _run(guard: Path, payload: str, tmp_path: Path, **env: str) -> subprocess.CompletedProcess:
+def _terminal(tmp_path: Path, owner: str | None, *, label="Fixture hook host", project: Path | None = None):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    project = (project or tmp_path).resolve()
+    return bound_hook_terminal(owner, cwd=project, terminal_label=label, env={
+        "AGENTSTACK_PROJECT_KEY": str(project), "AGENTSTACK_RUNTIME_DIR": str(runtime.resolve()),
+    })
+
+
+def _execute(argv, environment, *, payload="", terminal=None):
+    if terminal is not None:
+        environment.setdefault("AGENTSTACK_PYTHON", sys.executable)
+        return terminal(argv, env=environment, input=payload, timeout=60)
+    return subprocess.run(argv, input=payload, capture_output=True, text=True, timeout=60, env=environment)
+
+
+def _run(guard: Path, payload: str, tmp_path: Path, *, terminal=None, **env: str) -> subprocess.CompletedProcess:
     # Every guard decision starts with "is the mail service answering", so a
     # test that does not say which service it means is really testing whatever
     # is running on the developer's machine. Nine of these went green and then
@@ -53,14 +72,7 @@ def _run(guard: Path, payload: str, tmp_path: Path, **env: str) -> subprocess.Co
     Path(environment["HOME"]).mkdir(parents=True, exist_ok=True)
     Path(environment["TMPDIR"]).mkdir(parents=True, exist_ok=True)
     environment.update(env)
-    return subprocess.run(
-        ["/bin/bash", str(guard)],
-        input=payload,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=environment,
-    )
+    return _execute(["/bin/bash", str(guard)], environment, payload=payload, terminal=terminal)
 
 
 def _registration_payload(session_id: str) -> str:
@@ -289,38 +301,23 @@ def test_an_operator_may_run_a_client_outside_coordination(
 # --- the null case: the guard must still be able to say no ---------------
 
 
-def test_a_tmux_session_without_registration_is_still_refused(tmp_path: Path, answering_endpoint: str) -> None:
-    """The normal terminal path is untouched: identity is reachable there.
-
-    Without this, "allow the unmanaged ones" would be indistinguishable from
-    "allow everyone", and the guard would be decorative.
-    """
-    bin_dir = _fake_tmux(tmp_path, "RealSession")
-    result = _run(
-        REGISTRATION_GUARD,
-        _registration_payload("tmux-1"),
-        tmp_path,
-        TMUX="/tmp/tmux-501/default,1,0",
-        TMUX_PANE="%3",
-        PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-        AGENTSTACK_MCP_URL=answering_endpoint,
-    )
+def test_a_herdr_owner_without_registration_is_still_refused(tmp_path: Path, answering_endpoint: str) -> None:
+    """A terminal owner is known before its tool session is registered."""
+    with _terminal(tmp_path, "RealSession") as terminal:
+        result = _run(REGISTRATION_GUARD, _registration_payload("herdr-1"), tmp_path,
+                      terminal=terminal, AGENTSTACK_MCP_URL=answering_endpoint)
     assert result.returncode == 2, result.stdout + result.stderr
     assert "identity binding is unresolved" in result.stderr
 
 
 def test_a_registered_session_is_allowed(tmp_path: Path, answering_endpoint: str) -> None:
-    session_id = "tmux-2"
+    session_id = "herdr-2"
     flag = Path("/tmp") / f".claude-agent-registered-{session_id}"
     flag.write_text("", encoding="utf-8")
     try:
-        result = _run(
-            REGISTRATION_GUARD,
-            _registration_payload(session_id),
-            tmp_path,
-            TMUX="/tmp/tmux-501/default,1,0",
-            AGENTSTACK_MCP_URL=answering_endpoint,
-        )
+        with _terminal(tmp_path, "RegisteredAgent") as terminal:
+            result = _run(REGISTRATION_GUARD, _registration_payload(session_id), tmp_path,
+                          terminal=terminal, AGENTSTACK_MCP_URL=answering_endpoint)
         assert result.returncode == 0, result.stderr
     finally:
         flag.unlink(missing_ok=True)
@@ -447,7 +444,7 @@ def _record_registration(
     agent_name: str,
     project_key: str,
     caller: str = "",
-    caller_source: str = "tmux-session",
+    caller_source: str = "herdr",
 ) -> int:
     """Drive the real PostToolUse writer, not a hand-made fixture.
 
@@ -496,7 +493,7 @@ def _write_raw_index_record(tmp_path: Path, agent_id: int, record: dict) -> None
     (index / f"{agent_id}.json").write_text(json.dumps(record), encoding="utf-8")
 
 
-def _resolve(tmp_path: Path, session_id: str, **env: str) -> str:
+def _resolve(tmp_path: Path, session_id: str, *, terminal=None, **env: str) -> str:
     """Ask resolve-agent-name.sh who this session is."""
     # The id travels in the environment, never inside the shell string: a
     # hostile value has to reach the code under test, not break the harness.
@@ -509,17 +506,11 @@ def _resolve(tmp_path: Path, session_id: str, **env: str) -> str:
     environment["AGENTSTACK_RUNTIME_DIR"] = str(tmp_path / "runtime")
     environment["AGENTSTACK_SESSION_ID"] = session_id
     environment.update(env)
-    return subprocess.run(
-        ["/bin/bash", "-c", script],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=environment,
-    ).stdout
+    return _execute(["/bin/bash", "-c", script], environment, terminal=terminal).stdout
 
 
-def test_a_registered_session_without_tmux_is_identified(tmp_path: Path) -> None:
-    """Registering is what grants identity -- not being launched from tmux.
+def test_a_registered_session_outside_herdr_is_identified(tmp_path: Path) -> None:
+    """Self-registration can establish identity outside Herdr.
 
     Without this the desktop app and IDE panels stay anonymous even after they
     call register_agent, and the reservation guard has no name to check.
@@ -898,39 +889,14 @@ def test_the_outage_warning_is_repeated_after_ten_minutes(tmp_path: Path) -> Non
 MARK_HOOK = REPO_ROOT / "hooks" / "mark-agent-registered.sh"
 
 
-def _fake_tmux(tmp_path: Path, session_name: str) -> Path:
-    """A tmux that reports one session name, so identity resolution has a source."""
-    bin_dir = tmp_path / "fakebin"
-    bin_dir.mkdir(exist_ok=True)
-    tmux = bin_dir / "tmux"
-    tmux.write_text(
-        "#!/bin/bash\n"
-        'if [ "$1" = "display-message" ]; then\n'
-        f'  printf "%s\\n" "{session_name}"\n'
-        "  exit 0\n"
-        "fi\n"
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    tmux.chmod(0o755)
-    return bin_dir
-
-
-def _run_mark(tmp_path: Path, payload: str, **env: str) -> subprocess.CompletedProcess:
+def _run_mark(tmp_path: Path, payload: str, *, terminal=None, **env: str) -> subprocess.CompletedProcess:
     environment = dict(BASE_ENV)
     environment["HOME"] = str(tmp_path / "home")
     environment["AGENTSTACK_RUNTIME_DIR"] = str(tmp_path / "runtime")
     environment["AGENTSTACK_HOOKS_DIR"] = str(REPO_ROOT / "hooks")
     Path(environment["HOME"]).mkdir(parents=True, exist_ok=True)
     environment.update(env)
-    return subprocess.run(
-        ["/bin/bash", str(MARK_HOOK)],
-        input=payload,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=environment,
-    )
+    return _execute(["/bin/bash", str(MARK_HOOK)], environment, payload=payload, terminal=terminal)
 
 
 def test_registering_a_child_does_not_register_the_parent_session(tmp_path: Path, answering_endpoint: str) -> None:
@@ -940,10 +906,9 @@ def test_registering_a_child_does_not_register_the_parent_session(tmp_path: Path
     created, so a session could clear its own registration guard by registering
     somebody else and never registering itself.
     """
-    session_id = "parent-tmux-1"
+    session_id = "parent-herdr-1"
     flag = Path("/tmp") / f".claude-agent-registered-{session_id}"
     flag.unlink(missing_ok=True)
-    bin_dir = _fake_tmux(tmp_path, "ParentTmux")
     payload = json.dumps(
         {
             "session_id": session_id,
@@ -954,26 +919,21 @@ def test_registering_a_child_does_not_register_the_parent_session(tmp_path: Path
         }
     )
     try:
-        before = _run(REGISTRATION_GUARD, _registration_payload(session_id), tmp_path,
-                      PATH=f"{bin_dir}:{BASE_ENV['PATH']}", TMUX="/tmp/x,1,0", TMUX_PANE="%1",
-                      AGENTSTACK_MCP_URL=answering_endpoint)
-        assert before.returncode == 2
+        with _terminal(tmp_path, "ParentAgent") as terminal:
+            before = _run(REGISTRATION_GUARD, _registration_payload(session_id), tmp_path,
+                          terminal=terminal, AGENTSTACK_MCP_URL=answering_endpoint)
+            assert before.returncode == 2
 
-        result = _run_mark(
-            tmp_path, payload, PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-            TMUX="/tmp/x,1,0", TMUX_PANE="%1",
-            AGENTSTACK_MCP_URL=answering_endpoint,
-        )
-        assert result.returncode == 0, result.stderr  # the child's registration still stands
+            result = _run_mark(tmp_path, payload, terminal=terminal)
+            assert result.returncode == 0, result.stderr
+            assert "registration recorded for another agent" in result.stderr
+            index = tmp_path / "runtime" / "session_index"
+            assert not list(index.glob("*.json"))
+            assert not flag.exists(), "registering a child registered the parent"
 
-        index = tmp_path / "runtime" / "session_index"
-        assert not list(index.glob("*.json")) if index.exists() else True
-        assert not flag.exists(), "registering a child registered the parent"
-
-        after = _run(REGISTRATION_GUARD, _registration_payload(session_id), tmp_path,
-                     PATH=f"{bin_dir}:{BASE_ENV['PATH']}", TMUX="/tmp/x,1,0", TMUX_PANE="%1",
-                     AGENTSTACK_MCP_URL=answering_endpoint)
-        assert after.returncode == 2, "the guard was cleared without a binding"
+            after = _run(REGISTRATION_GUARD, _registration_payload(session_id), tmp_path,
+                         terminal=terminal, AGENTSTACK_MCP_URL=answering_endpoint)
+            assert after.returncode == 2, "the guard was cleared without a binding"
     finally:
         flag.unlink(missing_ok=True)
 
@@ -984,10 +944,9 @@ def test_registering_yourself_does_create_the_flag(tmp_path: Path, answering_end
     Without this, "never create the flag" would pass the test above and break
     every session.
     """
-    session_id = "self-tmux-1"
+    session_id = "self-herdr-1"
     flag = Path("/tmp") / f".claude-agent-registered-{session_id}"
     flag.unlink(missing_ok=True)
-    bin_dir = _fake_tmux(tmp_path, "SelfAgent")
     payload = json.dumps(
         {
             "session_id": session_id,
@@ -998,14 +957,15 @@ def test_registering_yourself_does_create_the_flag(tmp_path: Path, answering_end
         }
     )
     try:
-        result = _run_mark(
-            tmp_path, payload, PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-            TMUX="/tmp/x,1,0", TMUX_PANE="%1",
-            AGENTSTACK_MCP_URL=answering_endpoint,
-        )
-        assert result.returncode == 0, result.stderr
-        assert flag.exists(), "a self registration did not register the session"
-        assert (tmp_path / "runtime" / "session_index" / "92.json").exists()
+        with _terminal(tmp_path, "SelfAgent") as terminal:
+            result = _run_mark(tmp_path, payload, terminal=terminal)
+            assert result.returncode == 0, result.stderr
+            assert flag.exists(), "a self registration did not register the session"
+            row = json.loads((tmp_path / "runtime" / "session_index" / "92.json").read_text())
+            assert row["registered_by"] == "SelfAgent"
+            after = _run(REGISTRATION_GUARD, _registration_payload(session_id), tmp_path,
+                         terminal=terminal, AGENTSTACK_MCP_URL=answering_endpoint)
+            assert after.returncode == 0, after.stderr
     finally:
         flag.unlink(missing_ok=True)
 
@@ -1045,7 +1005,7 @@ def test_the_session_start_reminder_finds_an_existing_binding(tmp_path: Path) ->
     """A resumed session is not a stranger.
 
     The reminder resolves identity the same way the guards do, but it was
-    reading only the environment and tmux, so a client identified by its
+    reading only the environment and terminal state, so a client identified by its
     session binding was told it had no identity and invited to register a new
     one -- the way duplicate agents get created.
     """
@@ -1577,76 +1537,36 @@ def test_a_launcher_name_that_agrees_is_not_a_conflict(
 # --- the round-7 findings ------------------------------------------------
 
 
-def _fake_tmux_session(tmp_path: Path, session_name: str) -> Path:
-    return _fake_tmux(tmp_path, session_name)
-
-
-def test_a_launcher_name_that_disagrees_with_the_tmux_session_is_a_conflict(
-    tmp_path: Path,
+@pytest.mark.parametrize("guard", ["registration", "reservation"])
+def test_a_launcher_name_that_disagrees_with_the_herdr_owner_is_a_conflict(
+    tmp_path: Path, guard: str,
 ) -> None:
-    """Every source is a claim, including the one the resolver never reaches.
-
-    The scan collected the environment and the index but not the tmux session
-    this pane is actually in, and the precedence resolver returns on
-    AGENT_NAME -- so a session whose launcher name disagreed with its tmux
-    session was compared by nobody, and an outage let it write under either.
-    """
-    bin_dir = _fake_tmux_session(tmp_path, "TmuxClaim")
-    for guard, payload in (
-        (REGISTRATION_GUARD, _registration_payload("tmux-conflict")),
-        (REGISTRATION_GUARD, _registration_payload("tmux-conflict")),
-    ):
-        result = _run(
-            guard,
-            payload,
-            tmp_path,
-            AGENT_NAME="EnvClaim",
-            TMUX="/tmp/x,1,0",
-            TMUX_PANE="%9",
-            PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-            # Even during an outage: an outage is not an escape from ambiguity.
-            AGENTSTACK_MCP_URL=UNREACHABLE,
-        )
-        assert result.returncode == 2, result.stdout + result.stderr
-        assert "AGENT IDENTITY CONFLICT" in result.stderr
-
-
-def test_the_edit_guard_agrees_about_the_tmux_conflict(tmp_path: Path) -> None:
+    """Both guards compare launcher and terminal ownership before outage policy."""
     project = tmp_path / "project"
     project.mkdir()
     target = project / "note.md"
     target.write_text("x", encoding="utf-8")
-    bin_dir = _fake_tmux_session(tmp_path, "TmuxClaim")
-    result = _run(
-        RESERVATION_GUARD,
-        _edit_payload("tmux-conflict-2", target),
-        tmp_path,
-        AGENT_NAME="EnvClaim",
-        TMUX="/tmp/x,1,0",
-        TMUX_PANE="%9",
-        PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-        AGENTSTACK_PROTECTED_ROOTS=str(project),
-        AGENTSTACK_MCP_URL=UNREACHABLE,
-    )
+    session_id = "herdr-conflict"
+    if guard == "registration":
+        script, payload = REGISTRATION_GUARD, _registration_payload(session_id)
+    else:
+        script, payload = RESERVATION_GUARD, _edit_payload(session_id, target)
+    with _terminal(tmp_path, "TerminalClaim", project=project) as terminal:
+        result = _run(
+            script, payload, tmp_path, terminal=terminal, AGENT_NAME="EnvClaim",
+            AGENTSTACK_PROTECTED_ROOTS=str(project), AGENTSTACK_PROJECT_KEY=str(project),
+            AGENTSTACK_MCP_URL=UNREACHABLE,
+        )
     assert result.returncode == 2, result.stdout + result.stderr
     assert "AGENT IDENTITY CONFLICT" in result.stderr
 
 
-def test_a_launcher_name_matching_the_tmux_session_is_not_a_conflict(
-    tmp_path: Path,
-) -> None:
-    """The null case: the ordinary launched agent must keep working."""
-    bin_dir = _fake_tmux_session(tmp_path, "SameClaim")
-    result = _run(
-        REGISTRATION_GUARD,
-        _registration_payload("tmux-agrees"),
-        tmp_path,
-        AGENT_NAME="SameClaim",
-        TMUX="/tmp/x,1,0",
-        TMUX_PANE="%9",
-        PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-        AGENTSTACK_MCP_URL=UNREACHABLE,
-    )
+def test_a_launcher_name_matching_the_herdr_owner_is_not_a_conflict(tmp_path: Path) -> None:
+    with _terminal(tmp_path, "SameClaim") as terminal:
+        result = _run(
+            REGISTRATION_GUARD, _registration_payload("herdr-agrees"), tmp_path,
+            terminal=terminal, AGENT_NAME="SameClaim", AGENTSTACK_MCP_URL=UNREACHABLE,
+        )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -1725,175 +1645,95 @@ def test_the_audit_log_does_not_grow_without_bound(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("guard", ["registration", "reservation"])
-def test_stale_pane_metadata_alone_does_not_block_either_guard(
-    tmp_path: Path, guard: str
+@pytest.mark.parametrize("bound", [True, False])
+def test_ambient_tmux_and_legacy_metadata_cannot_supply_or_override_identity(
+    tmp_path: Path, answering_endpoint: str, guard: str, bound: bool,
 ) -> None:
-    """Both guards, because this regressed in the resolver they share."""
-    runtime = tmp_path / "runtime"
-    runtime.mkdir(parents=True, exist_ok=True)
-    (runtime / "agent_name__9").write_text("StaleAgent\n", encoding="utf-8")
-    common = dict(
-        AGENT_NAME="EnvClaim",
-        TMUX="/tmp/x,1,0",
-        TMUX_PANE="%9",
-        AGENTSTACK_MCP_URL=UNREACHABLE,
-    )
-    if guard == "registration":
-        result = _run(
-            REGISTRATION_GUARD, _registration_payload("stale-meta-both"), tmp_path, **common
-        )
-    else:
-        project = tmp_path / "project"
-        project.mkdir()
-        target = project / "note.md"
-        target.write_text("x", encoding="utf-8")
-        result = _run(
-            RESERVATION_GUARD,
-            _edit_payload("stale-meta-both", target),
-            tmp_path,
-            AGENTSTACK_PROTECTED_ROOTS=str(project),
-            **common,
-        )
-    assert "AGENT IDENTITY CONFLICT" not in result.stderr, result.stderr
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_stale_pane_metadata_alone_does_not_block(tmp_path: Path) -> None:
-    """Metadata corroborates a tmux session; it does not claim one.
-
-    A metadata file outlives the pane it describes. Promoting a stale one to an
-    independent claim refused a session whose identity was not in doubt, and
-    the refusal pointed at bindings and environment variables the operator
-    would find nothing wrong with -- a new dead end in the shape of the old one.
-    """
-    runtime = tmp_path / "runtime"
-    runtime.mkdir(parents=True, exist_ok=True)
-    (runtime / "agent_name__9").write_text("StaleAgent\n", encoding="utf-8")
-    # tmux cannot be reached here, so there is no session to corroborate.
-    result = _run(
-        REGISTRATION_GUARD,
-        _registration_payload("stale-meta"),
-        tmp_path,
-        AGENT_NAME="EnvClaim",
-        TMUX="/tmp/x,1,0",
-        TMUX_PANE="%9",
-        AGENTSTACK_MCP_URL=UNREACHABLE,
-    )
-    assert "AGENT IDENTITY CONFLICT" not in result.stderr, result.stderr
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-@pytest.mark.parametrize("guard", ["registration", "reservation"])
-def test_registered_session_ignores_stale_reused_pane_metadata(tmp_path: Path, guard: str) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    session_id = "reused-pane"
-    _record_registration(tmp_path, session_id, 41, "LiveSession", str(project))
-    metadata = tmp_path / "runtime" / "agent_name__9"
-    metadata.write_text("PreviousSession", encoding="utf-8")
-    bin_dir = _fake_tmux_session(tmp_path, "LiveSession")
-    common = dict(AGENT_NAME="LiveSession", TMUX="/tmp/x,1,0", TMUX_PANE="%9",
-                  PATH=f"{bin_dir}:{BASE_ENV['PATH']}", AGENTSTACK_PROJECT_KEY=str(project),
-                  AGENTSTACK_MCP_URL=UNREACHABLE)
-    if guard == "registration":
-        result = _run(REGISTRATION_GUARD, _registration_payload(session_id), tmp_path, **common)
-    else:
-        target = project / "note.md"
-        target.write_text("x", encoding="utf-8")
-        result = _run(RESERVATION_GUARD, _edit_payload(session_id, target), tmp_path,
-                      AGENTSTACK_PROTECTED_ROOTS=str(project), **common)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "AGENT IDENTITY CONFLICT" not in result.stderr
-    assert metadata.read_text() == "PreviousSession"  # observation must not rewrite another identity
-
-
-@pytest.mark.parametrize("mismatch", ["env", "tmux", "registered", "second-registration", "project"])
-def test_stale_metadata_exception_preserves_authoritative_conflicts(tmp_path: Path, mismatch: str) -> None:
-    project = str(tmp_path / "project")
-    session_id = "reused-pane-conflict"
-    _record_registration(tmp_path, session_id, 41,
-                         "OtherAgent" if mismatch == "registered" else "LiveSession",
-                         project + "-other" if mismatch == "project" else project)
-    if mismatch == "second-registration":
-        # The writer correctly refuses a second identity. Exercise the reader's
-        # defensive handling of an already ambiguous saved index explicitly.
-        _bind(tmp_path, 42, session_id, "OtherAgent", project)
-    metadata = tmp_path / "runtime" / "agent_name__9"
-    metadata.write_text("PreviousSession", encoding="utf-8")
-    bin_dir = _fake_tmux_session(tmp_path, "OtherAgent" if mismatch == "tmux" else "LiveSession")
-    result = _run(REGISTRATION_GUARD, _registration_payload(session_id), tmp_path,
-                  AGENT_NAME="OtherAgent" if mismatch == "env" else "LiveSession",
-                  TMUX="/tmp/x,1,0", TMUX_PANE="%9", PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-                  AGENTSTACK_PROJECT_KEY=project, AGENTSTACK_MCP_URL=UNREACHABLE)
-    assert result.returncode == 2, result.stdout + result.stderr
-    assert "AGENT IDENTITY CONFLICT" in result.stderr
-
-
-def test_metadata_that_contradicts_a_live_tmux_session_is_still_a_conflict(
-    tmp_path: Path,
-) -> None:
-    """The null case: corroboration that contradicts is exactly the signal."""
+    target = project / "note.md"
+    target.write_text("x", encoding="utf-8")
+    session_id = "stale-legacy-metadata"
     runtime = tmp_path / "runtime"
-    runtime.mkdir(parents=True, exist_ok=True)
-    (runtime / "agent_name__9").write_text("StaleAgent\n", encoding="utf-8")
-    bin_dir = _fake_tmux_session(tmp_path, "LiveSession")
-    result = _run(
-        REGISTRATION_GUARD,
-        _registration_payload("meta-vs-tmux"),
-        tmp_path,
-        AGENT_NAME="LiveSession",
-        TMUX="/tmp/x,1,0",
-        TMUX_PANE="%9",
-        PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-        AGENTSTACK_MCP_URL=UNREACHABLE,
+    runtime.mkdir(mode=0o700)
+    if bound:
+        assert _record_registration(tmp_path, session_id, 41, "LiveSession", str(project)) == 0
+    metadata = tmp_path / "runtime" / "agent_name__9"
+    metadata.write_text("PreviousSession\n", encoding="utf-8")
+    fake_bin = tmp_path / "legacy-bin"
+    fake_bin.mkdir()
+    called = tmp_path / "legacy-command-called"
+    command = fake_bin / "tmux"
+    command.write_text(f'#!/bin/sh\nprintf called > "{called}"\nprintf "%s\\n" PreviousSession\n')
+    command.chmod(0o700)
+    common = dict(
+        TMUX="/tmp/x,1,0", TMUX_PANE="%9",
+        PATH=f"{fake_bin}:{BASE_ENV['PATH']}", AGENTSTACK_PROJECT_KEY=str(project),
+        AGENTSTACK_PROTECTED_ROOTS=str(project),
     )
-    assert result.returncode == 2, result.stdout + result.stderr
-    assert "AGENT IDENTITY CONFLICT" in result.stderr
-    assert "agent_name_" in result.stderr, "the refusal did not mention the metadata"
+    if guard == "registration":
+        script, payload = REGISTRATION_GUARD, _registration_payload(session_id)
+    else:
+        script, payload = RESERVATION_GUARD, _edit_payload(session_id, target)
+    if bound:
+        with _terminal(tmp_path, "LiveSession", project=project) as terminal:
+            result = _run(script, payload, tmp_path, terminal=terminal, AGENT_NAME="LiveSession",
+                          AGENTSTACK_MCP_URL=UNREACHABLE, **common)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "AGENT IDENTITY CONFLICT" not in result.stderr
+    else:
+        result = _run(script, payload, tmp_path, AGENTSTACK_MCP_URL=answering_endpoint, **common)
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert "UNMANAGED SESSION BLOCKED" in result.stderr
+    assert metadata.read_text() == "PreviousSession\n"
+    assert not called.exists()
 
 
-# --- the round-9 findings ------------------------------------------------
+@pytest.mark.parametrize("mismatch", ["env", "herdr", "registered", "second-registration", "project"])
+def test_only_matching_project_registrations_can_claim_a_herdr_session(tmp_path: Path, mismatch: str) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    session_id = "herdr-claims"
+    assert _record_registration(tmp_path, session_id, 41,
+                                "OtherAgent" if mismatch in {"registered", "project"} else "LiveSession",
+                                str(project) + "-other" if mismatch == "project" else str(project)) == 0
+    if mismatch == "second-registration":
+        # The writer rejects a second identity. The reader must also reject an
+        # already ambiguous index rather than picking one of its records.
+        _bind(tmp_path, 42, session_id, "OtherAgent", str(project))
+    with _terminal(tmp_path, "OtherAgent" if mismatch == "herdr" else "LiveSession", project=project) as terminal:
+        result = _run(
+            REGISTRATION_GUARD, _registration_payload(session_id), tmp_path, terminal=terminal,
+            AGENT_NAME="OtherAgent" if mismatch == "env" else "LiveSession",
+            AGENTSTACK_PROJECT_KEY=str(project), AGENTSTACK_MCP_URL=UNREACHABLE,
+        )
+    if mismatch == "project":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "AGENT IDENTITY CONFLICT" not in result.stderr
+    else:
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert "AGENT IDENTITY CONFLICT" in result.stderr
 
 
 @pytest.mark.parametrize("guard", ["registration", "reservation"])
-def test_placeholder_pane_metadata_does_not_conflict_with_a_live_session(
-    tmp_path: Path, guard: str
-) -> None:
-    """Both guards, because the resolver is where this last regressed.
-
-    The shared scan filtered placeholders; the resolver kept its own copy and
-    did not apply it to pane metadata at all. So "pending-1234" in a metadata
-    file contradicted a real tmux identity and refused the session -- before
-    the transport policy, and before any reservation was even checked.
-    """
-    runtime = tmp_path / "runtime"
-    runtime.mkdir(parents=True, exist_ok=True)
-    (runtime / "agent_name__9").write_text("pending-1234\n", encoding="utf-8")
-    bin_dir = _fake_tmux_session(tmp_path, "LiveAgent")
-    common = dict(
-        TMUX="/tmp/x,1,0",
-        TMUX_PANE="%9",
-        PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-        AGENTSTACK_MCP_URL=UNREACHABLE,
-    )
+def test_placeholder_launcher_name_does_not_conflict_with_a_herdr_owner(tmp_path: Path, guard: str) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "note.md"
+    target.write_text("x", encoding="utf-8")
+    session_id = "placeholder-with-owner"
     if guard == "registration":
-        result = _run(
-            REGISTRATION_GUARD, _registration_payload("placeholder-meta"), tmp_path, **common
-        )
+        script, payload = REGISTRATION_GUARD, _registration_payload(session_id)
     else:
-        project = tmp_path / "project"
-        project.mkdir()
-        target = project / "note.md"
-        target.write_text("x", encoding="utf-8")
+        script, payload = RESERVATION_GUARD, _edit_payload(session_id, target)
+    with _terminal(tmp_path, "LiveAgent", project=project) as terminal:
         result = _run(
-            RESERVATION_GUARD,
-            _edit_payload("placeholder-meta", target),
-            tmp_path,
-            AGENTSTACK_PROTECTED_ROOTS=str(project),
-            **common,
+            script, payload, tmp_path, terminal=terminal, AGENT_NAME="pending-1234",
+            AGENTSTACK_PROTECTED_ROOTS=str(project), AGENTSTACK_PROJECT_KEY=str(project),
+            AGENTSTACK_MCP_URL=UNREACHABLE,
         )
-    assert "AGENT IDENTITY CONFLICT" not in result.stderr, result.stderr
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "AGENT IDENTITY CONFLICT" not in result.stderr
 
 
 def test_a_placeholder_name_leaves_the_session_unmanaged(
@@ -1975,25 +1815,10 @@ def test_a_nonsense_audit_limit_does_not_disable_rotation(tmp_path: Path, value:
 # --- the round-10 findings -----------------------------------------------
 
 
-def test_a_placeholder_env_does_not_hide_a_live_tmux_identity(tmp_path: Path) -> None:
-    """A value that is not an identity must not win the precedence either.
-
-    The resolver returned as soon as AGENT_NAME was set, placeholder or not, so
-    "pending-1234" left in the environment made a real tmux identity -- or a
-    session that had registered perfectly well -- unresolvable.
-    """
-    bin_dir = _fake_tmux_session(tmp_path, "LiveAgent")
-    assert (
-        _resolve(
-            tmp_path,
-            "placeholder-shadow",
-            AGENT_NAME="pending-1234",
-            TMUX="/tmp/x,1,0",
-            TMUX_PANE="%9",
-            PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-        )
-        == "LiveAgent|tmux-session"
-    )
+def test_a_placeholder_env_does_not_hide_a_live_herdr_identity(tmp_path: Path) -> None:
+    with _terminal(tmp_path, "LiveAgent") as terminal:
+        assert _resolve(tmp_path, "placeholder-shadow", terminal=terminal,
+                        AGENT_NAME="pending-1234") == "LiveAgent|herdr"
 
 
 def test_a_placeholder_env_does_not_hide_a_registered_identity(tmp_path: Path) -> None:
@@ -2010,78 +1835,119 @@ def test_a_placeholder_env_does_not_hide_a_registered_identity(tmp_path: Path) -
     )
 
 
-@pytest.mark.parametrize(
-    ("label", "tmux_env"),
-    [
-        ("a pane still called pending-*", {"TMUX": "/tmp/x,1,0", "TMUX_PANE": "%9", "_session": "pending-1234"}),
-        ("TMUX inherited without a pane", {"TMUX": "/tmp/x,1,0"}),
-        ("a pane whose session cannot be read", {"TMUX": "/tmp/x,1,0", "TMUX_PANE": "%9"}),
-    ],
-)
+@pytest.mark.parametrize("evidence", ["unbound-label", "placeholder-owner", "ambient", "unavailable"])
 @pytest.mark.parametrize("guard", ["registration", "reservation"])
-def test_unresolved_tmux_state_is_not_an_identity_source(
-    tmp_path: Path, answering_endpoint: str, label: str, tmux_env: dict, guard: str
+def test_guards_distinguish_unmanaged_herdr_from_unavailable_identity(
+    tmp_path: Path, answering_endpoint: str, evidence: str, guard: str,
 ) -> None:
-    """Being inside tmux is not an identity.
-
-    Counting any tmux variable as a source classed these sessions as managed,
-    so the explicit opt-out could not reach the state they are actually in --
-    which is the common one right after a launcher starts a pane.
-    """
-    env = dict(tmux_env)
-    session = env.pop("_session", None)
-    if session:
-        env["PATH"] = f"{_fake_tmux_session(tmp_path, session)}:{BASE_ENV['PATH']}"
-    env["AGENTSTACK_UNMANAGED_SESSION_POLICY"] = "warn-open"
-    env["AGENTSTACK_MCP_URL"] = answering_endpoint
-    if guard == "registration":
-        result = _run(REGISTRATION_GUARD, _registration_payload("tmux-unresolved"), tmp_path, **env)
-    else:
-        project = tmp_path / "project"
-        project.mkdir()
-        target = project / "note.md"
-        target.write_text("x", encoding="utf-8")
-        result = _run(
-            RESERVATION_GUARD,
-            _edit_payload("tmux-unresolved", target),
-            tmp_path,
-            AGENTSTACK_PROTECTED_ROOTS=str(project),
-            **env,
-        )
-    assert result.returncode == 0, f"{label}: {result.stdout + result.stderr}"
-
-
-@pytest.mark.parametrize("guard", ["registration", "reservation"])
-def test_a_real_exact_session_is_still_an_identity_source(
-    tmp_path: Path, answering_endpoint: str, guard: str
-) -> None:
-    """The null case: a launched agent is managed and must register."""
-    bin_dir = _fake_tmux_session(tmp_path, "RealAgent")
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "note.md"
+    target.write_text("x", encoding="utf-8")
+    session_id = "herdr-unresolved"
     env = dict(
-        TMUX="/tmp/x,1,0",
-        TMUX_PANE="%9",
-        PATH=f"{bin_dir}:{BASE_ENV['PATH']}",
-        AGENTSTACK_UNMANAGED_SESSION_POLICY="warn-open",
-        AGENTSTACK_MCP_URL=answering_endpoint,
+        AGENTSTACK_UNMANAGED_SESSION_POLICY="warn-open", AGENTSTACK_MCP_URL=answering_endpoint,
+        AGENTSTACK_PROTECTED_ROOTS=str(project), AGENTSTACK_PROJECT_KEY=str(project),
     )
     if guard == "registration":
-        result = _run(REGISTRATION_GUARD, _registration_payload("tmux-real"), tmp_path, **env)
+        script, payload = REGISTRATION_GUARD, _registration_payload(session_id)
+    else:
+        script, payload = RESERVATION_GUARD, _edit_payload(session_id, target)
+    if evidence in {"unbound-label", "placeholder-owner"}:
+        owner = "pending-1234" if evidence == "placeholder-owner" else None
+        with _terminal(tmp_path, owner, label="ContextOnly", project=project) as terminal:
+            result = _run(script, payload, tmp_path, terminal=terminal, **env)
+    else:
+        absent = str(tmp_path.resolve() / "absent.sock")
+        env.update(HERDR_ENV="1", HERDR_SOCKET_PATH=absent, AGENTSTACK_HERDR_SOCKET=absent,
+                   AGENTSTACK_PYTHON=sys.executable)
+        if evidence == "unavailable":
+            env["HERDR_PANE_ID"] = "1:1"
+        result = _run(script, payload, tmp_path, **env)
+    if evidence == "unavailable":
         assert result.returncode == 2, result.stdout + result.stderr
+        assert "AGENT IDENTITY CONFLICT" in result.stderr
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "systemMessage" in result.stdout
+
+
+@pytest.mark.parametrize("guard", [REGISTRATION_GUARD, RESERVATION_GUARD])
+@pytest.mark.parametrize("interpreter", ["/usr/bin/false", "/usr/bin/true", "./missing-python"])
+def test_claimed_herdr_identity_with_interpreter_failure_is_refused(
+    tmp_path: Path, answering_endpoint: str, guard: Path, interpreter: str,
+) -> None:
+    session_id = "claimed-herdr-helper-failure"
+    if guard == REGISTRATION_GUARD:
+        payload = _registration_payload(session_id)
+    else:
+        payload = _edit_payload(session_id, tmp_path / "note.md")
+    state = tmp_path / "home" / ".agentstack"
+    state.mkdir(parents=True)
+    (state / "env.sh").write_text(f"export AGENTSTACK_PYTHON={shlex.quote(interpreter)}\n")
+    with _terminal(tmp_path, None) as terminal:
+        result = _run(guard, payload, tmp_path, terminal=terminal, AGENTSTACK_PYTHON="",
+                      AGENTSTACK_MCP_URL=answering_endpoint, AGENTSTACK_UNMANAGED_SESSION_POLICY="warn-open",
+                      AGENTSTACK_PROTECTED_ROOTS=str(tmp_path), AGENTSTACK_PROJECT_KEY=str(tmp_path))
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "AGENT IDENTITY CONFLICT" in result.stderr
+
+
+def test_resolver_preserves_claimed_herdr_failure_before_using_a_conversation_index(tmp_path: Path) -> None:
+    project = str(tmp_path)
+    session_id = "herdr-failure-with-index"
+    assert _record_registration(tmp_path, session_id, 41, "IndexedAgent", project) == 0
+    assert _resolve(tmp_path, session_id, AGENTSTACK_LOOKUP_PROJECT_KEY=project) == "IndexedAgent|session-index"
+    with _terminal(tmp_path, None) as terminal:
+        assert _resolve(tmp_path, session_id, terminal=terminal, AGENTSTACK_PYTHON="/usr/bin/false",
+                        AGENTSTACK_LOOKUP_PROJECT_KEY=project) == "|identity-conflict"
+
+
+def test_bare_herdr_guard_reads_the_installed_python(tmp_path: Path, answering_endpoint: str) -> None:
+    state = tmp_path / "home" / ".agentstack"
+    state.mkdir(parents=True)
+    interpreter = tmp_path / "installed-python"
+    called = tmp_path / "installed-python-called"
+    diagnostics = tmp_path / "installed-python-errors"
+    interpreter.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(called))}\n"
+                           f"exec {shlex.quote(sys.executable)} \"$@\" 2>>{shlex.quote(str(diagnostics))}\n")
+    interpreter.chmod(0o700)
+    (state / "env.sh").write_text(f"export AGENTSTACK_PYTHON={shlex.quote(str(interpreter))}\n")
+    with _terminal(tmp_path, "ExistingAgent") as terminal:
+        result = _run(REGISTRATION_GUARD, _registration_payload("herdr-installed-python"), tmp_path,
+                      terminal=terminal, AGENTSTACK_PYTHON="", AGENTSTACK_MCP_URL=answering_endpoint)
+    assert called.exists()
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "identity binding is unresolved" in result.stderr, result.stderr + diagnostics.read_text()
+
+
+@pytest.mark.parametrize("guard", ["registration", "reservation"])
+def test_an_exact_herdr_owner_is_managed_even_with_warn_open(
+    tmp_path: Path, answering_endpoint: str, guard: str,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "note.md"
+    target.write_text("x", encoding="utf-8")
+    session_id = "herdr-real-owner"
+    if guard == "registration":
+        script, payload = REGISTRATION_GUARD, _registration_payload(session_id)
+    else:
+        script, payload = RESERVATION_GUARD, _edit_payload(session_id, target)
+    with _terminal(tmp_path, "RealAgent", project=project) as terminal:
+        result = _run(
+            script, payload, tmp_path, terminal=terminal,
+            AGENTSTACK_UNMANAGED_SESSION_POLICY="warn-open",
+            AGENTSTACK_MCP_URL=answering_endpoint,
+            AGENTSTACK_PROTECTED_ROOTS=str(project), AGENTSTACK_PROJECT_KEY=str(project),
+        )
+    assert result.returncode == 2, result.stdout + result.stderr
+    if guard == "registration":
         assert "identity binding is unresolved" in result.stderr
     else:
-        project = tmp_path / "project"
-        project.mkdir()
-        target = project / "note.md"
-        target.write_text("x", encoding="utf-8")
-        result = _run(
-            RESERVATION_GUARD,
-            _edit_payload("tmux-real", target),
-            tmp_path,
-            AGENTSTACK_PROTECTED_ROOTS=str(project),
-            **env,
-        )
-        # It has an identity, so it is held to the reservation check.
-        assert "UNMANAGED SESSION" not in result.stderr, result.stderr
+        assert "FILE RESERVATION REQUIRED" in result.stderr
+        assert "UNMANAGED SESSION" not in result.stderr
+
 
 # User-scoped instructions must never turn guard refusals back into raw signup.
 @pytest.mark.parametrize('guard',[REGISTRATION_GUARD,RESERVATION_GUARD])
@@ -2111,12 +1977,14 @@ def test_instruction_catalog_preserves_block_and_never_requests_raw_signup(tmp_p
     finally:marker.unlink(missing_ok=True)
 
 
-def test_clear_keeps_tmux_identity_and_uses_same_identity_recovery_notice(tmp_path,answering_endpoint):
+def test_clear_keeps_herdr_identity_and_uses_same_identity_recovery_notice(tmp_path, answering_endpoint):
     import uuid
-    bins=_fake_tmux_session(tmp_path,'ExistingIdentity')
-    result=_run(REGISTRATION_GUARD,_registration_payload('pr5-clear-'+uuid.uuid4().hex),tmp_path,
-                AGENTSTACK_MCP_URL=answering_endpoint,TMUX='/tmp/fixture,1,0',TMUX_PANE='%9',PATH=f"{bins}:{BASE_ENV['PATH']}")
-    assert result.returncode==2
-    assert 'identity binding is unresolved' in result.stderr
-    assert 'not participating in ORRERY' not in result.stderr and 'agent-start <workdir>' not in result.stderr
-    assert 'register_agent' not in result.stderr and 'ensure_project' not in result.stderr
+    with _terminal(tmp_path, "ExistingIdentity") as terminal:
+        result = _run(
+            REGISTRATION_GUARD, _registration_payload("pr5-clear-" + uuid.uuid4().hex),
+            tmp_path, terminal=terminal, AGENTSTACK_MCP_URL=answering_endpoint,
+        )
+    assert result.returncode == 2
+    assert "identity binding is unresolved" in result.stderr
+    assert "not participating in ORRERY" not in result.stderr and "agent-start <workdir>" not in result.stderr
+    assert "register_agent" not in result.stderr and "ensure_project" not in result.stderr

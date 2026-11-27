@@ -305,7 +305,7 @@ def test_the_start_watch_ends_by_its_launcher_deadline_after_a_slow_start(tmp_pa
     script = (
         "CODEX_WATCH_END_BY=105\nINJECTION_VERIFIED=false\n"
         f"POLLS={shlex.quote(str(tmp_path / 'polls'))}\n"
-        "tmux() { :; }\n"
+        "ags_bound_terminal() { [[ \"$1 $2\" == 'read Child' ]]; }\n"
         "codex_session_alive() { return 0; }\n"
         "codex_initial_task_status() { echo unknown; }\n"
         "spawn_note() { :; }\n"

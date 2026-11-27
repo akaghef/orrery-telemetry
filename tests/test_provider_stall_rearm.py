@@ -5,14 +5,10 @@ import copy
 import json
 import os
 from pathlib import Path
-import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
 import textwrap
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -37,7 +33,7 @@ def sample(capture, text=FRAME, *, name="ChildCurie", agent_id=2):
     # second notification, rather than failing just because a helper is absent.
     observe = getattr(stalls, "observe", stalls.classify)
     return dict(name=name, agent_id=agent_id, project_key="/project",
-                generation="101:$1:17", parent="ParentNewton", capture_id=capture,
+                generation="101:term_first:17", parent="ParentNewton", capture_id=capture,
                 evidence=observe(text))
 
 
@@ -100,7 +96,7 @@ def test_retry_is_claimed_once_even_when_delivery_is_uncertain(tmp_path, result)
     for capture in range(30, 36):
         monitor.tick([sample(capture, frame)], now=100 + capture)
     assert len(sent) == 2
-    assert monitor.view("ChildCurie", "101:$1:17")["notification_status"] == result
+    assert monitor.view("ChildCurie", "101:term_first:17")["notification_status"] == result
 
 
 @pytest.mark.parametrize("frame", [
@@ -202,15 +198,16 @@ def test_sampler_supplies_history_for_retry_without_another_capture(monkeypatch,
     monitor, sent, _ = start(path)
     frame = retry() + CHROME
     captures = []
-    def capture(args, **kwargs):
-        captures.append(args)
-        return SimpleNamespace(returncode=0, stdout=frame)
-    monkeypatch.setattr(server, "_tmux_run", capture)
+    def capture(name, **kwargs):
+        captures.append(name)
+        return frame
+
+    monkeypatch.setattr(server, "_terminal_capture", capture)
     monkeypatch.setattr(server, "_rt_cache", {})
     monkeypatch.setattr(server, "_provider_captures", {})
     for capture_id in (30, 40):
         monkeypatch.setattr(server.time, "monotonic", lambda: capture_id)
-        server._agent_runtime("ChildCurie", 101, "$1")
+        server._agent_runtime("ChildCurie", 101, "term_first")
         row = sample(capture_id)
         row["evidence"] = server._provider_captures["ChildCurie"][2]
         monitor.tick([row], now=100 + capture_id)
@@ -330,54 +327,44 @@ def test_pending_retry_is_not_confirmed_by_a_different_capture_boundary(tmp_path
 
 
 @pytest.mark.parametrize("width", [60, 100])
-def test_redacted_stop_and_retry_in_owned_tmux_pane(tmp_path, width):
-    """Replay saved/redacted stop chrome plus a synthetic retry, without input.
+def test_redacted_stop_and_retry_in_owned_herdr_pane(tmp_path, width):
+    """Replay saved stop chrome and a fixture retry without typing into a terminal."""
+    from _herdr_fixture import running_herdr, wait_until
 
-    The writer only prints fixture frames. No agent, default tmux socket, Mail
-    transport, or live pane is used. The separate sampler unit checks sharing.
-    """
-    if not shutil.which("tmux"):
-        pytest.skip("tmux unavailable")
     frame_path = tmp_path / "frame.txt"
     frame_path.write_text(fold(HISTORY, width) + CHROME)
-    writer = """import pathlib,sys,time
-p=pathlib.Path(sys.argv[1]); old=None
+    writer = """import os, pathlib, sys, time
+assert os.get_terminal_size().columns == int(sys.argv[2])
+p = pathlib.Path(sys.argv[1])
+old = None
 while True:
-    text=p.read_text()
-    if text!=old:
-        print('\\x1b[2J\\x1b[3J\\x1b[H'+text,flush=True);old=text
+    text = p.read_text()
+    if text != old:
+        print('\\x1b[2J\\x1b[3J\\x1b[H' + text, flush=True)
+        old = text
     time.sleep(.02)
 """
-    env = {**os.environ, "TMUX": ""}
-    with tempfile.TemporaryDirectory(prefix="stall-retry-", dir="/private/tmp" if Path("/private/tmp").is_dir() else None) as directory:
-        socket = directory + "/s"
-        def tmux(*args):
-            return subprocess.run(["tmux", "-f", "/dev/null", "-S", socket, *args],
-                env=env, capture_output=True, text=True, timeout=5, check=True)
-        try:
-            tmux("new-session", "-d", "-s", "FixtureRetry", "-x", str(width), "-y", "40",
-                shlex.join([sys.executable, "-c", writer, str(frame_path)]))
-            def capture(expected):
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline:
-                    text = tmux("capture-pane", "-p", "-J", "-t", "FixtureRetry", "-S", "-45").stdout
-                    if text.count("Selected model") == expected and "sol medium" in text:
-                        return text
-                    time.sleep(.02)
-                pytest.fail("fixture pane did not paint: " + repr(text))
-            first = capture(1)
-            monitor, sent, _ = start(tmp_path / "state.json")
-            # Use native-captured history as the initial anchor; unchanged
-            # redraw must agree with the saved redacted frame's boundary.
-            monitor.tick([sample(30, first)], now=110)
-            monitor.tick([sample(40, first)], now=115)
-            assert len(sent) == 1
-            frame_path.write_text(fold(retry(), width) + CHROME)
-            second = capture(2)
-            monitor.tick([sample(50, second)], now=120)
-            assert len(sent) == 1
-            monitor.tick([sample(60, second)], now=125)
-            assert len(sent) == 2
-        finally:
-            subprocess.run(["tmux", "-S", socket, "kill-server"], env=env,
-                capture_output=True, timeout=5)
+    with running_herdr(headless_geometry=(width + 1, 40)) as (_, client):
+        target = client.launch(
+            "FixtureRetry", str(tmp_path), [sys.executable, "-c", writer, str(frame_path), str(width)],
+        )
+
+        def capture(expected):
+            def frame():
+                text = client.read(target, source="recent-unwrapped", lines=45)
+                return text if text.count("Selected model") == expected and "sol medium" in text else None
+
+            return wait_until(frame)
+
+        first = capture(1)
+        monitor, sent, _ = start(tmp_path / "state.json")
+        # An unchanged redraw must agree with the saved frame's boundary.
+        monitor.tick([sample(30, first)], now=110)
+        monitor.tick([sample(40, first)], now=115)
+        assert len(sent) == 1
+        frame_path.write_text(fold(retry(), width) + CHROME)
+        second = capture(2)
+        monitor.tick([sample(50, second)], now=120)
+        assert len(sent) == 1
+        monitor.tick([sample(60, second)], now=125)
+        assert len(sent) == 2

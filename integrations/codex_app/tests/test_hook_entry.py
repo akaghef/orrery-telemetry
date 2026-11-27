@@ -234,5 +234,6 @@ def test_session_start_response_supplies_exact_proxy_bootstrap_identity():
     assert "agent_id=null" in context
     assert "agentstack.bootstrap" in context
     assert "AGENT_NAME" in context
-    assert "TMUX" in context
+    assert "HERDR_SOCKET_PATH" in context
+    assert "HERDR_PANE_ID" in context
     assert "identity is unknown" in context

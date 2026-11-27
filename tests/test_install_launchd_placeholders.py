@@ -119,6 +119,8 @@ def test_child_and_profile_settings_survive_every_service_writer(tmp_path, write
         "AGENTSTACK_CODEX_ADD_DIRS": path + '/add-dirs',
         "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": "17",
         "AGENTSTACK_CODEX_BIN": path + '/codex',
+        "AGENTSTACK_HERDR_BIN": path + '/herdr',
+        "AGENTSTACK_HERDR_SOCKET": path + '/herdr.sock',
         "AGENTSTACK_PORTRAITS_DIR": path + '/portraits',
         "AGENTSTACK_CUSTOM_PORTRAITS": path + '/custom',
         "AGENTSTACK_CODEX_MODELS": "codex-fixture-1,codex-fixture-2",

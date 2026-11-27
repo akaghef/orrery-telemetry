@@ -48,7 +48,7 @@ def _session(cmd, title=""):
 
 @pytest.fixture
 def world(monkeypatch, tmp_path):
-    """Live sessions in tmux, and a Mail history behind them."""
+    """Live Herdr terminals, and a Mail history behind them."""
     db = tmp_path / "storage.sqlite3"
     history = [(f"OldAgent{i:04d}", "claude-code", "2026-01-01T00:00:00", None) for i in range(300)]
     _db(db, history + [
@@ -63,7 +63,7 @@ def world(monkeypatch, tmp_path):
                 "plain-shell": _session("zsh")}
     monkeypatch.setattr(server, "DB_PATH", str(db))
     monkeypatch.setattr(server, "_project_key", lambda: PROJECT)
-    monkeypatch.setattr(server, "tmux_state", lambda: sessions)
+    monkeypatch.setattr(server, "terminal_sessions", lambda: sessions)
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: None)
     monkeypatch.setattr(server, "_codex_app_runtimes",
                         lambda: {"AppAgent": {"model": "gpt-5.6-sol"}})
@@ -99,10 +99,7 @@ def test_exit_kill_and_jump_never_build_the_whole_history(world, monkeypatch):
         raise AssertionError("build_agents called for one agent")
     monkeypatch.setattr(server, "build_agents", forbidden)
     monkeypatch.setattr(server, "_has_session", lambda name: name in world)
-    monkeypatch.setattr(server, "_tmux", lambda *_a, **_k: "")
     monkeypatch.setattr(server.subprocess, "run", lambda *_a, **_k: server.subprocess.CompletedProcess([], 0, "", ""))
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, None, server, lambda *a, **kw: server.subprocess.CompletedProcess([], 0, "", ""))
     monkeypatch.setattr(server.time, "sleep", lambda _s: None)
     # Refusals and acceptances both come from the lookup, never an enumeration error.
     assert "running" in server.do_kill("LiveClaude")["error"]

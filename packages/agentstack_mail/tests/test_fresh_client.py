@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -34,18 +36,56 @@ def test_startup_projection_is_finite_and_health_pins_instance_without_credentia
             assert result['server_config']==str(runtime.root/'config.json') and result['mail_instance_id']==runtime.config['instance_id']
             binding=_read_private(Path(registered['binding_path']))
             assert binding['registration_token'] not in json.dumps(result)
-            async def wire(endpoint,tool,args):
+            async def wire(endpoint,tool,args,*,network_timeout):
                 assert endpoint==ENDPOINT and tool=='health_check'
                 assert args=={'expected_server_instance_id':runtime.config['instance_id']}
+                assert network_timeout==2
                 return await runtime.core.health(**args)
             monkeypatch.setattr(fresh_client,'_http',wire)
             assert await fresh_client.startup_health(client.path)=={'ok':True,'mail_instance_id':runtime.config['instance_id']}
-            async def wrong(*args):return {'mail_instance_id':'0'*32}
+            async def wrong(*args,**kwargs):return {'mail_instance_id':'0'*32}
             monkeypatch.setattr(fresh_client,'_http',wrong)
             with pytest.raises(B1Error,match='FRESH_SERVICE_MISMATCH'):await fresh_client.startup_health(client.path)
             assert await snapshot(runtime)==before
         finally:await runtime.close()
     asyncio.run(scenario())
+
+
+def test_startup_health_times_network_after_sdk_construction(monkeypatch):
+    instance='f'*32
+    calls=[]
+
+    @asynccontextmanager
+    async def timer(seconds):
+        assert calls==['construct'] and seconds==2
+        calls.append('timer')
+        yield
+        calls.append('complete')
+
+    class Client:
+        def __init__(self,endpoint,*,timeout):
+            assert endpoint==ENDPOINT and timeout==20 and not calls
+            calls.append('construct')
+
+        async def __aenter__(self):
+            assert calls[-1]=='timer'
+            return self
+
+        async def __aexit__(self,*_):
+            assert calls[-1]=='call'
+
+        async def call_tool(self,tool,arguments,*,raise_on_error):
+            assert (tool,arguments,raise_on_error)==(
+                'health_check',{'expected_server_instance_id':instance},False)
+            calls.append('call')
+            return SimpleNamespace(is_error=False,data={'mail_instance_id':instance})
+
+    monkeypatch.setattr(fresh_client,'startup_projection',
+        lambda _:dict(endpoint=ENDPOINT,mail_instance_id=instance))
+    monkeypatch.setattr(fresh_client,'Client',Client)
+    monkeypatch.setattr(fresh_client.asyncio,'timeout',timer)
+    assert asyncio.run(fresh_client.startup_health('fixture'))=={'ok':True,'mail_instance_id':instance}
+    assert calls==['construct','timer','call','complete']
 
 
 def test_startup_projection_refuses_unprepared_and_isolated_context(tmp_path):

@@ -147,7 +147,7 @@ Run the completed config with a private HOME, unused port, passthrough and an ab
 
 ```sh
 fixture=$(mktemp -d)
-HOME="$fixture" TMUX_TMPDIR="$fixture" .venv/bin/python -m pytest -q -o addopts= packages/agentstack_mail/tests/test_global_server_s2c.py
+HOME="$fixture" .venv/bin/python -m pytest -q -o addopts= packages/agentstack_mail/tests/test_global_server_s2c.py
 ```
 
 The suite covers real HTTP lifecycle/catalog, UUID interruptions, fresh publication checkpoints, 10000 expired rows and index SEARCH, force inspect recovery, macro atomicity, retired expired history, approval/block priority and receipt admission before SQLite open.

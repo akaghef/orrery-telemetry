@@ -2,7 +2,7 @@
 
 The protected dashboard client is a preparation root, not an implicit task
 parent. Only bounded public projections leave this module. Legacy Mail,
-credentials, process discovery and default tmux sockets are never consulted.
+credentials, process discovery and default terminal sockets are never consulted.
 """
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import asyncio
 import os
 from pathlib import Path
 import re
-import runpy
 import time
 import threading
 from uuid import UUID, uuid4
@@ -97,6 +96,7 @@ class Backend:
         finally:await runtime.close()
 
     async def roster(self):
+        from agentstack_mail.fresh_delivery import ROUTE_FILE
         from agentstack_mail.fresh_targets import Targets, Selected
         from agentstack_mail.fresh_end import read_run_end
         context, proof = self.client._load()
@@ -136,10 +136,10 @@ class Backend:
                             raise B1Error('FRESH_LAUNCH_RECEIPT_MISMATCH')
                         row.update(native_session_id=receipt['native_session_id'],
                             native_ready=outcome is None or outcome.kind=='normal')
-                        if len(selections)<128 and (run/'tmux.json').exists():
-                            route=_read_private(run/'tmux.json');pinned(client,route)
+                        if len(selections)<128 and (run/ROUTE_FILE).exists():
+                            route=_read_private(run/ROUTE_FILE);pinned(client,route)
                             Targets.validate_display_route(route)
-                            if route.get('launch_id')!=launch_id:raise B1Error('FRESH_TMUX_TARGET_CHANGED')
+                            if route.get('launch_id')!=launch_id:raise B1Error('FRESH_TERMINAL_TARGET_CHANGED')
                             from agentstack_mail.storage_origin_contract import digest
                             signature=digest(dict(context=client.context_digest,intent=intent,receipt=receipt,route=route,
                                 ended=outcome.record if outcome is not None else None))
@@ -295,9 +295,11 @@ class Backend:
                     mail_instance_id=record['mail_instance_id'],mail_agent_id=record['mail_agent_id'])
 
     def _transport(self):
+        from agentstack_mail.fresh_delivery import terminal_client
         path=os.environ.get('AGENTSTACK_FRESH_DASHBOARD_SOCKET')
         if not path:raise B1Error('FRESH_DASHBOARD_SOCKET_REQUIRED')
-        return runpy.run_path(str(self.root/'bin/lib/runtime_tmux.py'))['Transport'](path)
+        try:return terminal_client(self.root,path)
+        except (OSError,RuntimeError):raise B1Error('FRESH_DASHBOARD_SOCKET_UNAVAILABLE') from None
 
     async def spawn_status(self, name=None, ref=None):
         row=await self.resolve(name=name,ref=ref)

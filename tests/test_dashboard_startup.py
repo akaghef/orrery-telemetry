@@ -32,7 +32,7 @@ def test_main_serves_dashboard_without_cleanup_process_or_reverse_dns(monkeypatc
     cleanup = Mock()
     monkeypatch.setattr(server, "subprocess", SimpleNamespace(run=cleanup))
     monkeypatch.setattr(server, "_start_supervisor_watchdog", lambda: None)
-    # Its first pass reads the real runtime and runs tmux per child; a thread
+    # Its first pass reads the real runtime and probes a native terminal per child; a thread
     # left running from here called later tests' subprocess stubs.
     monkeypatch.setattr(server, "_start_child_resume_maintenance", lambda: None)
     monkeypatch.setattr(server, "_start_provider_stall_monitor", lambda: None)

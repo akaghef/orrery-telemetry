@@ -142,7 +142,7 @@ class Backend:
         launch=result.get('launch_status')
         if (payload.get('open',True) and not payload.get('prepare_only',False)
                 and launch and launch['phase'] in ('gated','running') and not launch['operator_required']):
-            target_api=api['runtime_tmux_api']()
+            target_api=api['runtime_herdr_api']()
             try:
                 targets=target_api['module_api']('runtime_target')['Targets'](self.operator,api=api,transport_api=target_api)
                 aid=result.get('agent_id')
@@ -152,9 +152,9 @@ class Backend:
                 attached,_=targets.execute('attach',aid,operator=True,print_only=True)
                 # Re-admit immediately before the existing terminal adapter.
                 checked,_=targets.execute('attach',aid,operator=True,print_only=True)
-                if attached['state_sha256']!=checked['state_sha256']:raise BackendError('TMUX_TARGET_CHANGED')
+                if attached['state_sha256']!=checked['state_sha256']:raise BackendError('HERDR_TARGET_CHANGED')
                 # The terminal executes the common CLI, which checks again after
-                # the adapter/WT handoff. Printed tmux argv is diagnostic only.
+                # the adapter/WT handoff. Printed Herdr argv is diagnostic only.
                 entry=Path(__file__).resolve().parents[1]/'bin/lib/runtime_client.py'
                 opened=open_terminal([__import__('sys').executable,str(entry),'attach','--operator',
                     '--runtime-mode','global','--server-config',str(self.operator.path),

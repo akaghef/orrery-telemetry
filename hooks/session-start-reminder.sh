@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # A second provider in the hook's ancestry identifies a nested launch even
-# through shell wrappers and with the CLAUDECODE value inherited from tmux.
+# through shell wrappers and with the CLAUDECODE value inherited from Herdr.
 is_nested_claude_session() {
     local pid="$PPID" depth row parent command args executable script seen_claude=0
     for ((depth = 0; pid > 1 && depth < 16; depth++)); do
@@ -460,16 +460,10 @@ if mail_server_is_answering; then
 fi
 
 mkdir -p "$RUNTIME_DIR" 2>/dev/null
-if [ -n "${TMUX_PANE:-}" ]; then
-    CURRENT_SESSION=$(tmux display-message -t "$TMUX_PANE" -p '#S' 2>/dev/null)
-else
-    CURRENT_SESSION=$(tmux display-message -p '#S' 2>/dev/null)
-fi
-printf '%s src=%s resolved=%q AGENT_NAME=%q TMUX_PANE=%q TMUX=%s sess=%q\n' \
+printf '%s src=%s resolved=%q AGENT_NAME=%q herdr=%s\n' \
     "$(date '+%Y-%m-%dT%H:%M:%S')" \
-    "$RESOLVED_AGENT_SRC" "${RESOLVED_AGENT:-}" "${AGENT_NAME:-}" "${TMUX_PANE:-}" \
-    "$([ -n "${TMUX:-}" ] && echo yes || echo no)" \
-    "${CURRENT_SESSION:-}" \
+    "$RESOLVED_AGENT_SRC" "${RESOLVED_AGENT:-}" "${AGENT_NAME:-}" \
+    "$([ -n "${HERDR_PANE_ID:-}" ] && echo yes || echo no)" \
     >> "$RUNTIME_DIR/session-start-resolve.log" 2>/dev/null
 
 INSTRUCTION_ENGINE="$HOOKS_DIR/../bin/lib/instruction_blocks.py"

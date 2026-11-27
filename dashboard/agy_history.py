@@ -67,9 +67,9 @@ def _receipt_lock(path):
         os.close(descriptor)
 
 
-def prepare(runtime, home, name, agent_id, project_key, workspace, tmux):
-    target, session_id, created, pid = tmux.split("|")
-    if (name != target or not re.fullmatch(r"\$[0-9]+", session_id)
+def prepare(runtime, home, name, agent_id, project_key, workspace, terminal_identity):
+    target, session_id, created, pid = terminal_identity.split("|")
+    if (name != target or not re.fullmatch(r"term_[A-Za-z0-9_-]+", session_id)
             or int(created) <= 0 or int(pid) <= 0 or int(agent_id) <= 0 or not project_key):
         raise ValueError("invalid session identity")
     index = _index(runtime, name)
@@ -79,8 +79,8 @@ def prepare(runtime, home, name, agent_id, project_key, workspace, tmux):
         raise ValueError("invalid history directory")
     launch_id = uuid4().hex
     _atomic_json(index, dict(
-        schema=1, agent_name=name, agent_id=int(agent_id), project_key=project_key,
-        launch_id=launch_id, session_id=session_id, created=int(created), tmux_pid=int(pid),
+        schema=2, agent_name=name, agent_id=int(agent_id), project_key=project_key,
+        launch_id=launch_id, session_id=session_id, created=int(created), identity_pid=int(pid),
         home=str(Path(home).resolve()), workspace=str(Path(workspace).resolve()),
     ))
     return launch_id
@@ -133,12 +133,12 @@ def binding(runtime, name, registration, session=None):
     try:
         index = _index(runtime, name)
         launch = _read(index)
-        if (launch.get("schema") != 1 or launch.get("agent_name") != name
+        if (launch.get("schema") not in {1, 2} or launch.get("agent_name") != name
                 or launch.get("agent_id") != registration.get("agent_id")
                 or launch.get("project_key") != registration.get("project_key")):
             return unbound("identity_mismatch")
-        if session is not None and any(launch.get(k) != session.get(k)
-                                       for k in ("session_id", "created", "tmux_pid")):
+        if session is not None and (launch.get("schema") != 2 or any(
+                launch.get(key) != session.get(key) for key in ("session_id", "created", "identity_pid"))):
             return dict(unbound("receipt_predates_session"), history_binding="stale")
         path = _receipt(index, launch)
         receipt = _read(path)

@@ -87,7 +87,7 @@ EXIT_WRITE_FAILED = 6
 # Sources resolve-agent-name.sh reports that identify one agent. Anything else
 # (identity-conflict, placeholder-env, unconfirmed-metafile) is a caller whose
 # identity was refused, not an absent one.
-_SOURCES_THAT_MAY_BIND = {"none", "env", "tmux-session", "metafile+tmux-session", "session-index"}
+_SOURCES_THAT_MAY_BIND = {"none", "env", "herdr", "session-index"}
 
 
 def _bindings_for(out_dir, session_id):

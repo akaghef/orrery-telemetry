@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from time import perf_counter
-from types import SimpleNamespace
 
 import pytest
 
@@ -149,16 +148,16 @@ def test_live_elapsed_time_disappears_after_reply(monkeypatch):
     active = _TRUNCATED + "\n" + _QUEUE
     footer = _composer("GPT-6.1 Terra")
     captures = iter([
-        SimpleNamespace(returncode=0, stdout=active + footer),
-        SimpleNamespace(returncode=0, stdout=active + "\n• Finished the task.\n" + footer),
+        active + footer,
+        active + "\n• Finished the task.\n" + footer,
     ])
     ticks = iter((0.0, 10.0))
     monkeypatch.setattr(server.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(server, "_tmux_run", lambda *args, **kwargs: next(captures))
+    monkeypatch.setattr(server, "_terminal_capture", lambda *args, **kwargs: next(captures))
     monkeypatch.setattr(server, "_rt_cache", {})
     monkeypatch.setattr(server, "_provider_captures", {})
-    first = server._agent_runtime("FixtureAgent", session_created=101, session_id="$1")
-    second = server._agent_runtime("FixtureAgent", session_created=101, session_id="$1")
+    first = server._agent_runtime("FixtureAgent", session_created=101, session_id="term_first")
+    second = server._agent_runtime("FixtureAgent", session_created=101, session_id="term_first")
     assert _activity(first) == ("work", 1592, "26m32s")
     assert _activity(second) == ("wait", None, None)
 

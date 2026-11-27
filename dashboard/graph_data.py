@@ -14,6 +14,12 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 
+try:
+    from dashboard import herdr_state
+except ModuleNotFoundError:
+    import herdr_state
+
+
 def _env_path(name: str, default: str = "") -> str:
     value = os.environ.get(name, default).strip()
     return os.path.expanduser(value) if value else ""
@@ -101,95 +107,29 @@ ACT_WINDOW_SEC = 6 * 3600
 
 _LIVE_PARENT_CACHE: dict[str, object] = {"ts": 0.0, "value": None}
 _LIVE_PARENT_TTL = 10.0
-# PARENT_AGENT is read once per session generation (name, id, creation time, server pid)
-# rather than on every refresh, and asked again after this long, whether it was
-# found or not: a variable set just after the session appeared, or set again
-# later, is picked up. Any POST drops the memo too (forget_parents).
-_PARENT_MISS_TTL = 60.0
-_PARENT_BY_SESSION: dict[str, tuple[tuple[str, ...], str, float]] = {}
-
-
 def forget_parents() -> None:
-    _PARENT_BY_SESSION.clear()
+    _LIVE_PARENT_CACHE.update(ts=0.0, value=None)
 
 
 def _live_parents() -> dict[str, str]:
-    """child session name -> parent agent name, read from live tmux sessions.
-
-    The message-derived lineage below infers a parent from the child's oldest
-    high-importance inbound message, which was the delegation mail. Spawning
-    with the task embedded in the prompt removes that mail, and with it the
-    only record that the child had a parent at all -- so a child stayed
-    unattached until it happened to report back. The spawner exports
-    PARENT_AGENT into the child's tmux session, which states the relationship
-    directly and is available the moment the session exists.
-
-    Reading it costs one tmux call per session -- 238ms of a 326ms graph build
-    on a machine with 42 of them -- so the answer is cached briefly. Lineage
-    only changes when something is spawned, and the node itself appears without
-    waiting for this.
-    """
+    """Read child lineage from verified ORRERY launch bindings."""
     now = time.monotonic()
+    project = PROJECT_HUMAN_KEY
     cached = _LIVE_PARENT_CACHE["value"]
     if cached is not None and now - float(_LIVE_PARENT_CACHE["ts"]) < _LIVE_PARENT_TTL:
-        return dict(cached)  # type: ignore[arg-type]
-    tmux = shutil.which("tmux")
-    if not tmux:
-        _LIVE_PARENT_CACHE.update(ts=now, value={})
-        return {}
+        return dict(cached)
     try:
-        listing = subprocess.run(
-            [tmux, "list-sessions", "-F",
-             "#{session_name}\t#{session_id}\t#{session_created}\t#{pid}"],
-            capture_output=True, text=True, timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
+        herdr = herdr_state.client()
+        rows = herdr_state.configured_bindings(herdr).list(project_key=project,
+            exclude_prefix="pending-orrery-resume-", snapshot=herdr.snapshot())
+    except (OSError, RuntimeError, ValueError):
         return {}
-    if listing.returncode != 0:
-        # No server, or one that was briefly unreachable -- the exit code does
-        # not say which. Only successful listings are cached, so a momentary
-        # failure cannot pin an empty lineage for the whole TTL. Retrying costs
-        # one `list-sessions`; the expensive part is the per-session lookup
-        # below, which this path never reaches.
-        return {}
-    parents: dict[str, str] = {}
-    seen: set[str] = set()
-    for line in listing.stdout.split("\n"):
-        # name, id, creation time, server pid. The pid tells apart a session of
-        # a restarted tmux server that got the same id in the same second.
-        fields = line.rsplit("\t", 3)
-        session = fields[0].strip()
-        generation = tuple(fields[1:]) if len(fields) == 4 else None
-        if not session:
-            continue
-        seen.add(session)
-        known = _PARENT_BY_SESSION.get(session)
-        if (generation is not None and known is not None and known[0] == generation
-                and now - known[2] < _PARENT_MISS_TTL):
-            if known[1]:
-                parents[session] = known[1]
-            continue
-        try:
-            shown = subprocess.run(
-                [tmux, "show-environment", "-t", session, "PARENT_AGENT"],
-                capture_output=True, text=True, timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-        parent = ""
-        if shown.returncode == 0:      # otherwise unset for this session
-            value = shown.stdout.strip()
-            # "-PARENT_AGENT" marks the variable as removed; only NAME=VALUE counts.
-            if value.startswith("PARENT_AGENT="):
-                parent = value.split("=", 1)[1].strip()
-        if parent:
-            parents[session] = parent
-        if generation is not None and (shown.returncode == 0 or shown.returncode == 1):
-            _PARENT_BY_SESSION[session] = (generation, parent, now)
-    for gone in set(_PARENT_BY_SESSION) - seen:
-        _PARENT_BY_SESSION.pop(gone, None)  # a POST may have cleared it meanwhile
-    _LIVE_PARENT_CACHE.update(ts=now, value=dict(parents))
-    return parents
+    parents = {}
+    for row in rows:
+        if row["project_key"] == project and (parent := row["launch_env"].get("PARENT_AGENT")):
+            parents[row["name"]] = parent
+    _LIVE_PARENT_CACHE.update(ts=now, value=parents)
+    return dict(parents)
 
 
 class _TimestampDiagnostics:

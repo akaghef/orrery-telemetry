@@ -31,7 +31,7 @@ env AGENTSTACK_MAIL_AGENT_NAME_ENFORCEMENT_MODE=passthrough \
   --global-config "$fixture/s2b-candidates/one/candidate/server-config.json"
 ```
 
-`fixture` は0700の専用一時 root、HOME と TMUX_TMPDIR もその下、`port` は空き loopback port を使います。実 DB を source にしません。receipt のない既存 schema2/3 root は DB を開く前に `CANDIDATE_SCHEMA_REQUIRES_REPREPARE` で拒否し、ファイル一覧・bytes を変えません。未 release の master API で作った開発用 candidate も、旧 root を編集せず合成 source から別 workspace に作り直します。schema4 の complete receipt と config が一致してから起動できます。準備の各保存境界は同じ plan/request ID で再実行します。
+`fixture` は0700の専用一時 root、HOME もその下、`port` は空き loopback port を使います。実 DB を source にしません。receipt のない既存 schema2/3 root は DB を開く前に `CANDIDATE_SCHEMA_REQUIRES_REPREPARE` で拒否し、ファイル一覧・bytes を変えません。未 release の master API で作った開発用 candidate も、旧 root を編集せず合成 source から別 workspace に作り直します。schema4 の complete receipt と config が一致してから起動できます。準備の各保存境界は同じ plan/request ID で再実行します。
 
 client を向け直す際は、新しい instance/candidate/epoch と現在の enrollment を使う**新しい client 名**を用意し、`AGENTSTACK_CLIENT_CONFIG`、wrapper の既定、hook の明示設定、profile の `client_config` を同じ新 context へ揃えます。旧 pending を新 binding で再送しません。旧 root の明示解消・退避と呼出し側の向け直しは [既存手順](global-server.md#schema2-を拒否されたとき)に従います。S2b の local intent の実 client 接続は4b/4cです。
 
@@ -76,7 +76,7 @@ recipient の無い旧 delivery row は PR3 の `DELIVERY_MESSAGE_UNAVAILABLE` �
 
 ## 自分で確かめる
 
-開発 venv を用意し、次を serial（`-n` なし）で実行します。fixture は合成 source、一時 HOME、専用 TMUX_TMPDIR、空き port を用意し、管理 socket だけでなく HTTP health の profile を確認してから使います。
+開発 venv を用意し、次を serial（`-n` なし）で実行します。fixture は合成 source、一時 HOME、空き port を用意し、管理 socket だけでなく HTTP health の profile を確認してから使います。
 
 ```sh
 PYTHONPATH=.:packages/agentstack_mail/src .venv/bin/python -m pytest -q \

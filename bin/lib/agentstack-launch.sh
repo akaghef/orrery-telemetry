@@ -5,7 +5,7 @@
 # Provides:
 #   ags_load_env            source the installer-written env.sh (AGENTSTACK_*)
 #   ags_die MSG             print error (prefixed with $AGS_PROG) and exit 1
-#   ags_resolve_tmux        print the tmux binary path (or empty)
+#   ags_herdr_start        launch a verified process in the ORRERY Herdr server
 #   ags_abspath DIR         print the absolute path of DIR
 #   ags_choose_dir [DIR]    resolve the working dir (arg / fzf picker / cwd)
 #
@@ -21,7 +21,13 @@ ags_die() { printf '%s: %s\n' "$AGS_PROG" "$*" >&2; exit 1; }
 # setting chosen for this command: an explicit value wins over env.sh, which
 # wins over the defaults below (issue #33). The order lives in
 # hooks/project-context.sh so the installer and the launchers share it.
-AGS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -n "${BASH_SOURCE:-}" ]; then
+  _ags_launch_source="${BASH_SOURCE[0]}"
+else
+  _ags_launch_source="$0"
+fi
+AGS_LIB_DIR="$(cd "$(dirname "$_ags_launch_source")" && pwd)"
+unset _ags_launch_source
 ags_load_env() {
   local envf="${AGENTSTACK_HOME:-$HOME/.agentstack}/env.sh"
   local ctx="$AGS_LIB_DIR/../../hooks/project-context.sh"
@@ -31,14 +37,6 @@ ags_load_env() {
   . "$ctx"
   AGS_PROJECT_CONTEXT_HELPER="$ctx"
   agentstack_load_top_level_env "$envf" "$@"
-}
-
-ags_resolve_tmux() {
-  local c
-  for c in /opt/homebrew/bin/tmux /usr/local/bin/tmux; do
-    [[ -x "$c" ]] && { printf '%s\n' "$c"; return 0; }
-  done
-  command -v tmux 2>/dev/null || true
 }
 
 # WSL: reserve this launch with the dashboard's anchor (dashboard/wsl_anchor.py)
@@ -123,51 +121,154 @@ ags_prepare_top_level_context() {
   agentstack_apply_workspace_context "$1" "${2:-}"
 }
 
-# Emit shell-quoted tmux options outside the pane command's nested quoting.
-# Session values override a pre-existing server's stale global environment.
-ags_tmux_project_options() {
-  local name
-  for name in AGENTSTACK_PROJECT_KEY PROJECT_KEY AGENTSTACK_PROJECT_REPOSITORY \
-    AGENTSTACK_PROJECT_WORK_DIR AGENTSTACK_PROJECT_WORKTREE_ROOT AGENTSTACK_PROTECTED_ROOTS AGENTSTACK_EXTRA_PROTECTED_ROOTS AGENTSTACK_PROTECTION_CONTEXT; do
-    printf -- '-e %q ' "$name=${!name:-}"
-  done
-  printf '%s' '-e AGENTSTACK_PROJECT_CONTEXT= -e AGENTSTACK_LOOKUP_PROJECT_KEY='
+# Run commands through the native Herdr endpoint. The underlying transport
+# owns socket selection and exact terminal admission.
+ags_herdr() {
+  "${AGENTSTACK_PYTHON:-python3}" "$AGS_LIB_DIR/../agentstack-herdr" "$@"
 }
 
-# Mark only the session this launcher just created as removing the three Git
-# selectors. Merely unsetting them in its first process would let later panes
-# inherit the old server-global values again. Do not use set-environment -g.
-ags_tmux_clear_git_command() {
-  local session="$1" name separator=""
-  for name in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; do
-    printf '%s%q set-environment -r -t %q %q' "$separator" "$TMUX_BIN" "=$session" "$name"
-    separator=" && "
-  done
+ags_herdr_bindings() {
+  "${AGENTSTACK_PYTHON:-python3}" "$AGS_LIB_DIR/herdr_agent_bindings.py" "$@"
 }
 
-# After capturing the session options, do not seed a new tmux server globally
-# with this invocation's project. This changes only the launching process.
-ags_clear_client_project_context() {
-  unset AGENTSTACK_PROJECT_KEY PROJECT_KEY AGENTSTACK_PROJECT_REPOSITORY
-  unset AGENTSTACK_PROJECT_WORK_DIR AGENTSTACK_PROJECT_WORKTREE_ROOT AGENTSTACK_PROTECTED_ROOTS AGENTSTACK_EXTRA_PROTECTED_ROOTS
-  unset AGENTSTACK_PROJECT_CONTEXT AGENTSTACK_LOOKUP_PROJECT_KEY AGENTSTACK_PROTECTION_CONTEXT
+ags_herdr_start() {
+  local name="$1" cwd="$2"
+  shift 2
+  local variable target
+  local home="${AGENTSTACK_HOME:-$HOME/.agentstack}"
+  local environment=("AGENTSTACK_HOME=$home"
+    "AGENTSTACK_RUNTIME_DIR=${AGENTSTACK_RUNTIME_DIR:-$home/runtime}"
+    "AGENTSTACK_HERDR_SOCKET=${AGENTSTACK_HERDR_SOCKET:-}"
+    AGENTSTACK_HERDR_RETAIN_TERMINAL=1)
+  # A resident server may have a different launch environment. Pass this
+  # invocation's explicit scope and runtime settings as per-pane overrides.
+  # Provider credentials and owner tokens stay out of Herdr request arguments.
+  for variable in PATH AGENTSTACK_PYTHON AGENTSTACK_HOOKS_DIR \
+    AGENTSTACK_PROJECT_KEY PROJECT_KEY AGENTSTACK_PROJECT_REPOSITORY AGENTSTACK_PROJECT_WORK_DIR \
+    AGENTSTACK_PROJECT_WORKTREE_ROOT AGENTSTACK_PROTECTED_ROOTS AGENTSTACK_EXTRA_PROTECTED_ROOTS \
+    AGENTSTACK_PROTECTION_CONTEXT AGENTSTACK_RUNTIME_MODE AGENTSTACK_GLOBAL_SERVER_CONFIG \
+    AGENTSTACK_CLIENT_CONFIG AGENTSTACK_MCP_URL AGENTSTACK_MAIL_ENV AGENTSTACK_MAIL_HTTP_BEARER_MODE \
+    AGENTSTACK_MANAGED_AGENTS_FILE AGENTSTACK_CLAUDE_BIN AGENTSTACK_CLAUDE_MODEL \
+    AGENTSTACK_CODEX_BIN AGENTSTACK_CODEX_MODEL AGENTSTACK_CODEX_SANDBOX AGENTSTACK_CODEX_APPROVAL \
+    AGENTSTACK_GEMINI_BIN AGENTSTACK_GEMINI_MODEL AGENTSTACK_GEMINI_EFFORT AGENTSTACK_VAULT; do
+    environment+=("$variable=${!variable:-}")
+  done
+  for variable in AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY \
+    AGENTSTACK_PROJECT_CONTEXT AGENTSTACK_LOOKUP_PROJECT_KEY AGENTSTACK_CODEX_LAUNCH_BINDING \
+    AGENTSTACK_CODEX_LAUNCH_ID AGENTSTACK_CODEX_LAUNCH_KIND GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; do
+    environment+=("$variable=")
+  done
+  ags_herdr ensure >/dev/null || return $?
+  # Preserve the interactive terminal when the provider exits. The binding
+  # pins the child runner, so the resulting shell cannot receive its Mail.
+  target="$(printf '%s\0' "${environment[@]}" | ags_launch_environment |
+    ags_herdr launch --name "$name" --cwd "$cwd" --env-stdin -- \
+      /bin/bash -c '"$@"; exec "${SHELL:-/bin/sh}" -l' _ "$@")" || return
+  # GUI callers and non-interactive invocations get a detached terminal.
+  [[ -t 0 && -t 1 ]] || return 0
+  ags_pinned_terminal attach "$target"
 }
 
-# Restore the selected tuple after the new pane's shell startup files run. The
-# returned text is escaped for the double-quoted pane command in a generated
-# launcher script; it must not be used as an unquoted shell command directly.
-ags_tmux_restore_workspace_command() {
-  local name statement="" result=""
-  for name in AGENTSTACK_PROJECT_KEY PROJECT_KEY AGENTSTACK_PROJECT_REPOSITORY \
-    AGENTSTACK_PROJECT_WORK_DIR AGENTSTACK_PROJECT_WORKTREE_ROOT \
-    AGENTSTACK_PROTECTED_ROOTS AGENTSTACK_EXTRA_PROTECTED_ROOTS AGENTSTACK_PROTECTION_CONTEXT; do
-    printf -v statement 'export %s=%q; ' "$name" "${!name:-}"
-    result="$result$statement"
+# Resolve proof immediately before native terminal operations. The CLI pins
+# the same terminal, pane process and server epoch again before acting.
+ags_bound_terminal() {
+  local operation="$1" name="$2" binding
+  shift 2
+  if [[ "$operation" == read ]]; then
+    ags_herdr_bindings read "$name" "$@"
+    return $?
+  fi
+  binding="$(ags_herdr_bindings resolve "$name")" || return $?
+  ags_pinned_terminal "$operation" "$binding" "$@"
+}
+
+ags_pinned_terminal() {
+  local operation="$1" target="$2"
+  shift 2
+  local argv=()
+  local value
+  while IFS= read -r value; do
+    argv+=("$value")
+  done < <(printf '%s' "$target" | "${AGENTSTACK_PYTHON:-python3}" -c '
+import json, sys
+row = json.load(sys.stdin)
+target = row.get("target", row)
+print(target["terminal_id"])
+for flag, key in (("--expected-pid", "pid"), ("--expected-start", "process_start"),
+                  ("--server-pid", "server_pid"), ("--server-start", "server_start"),
+                  ("--socket-identity", "socket_identity"), ("--pane-hint", "pane_id")):
+    value = target[key]
+    print(flag)
+    print(":".join(map(str, value)) if isinstance(value, list) else value)
+')
+  [[ "${#argv[@]}" -eq 13 ]] || return 2
+  ags_herdr "$operation" "${argv[@]}" "$@"
+}
+
+ags_current_agent_name() {
+  [[ -n "${HERDR_PANE_ID:-}" ]] || return 1
+  ags_herdr_bindings current-name
+}
+
+ags_child_terminal_exists() {
+  local state
+  state="$(ags_herdr_bindings status "$1")" || return 2
+  case "$state" in
+    live) return 0 ;;
+    replaced|absent) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+# Serialize scoped launch settings through stdin, including values containing
+# shell metacharacters. The native server supplies its normal default socket.
+ags_launch_environment() {
+  "${AGENTSTACK_PYTHON:-python3}" -c '
+import sys, json
+assignments = sys.stdin.buffer.read().rstrip(b"\x00").decode().split("\x00")
+environment = dict(row.split("=", 1) for row in assignments)
+if not environment["AGENTSTACK_HERDR_SOCKET"]:
+    del environment["AGENTSTACK_HERDR_SOCKET"]
+json.dump(environment, sys.stdout)
+'
+}
+
+# Run the installed provider command in a real Herdr PTY and publish its
+# owner before the inner provider shell starts. Keep environment values out
+# of the Herdr CLI's process arguments.
+ags_child_terminal_launch() {
+  local name="$1" cwd="$2"
+  shift 2
+  local assignments=() command
+  while [[ "$#" -gt 1 ]]; do
+    if [[ "$1" != --env ]]; then
+      printf '%s\n' "Invalid environment option for the Herdr child terminal." >&2
+      return 2
+    fi
+    assignments+=("$2")
+    shift 2
   done
-  result="$result"'cd -- "$AGENTSTACK_PROJECT_WORK_DIR" || exit 1; unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR AGENTSTACK_PROJECT_CONTEXT AGENTSTACK_LOOKUP_PROJECT_KEY; '
-  result="${result//\\/\\\\}"
-  result="${result//\$/\\\$}"
-  result="${result//\`/\\\`}"
-  result="${result//\"/\\\"}"
-  printf '%s' "$result"
+  [[ "$#" -eq 1 ]] || return 2
+  command="$1"
+  local run='
+. "$1"
+export AGENT_NAME="$2"
+ags_herdr_bindings bind-current --owner-pid "$$" "$AGENT_NAME" || exit 1
+exec /bin/bash -c "$3"
+'
+  local target terminal
+  ags_herdr ensure >/dev/null || return $?
+  target="$(
+    printf '%s\0' "AGENTSTACK_RUNTIME_DIR=${AGENTSTACK_RUNTIME_DIR:-${RUNTIME_DIR:-${AGENTSTACK_HOME:-$HOME/.agentstack}/runtime}}" \
+      "AGENTSTACK_HERDR_SOCKET=${AGENTSTACK_HERDR_SOCKET:-}" \
+      "AGENTSTACK_PYTHON=${AGENTSTACK_PYTHON:-python3}" "PATH=$PATH" \
+      AGENT_NAME= PARENT_AGENT= CHILD_REGISTRATION_TOKEN= AGENTSTACK_RESERVED_IDENTITY= \
+      GIT_DIR= GIT_WORK_TREE= GIT_COMMON_DIR= ${assignments[@]+"${assignments[@]}"} |
+      ags_launch_environment | ags_herdr launch --name "$name" --cwd "$cwd" --env-stdin -- /bin/bash -c "$run" _ \
+         "$AGS_LIB_DIR/agentstack-launch.sh" "$name" "$command"
+  )" || return $?
+  terminal="$(printf '%s' "$target" | "${AGENTSTACK_PYTHON:-python3}" -c 'import json,sys; print(json.load(sys.stdin)["terminal_id"])')" || return 2
+  # A positive launch ACK alone does not establish which name the child owns.
+  # Its in-pane binding is the launch acknowledgment consumed by callers.
+  ags_herdr_bindings wait-for-launch "$name" "$terminal"
 }

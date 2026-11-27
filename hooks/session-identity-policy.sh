@@ -34,8 +34,18 @@ fi
 # changed without hunting through the guards.
 AGENTSTACK_UNMANAGED_DEFAULT_POLICY="block"
 
-agentstack_pane_name() {
-    "${AGENTSTACK_PYTHON:-python3}" "${AGENTSTACK_PROJECT_CONTEXT_LIB%/*}/pane-name.py" "$@"
+agentstack_herdr_current_name() {
+    local interpreter="${AGENTSTACK_PYTHON:-}" name status=0
+    if [ -z "$interpreter" ]; then
+        interpreter="$(agentstack_installed_env_value AGENTSTACK_PYTHON)" || return 2
+    fi
+    name="$("${interpreter:-python3}" "${AGENTSTACK_PROJECT_CONTEXT_LIB%/*}/../bin/lib/herdr_agent_bindings.py" \
+        current-name --report-unbound)" || status=$?
+    case "$status" in
+        0) [ -n "$name" ] || return 2; printf '%s\n' "$name" ;;
+        3) [ -z "$name" ] || return 2; return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 # One definition of "not an identity", shared by everything that asks. The
@@ -48,7 +58,7 @@ agentstack_is_placeholder_name() {
     esac
 }
 
-# Prints the identity source: env, tmux, or none.
+# A claimed terminal that cannot be verified must not enter the unmanaged path.
 agentstack_identity_source() {
     # The same predicate the conflict scan and the flag exemption use. Calling
     # any nonempty AGENT_NAME an identity here made one value mean two things:
@@ -58,15 +68,15 @@ agentstack_identity_source() {
         printf 'env\n'
         return 0
     fi
-    # tmux counts only when the targeted pane resolves to a real session name.
-    # Being inside tmux is not an identity: a pane still called "pending-4820",
-    # or a stale TMUX inherited by a client that is not in tmux at all, left the
-    # session classed as managed and shut it out of the explicit opt-out.
-    if [ -n "${TMUX_PANE:-}" ]; then
-        local exact
-        exact="$(tmux display-message -t "$TMUX_PANE" -p '#S' 2>/dev/null)"
+    if [ -n "${HERDR_PANE_ID:-}" ]; then
+        local exact observed=0
+        exact="$(agentstack_herdr_current_name 2>/dev/null)" || observed=$?
+        if [ "$observed" -gt 1 ]; then
+            printf 'unresolved\n'
+            return 0
+        fi
         if [ -n "$exact" ] && ! agentstack_is_placeholder_name "$exact"; then
-            printf 'tmux\n'
+            printf 'herdr\n'
             return 0
         fi
     fi
@@ -410,34 +420,19 @@ agentstack_session_binding_conflict() {
     esac
     agentstack_is_placeholder_name "$env_name" && env_name=""
 
-    # The tmux claim is collected here too, independently of which source would
-    # win. The precedence resolver returns on AGENT_NAME, so a session whose
-    # launcher name disagrees with the tmux session it is actually in was never
-    # compared -- and an outage then let it write under either name.
-    local tmux_name="" pane_meta="" pane_scope=""
-    if [ -n "${TMUX_PANE:-}" ]; then
-        tmux_name="$(tmux display-message -t "$TMUX_PANE" -p '#S' 2>/dev/null)"
-        agentstack_is_placeholder_name "$tmux_name" && tmux_name=""
-        # Pane metadata corroborates the tmux session; it is never a claim on
-        # its own. A metadata file outlives the pane it describes, so promoting
-        # a stale one to an independent claim blocks a session whose identity
-        # is not in doubt -- and the refusal names bindings and environments,
-        # neither of which the operator would find anything wrong with.
-        if [ -n "$tmux_name" ]; then
-            local pane_record
-            if ! pane_record="$(agentstack_pane_name read "$AGENTSTACK_POLICY_RUNTIME_DIR" "$TMUX_PANE")"; then
-                printf 'conflict\n'
-                return 0
-            fi
-            pane_scope="${pane_record%%|*}"
-            pane_meta="${pane_record#*|}"
-            agentstack_is_placeholder_name "$pane_meta" && pane_meta=""
+    # Compare the exact Herdr owner even when the environment supplies a
+    # name. A live process may never switch to a conflicting Mail identity.
+    local terminal_name="" observed=0
+    if [ -n "${HERDR_PANE_ID:-}" ]; then
+        terminal_name="$(agentstack_herdr_current_name 2>/dev/null)" || observed=$?
+        if [ "$observed" -gt 1 ]; then
+            printf 'conflict\n'
+            return 0
         fi
+        agentstack_is_placeholder_name "$terminal_name" && terminal_name=""
     fi
 
-    AGENTSTACK_CONFLICT_TMUX_NAME="$tmux_name" \
-    AGENTSTACK_CONFLICT_PANE_META="$pane_meta" \
-    AGENTSTACK_CONFLICT_PANE_SCOPE="$pane_scope" \
+    AGENTSTACK_CONFLICT_TERMINAL_NAME="$terminal_name" \
     AGENTSTACK_CONFLICT_SESSION="$session_id" \
     AGENTSTACK_CONFLICT_PROJECT="$project" \
     AGENTSTACK_CONFLICT_ENV_NAME="$env_name" \
@@ -474,21 +469,7 @@ if directory.is_dir():
         name = record.get("agent_name")
         if isinstance(name, str) and name:
             names.add(name)
-tmux_name = os.environ.get("AGENTSTACK_CONFLICT_TMUX_NAME", "")
-pane_meta = os.environ.get("AGENTSTACK_CONFLICT_PANE_META", "")
-# Pane IDs are reused after tmux restarts. An unscoped name file cannot
-# override three agreeing current sources: launcher, targeted live session,
-# and this session's project-scoped self registration. Without all three,
-# retain the refusal; never rewrite/delete metadata while observing it.
-if (os.environ.get("AGENTSTACK_CONFLICT_PANE_SCOPE") == "legacy"
-        and project and env_name and env_name == tmux_name and names == {env_name}):
-    pane_meta = ""
-# Two distinct authoritative names still means one would write as the other.
-for claim in (
-    env_name,
-    tmux_name,
-    pane_meta,
-):
+for claim in (env_name, os.environ.get("AGENTSTACK_CONFLICT_TERMINAL_NAME", "")):
     if claim:
         names.add(claim)
 print("conflict" if len(names) > 1 else ("ok" if names else "none"))
@@ -501,7 +482,7 @@ agentstack_conflict_message() {
     echo "Acting under either of them would misattribute the work. Remove the binding for the" >&2
     echo "identity this session is not, under ${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}/session_index," >&2
     echo "unset AGENT_NAME if it disagrees with the identity this session registered as, or clear the" >&2
-    echo "pane metadata (agent_name_*) under ${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}/pane-names or its legacy runtime location after confirming which session owns it." >&2
+    echo "verify the bound Herdr terminal and restart the intended ORRERY agent." >&2
 }
 
 # Catalog owns the text; missing engine remains a refusal, never an allow.

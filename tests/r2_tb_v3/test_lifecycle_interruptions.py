@@ -180,37 +180,39 @@ def test_retire_raw_s2_only_fields_are_rejected_by_healthy_server(ending_child):
 
 @pytest.mark.parametrize('collision',['before-create','after-create-case','lost-response'])
 def test_creation_races_preserve_foreign_target_and_never_adopt(launch_probe,monkeypatch,collision):
-    client,delivery,calls,occupied,_=launch_probe
-    command=delivery.launch_command;created=[]
-    def race(*args):
-        if args[0]=='new-session':
-            created.append(args)
-            if collision=='before-create':
-                occupied.append(client.identity['name'])
-                return __import__('subprocess').CompletedProcess(args,1,'','duplicate session')
+    client,delivery,calls,occupied,transport=launch_probe
+    command=transport.snapshot
+    base_launch=transport.launch
+    name=client.identity['name'];attempts=[]
+    if collision=='before-create':
+        def snapshot():
+            # An unrelated workspace can appear after the initial admission.
+            occupied.append(name)
+            return command()
+        monkeypatch.setattr(transport,'snapshot',snapshot)
+    else:
+        def race(*args,**kwargs):
+            attempts.append(args)
             if collision=='lost-response':
-                raise __import__('subprocess').TimeoutExpired(args,5)
-            occupied.extend([client.identity['name'],client.identity['name'].swapcase()])
-        return command(*args)
-    monkeypatch.setattr(type(delivery),'launch_command',lambda self,*args:race(*args))
+                raise OSError('native launch response lost')
+            occupied.extend([name,name.swapcase()])
+            return base_launch(*args,**kwargs)
+        monkeypatch.setattr(transport,'launch',race)
     if collision=='after-create-case':
         delivery.start('claude',client.isolation,detached=True)
         row=delivery.launch()
-        tmux=api['runtime_tmux_api']();scope=delivery.execute.__globals__
-        fake=tmux['global_socket'](Path(client.config['agentstack_home']),client.binding['expected_server_instance_id'])
-        monkeypatch.setenv('TMUX',str(fake)+',123,0');monkeypatch.setenv('TMUX_PANE','%1')
-        monkeypatch.setitem(tmux,'panes',lambda *a,**kw:[{'pid':scope['os'].getpid(),'session':client.identity['name'],'pane_id':'%1','session_id':'$1'}])
-        import socket
-        with socket.socket(socket.AF_UNIX) as peer:
-            peer.bind(str(fake));fake.chmod(0o600)
-            with pytest.raises(api['ClientError'],match='^TMUX_SESSION_NAME_CONFLICT$'):delivery.execute(row['launch_id'],row['receipt_nonce'])
+        native=api['runtime_herdr_api']()
+        monkeypatch.setitem(native,'current_terminal',lambda *a,**kw:{'terminal_id':'term_fixture'})
+        with pytest.raises(api['ClientError'],match='^HERDR_SESSION_NAME_CONFLICT$'):
+            delivery.execute(row['launch_id'],row['receipt_nonce'])
     else:
-        reason='LAUNCH_OUTCOME_UNKNOWN' if collision=='lost-response' else 'TMUX_SESSION_NAME_CONFLICT'
-        with pytest.raises(api['ClientError'],match='^'+reason+'$'):delivery.start('claude',client.isolation,detached=True)
-    assert len(created)==1
+        reason='LAUNCH_OUTCOME_UNKNOWN' if collision=='lost-response' else 'HERDR_SESSION_NAME_CONFLICT'
+        with pytest.raises(api['ClientError'],match='^'+reason+'$'):
+            delivery.start('claude',client.isolation,detached=True)
+    assert len(attempts)==(0 if collision=='before-create' else 1)
     row=delivery.launch()
     assert row['phase']=='gated' and 'execution' not in row
-    assert not any(x[3] in ('kill-session','kill-pane','send-keys','paste-buffer') for x in calls)
+    assert not any(call['method'] in ('close','send_input') for call in calls)
     assert client.inspect_owner()['retired_at'] is None
 
 
@@ -290,7 +292,7 @@ def test_post_end_read_failure_is_unknown_after_retirement(ending_child,server,m
     assert api['main'](['replay-end','--agent-id',str(child.identity['agent_id']),'--context',str(parent.path),
         '--confirm-state-digest',target['state_sha256'],'--expected-intent-sha256','null'])==3
     reply=json.loads(capsys.readouterr().out)
-    assert reply['effects']=='unknown' and reply['reason']=='TMUX_OPERATION_OUTCOME_UNKNOWN'
+    assert reply['effects']=='unknown' and reply['reason']=='HERDR_OPERATION_OUTCOME_UNKNOWN'
     completed=False
     assert child.inspect_owner()['retired_at'] is not None
     assert delivery.launch()['termination']['phase']=='ended'
@@ -310,7 +312,7 @@ def test_sdk_prefers_native_descendant_and_never_adopts_runner_pid(ending_child,
     monkeypatch.setenv('AGENTSTACK_LAUNCH_NONCE',row['receipt_nonce'])
     delivery_scope=type(delivery).session_start.__globals__
     monkeypatch.setitem(delivery_scope,'os',types.SimpleNamespace(**{**vars(os),'getpid':lambda:400}))
-    process_api=api['runtime_tmux_api']()['module_api']('process_observation')
+    process_api=api['runtime_herdr_api']()['module_api']('process_observation')
     ps=types.SimpleNamespace(run=lambda *a,**kw:subprocess.CompletedProcess(a,0,f'310 1 {os.getuid()}\n400 310 {os.getuid()}\n',''))
     monkeypatch.setitem(process_api['belongs_to'].__globals__,'subprocess',ps)
     before=child.outputs['launch'].read_bytes()
@@ -341,7 +343,7 @@ def test_waiting_for_shim_never_proves_live_native_descendant_ended(launch_probe
         return 'absent'
     scope=type(client).record_live.__globals__
     monkeypatch.setitem(scope,'process_start',birth)
-    proc_api=api['runtime_tmux_api']()['module_api']('process_observation')
+    proc_api=api['runtime_herdr_api']()['module_api']('process_observation')
     monkeypatch.setitem(proc_api['belongs_to'].__globals__,'subprocess',types.SimpleNamespace(run=lambda *a,**kw:subprocess.CompletedProcess(a,0,f'{runner} 1 {os.getuid()}\n500 {runner} {os.getuid()}\n400 500 {os.getuid()}\n','')))
     class Shim:
         pid=500

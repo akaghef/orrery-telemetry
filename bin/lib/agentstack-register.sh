@@ -903,7 +903,7 @@ ags_register_session() {
 
   # Ambient owner credentials are valid only for an explicitly verified
   # reserved identity. Candidate/top-level registration must not adopt a token
-  # inherited from another tmux session.
+  # inherited from another Herdr terminal.
   local registration_token=""
   if [[ "$requested_mode" == "reserved" && -n "$requested_name" ]]; then
     registration_token="${CHILD_REGISTRATION_TOKEN:-}"
@@ -940,10 +940,10 @@ ags_register_session() {
   AGS_SERVER_RETURNED_AGENT_NAME="$registered"
   if [[ "$registered" != "$agent_name" ]]; then
     AGS_AGENT_NAME_SUBSTITUTED=1
-    # A reserved identity already has a parent task, owner token, tmux metadata,
+    # A reserved identity already has a parent task, owner token, terminal binding,
     # and inbox addressed to the requested name. Adopting a replacement here
     # would strand all of those under the old name. Candidate/top-level launch
-    # paths may reconcile their not-yet-started tmux session to the read-back,
+    # paths may reconcile their not-yet-started Herdr terminal to the read-back,
     # but an existing identity must fail closed.
     if [[ "$requested_mode" == "reserved" ]]; then
       ags_registration_diag_set "identity-check" "identity-changed"
@@ -1004,14 +1004,12 @@ raise SystemExit(0 if ok else 1)
 }
 
 ags_start_mail_watcher() {
-  local tmux_bin="$1" hooks_dir="$2"
-  local watcher_session="${AGENTSTACK_MAIL_WATCHER_SESSION:-mail-watcher}"
-  [[ -n "$tmux_bin" && -n "$hooks_dir" && -f "$hooks_dir/watch_agent_mail_signals.sh" ]] || return 0
-  # The installer now runs the watcher as a launchd / systemd service. When that
-  # (or any other) watcher holds the single-instance lock, a tmux copy would
-  # only start, print "duplicate", and exit — so this is a fallback, not the
-  # primary path.
-  local pidfile="${AGENTSTACK_MAIL_WATCHER_PIDFILE:-${AGENTSTACK_MAIL_WATCHER_LOCK_DIR:-${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}/mail-watcher.lock}/watcher.pid}"
+  local hooks_dir="$1"
+  [[ -n "$hooks_dir" && -f "$hooks_dir/watch_agent_mail_signals.sh" ]] || return 0
+  # The service is the normal path. A standalone launcher may provide the
+  # same watcher as an ordinary detached process. Both share its PID/lock.
+  local runtime="${AGENTSTACK_RUNTIME_DIR:-${AGENTSTACK_HOME:-$HOME/.agentstack}/runtime}"
+  local pidfile="${AGENTSTACK_MAIL_WATCHER_PIDFILE:-${AGENTSTACK_MAIL_WATCHER_LOCK_DIR:-$runtime/mail-watcher.lock}/watcher.pid}"
   if [[ -f "$pidfile" ]]; then
     local watcher_pid
     watcher_pid="$(head -n 1 "$pidfile" 2>/dev/null | tr -d '[:space:]')"
@@ -1019,11 +1017,14 @@ ags_start_mail_watcher() {
       return 0
     fi
   fi
-  if ! "$tmux_bin" has-session -t "$watcher_session" 2>/dev/null; then
-    "$tmux_bin" new-session -d -s "$watcher_session" \
-      "bash '$hooks_dir/watch_agent_mail_signals.sh'" >/dev/null 2>&1 \
-      && echo "info: started mail-watcher" >&2 || true
-  fi
+  mkdir -p "$runtime/logs" 2>/dev/null || return 0
+  (
+    unset AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY
+    unset AGENTSTACK_FRESH_CLIENT_CONTEXT AGENTSTACK_CLIENT_CONFIG
+    umask 077
+    nohup /bin/bash "$hooks_dir/watch_agent_mail_signals.sh" </dev/null \
+      >>"$runtime/logs/mail-watcher.log" 2>&1 &
+  )
 }
 
 ags_record_managed_agent() {
@@ -1040,9 +1041,9 @@ ags_record_managed_agent() {
 # process inherited — not on file permissions. On a delegate chain that identity
 # propagates from the ancestor that launched the ROOT agent: if that ancestor ran
 # in a terminal WITHOUT Full Disk Access (e.g. Terminal.app), every descendant
-# inherits it (via the env carried into `tmux new-session`) and hits a bare
+# inherits it (via the terminal launch environment) and hits a bare
 # `EPERM` ("Operation not permitted") that is almost impossible to diagnose,
-# because the tmux server may be owned by an FDA terminal (e.g. Ghostty) while an
+# because the Herdr server may be owned by an FDA terminal (e.g. Ghostty) while an
 # individual pane still carries the non-FDA identity.
 #
 # This is a DETECT-AND-WARN guard only: it never blocks a spawn and it fires only

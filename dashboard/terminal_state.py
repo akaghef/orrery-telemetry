@@ -203,7 +203,7 @@ def current_modal_activity(current):
         return 'question'
     if claude_chrome_question(current):
         return 'ask'
-    # Claude wraps the permission modal before tmux captures it. Its heading
+    # Claude wraps the permission modal before Herdr captures it. Its heading
     # can be above the 16-line window, while the menu must end the capture.
     permission = " ".join(" ".join(current[-32:]).split()).replace("❯ ", "")
     # The menu lists only the permissions still missing, so after one is
@@ -390,8 +390,8 @@ def compact_readiness(text,provider):
     return dict(state=state,input_empty=None if suffix is None or ambiguous else not bool(suffix),context_used_percent=context_used(text))
 
 def compact_refusal(readiness):
-    if readiness['state']!='idle' or readiness['input_empty'] is None:return 'TMUX_TARGET_NOT_IDLE'
-    if not readiness['input_empty']:return 'TMUX_TARGET_INPUT_NOT_EMPTY'
+    if readiness['state']!='idle' or readiness['input_empty'] is None:return 'HERDR_TARGET_NOT_IDLE'
+    if not readiness['input_empty']:return 'HERDR_TARGET_INPUT_NOT_EMPTY'
     return None
 
 

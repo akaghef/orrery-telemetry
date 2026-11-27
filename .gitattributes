@@ -2,3 +2,6 @@
 # Keep their canonical LF bytes even when the checkout uses core.autocrlf=true.
 /packages/agentstack_mail/fixtures/authorization-tools-v1.json text eol=lf
 /packages/agentstack_mail/fixtures/live-tools-list.json text eol=lf
+
+# Unified diffs use a space to mark even blank context lines.
+/vendor/herdr/orrery-terminal-contract.patch text eol=lf whitespace=-blank-at-eol

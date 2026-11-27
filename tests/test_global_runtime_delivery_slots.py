@@ -12,7 +12,7 @@ from test_global_runtime_delivery import server, launch, send, api, ROOT
 def test_completed_messages_leave_no_slots_or_reconciliation_locks(server,launch,monkeypatch):
     client,delivery,row=launch
     for _ in range(8):
-        mid=send(server);attempt=delivery.prepare(mid,'tmux')
+        mid=send(server);attempt=delivery.prepare(mid,'herdr')
         assert delivery.callback(mid,attempt['attempt_id'],confirmed=True)['state']=='complete'
     slots=delivery.consumer_agent()/'messages'
     calls=[];message=delivery.message
@@ -52,7 +52,7 @@ client.operation_mutex=waiting
 delivery=api['runtime_delivery'](client)
 print('client-ready',flush=True)
 assert sys.stdin.readline().strip()=='prepare'
-result=delivery.prepare(int(sys.argv[3]),'tmux')
+result=delivery.prepare(int(sys.argv[3]),'herdr')
 print(json.dumps(result),flush=True)
 '''
     def racing_remove(path):

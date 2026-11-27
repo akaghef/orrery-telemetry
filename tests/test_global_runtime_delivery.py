@@ -30,7 +30,11 @@ def server(monkeypatch):
     try:
         next(service);yield state
     finally:
-        service.close();prep.close()
+        from _herdr_global import stop_fixture_instance
+        try:
+            stop_fixture_instance(api,state)
+        finally:
+            service.close();prep.close()
 
 @pytest.fixture
 def short_socket_server(monkeypatch):
@@ -72,31 +76,31 @@ def test_window_only_context_and_old_credential_extra_ignored(launch):
 
 def test_prepare_unknown_retry_and_confirm(server,launch):
     client,delivery,row=launch;mid=send(server)
-    before=delivery.prepare(mid,'tmux',admissible=False)
+    before=delivery.prepare(mid,'herdr',admissible=False)
     assert before['state']=='retry-wait' and before['attempt_id'] is None
-    first=delivery.prepare(mid,'tmux')
+    first=delivery.prepare(mid,'herdr')
     assert first['state']=='handoff' and 'complete' in first['notification']
-    assert delivery.prepare(mid,'tmux')['state']=='retry-wait'
+    assert delivery.prepare(mid,'herdr')['state']=='retry-wait'
     with delivery.message(mid) as path:
         intent=delivery.local(path,'delivery_intent')
         intent.update(next_attempt_at='2000-01-01T00:00:00+00:00',attempt_expires_at='2000-01-01T00:00:00+00:00')
         delivery.save(path,intent,'delivery_intent')
-    second=delivery.prepare(mid,'tmux')
+    second=delivery.prepare(mid,'herdr')
     assert second['duplicate_possible'] and second['attempt_id']!=first['attempt_id']
     with pytest.raises(api['ClientError'],match='DELIVERY_ROUTE_CHANGED'):
         delivery.callback(mid,first['attempt_id'],confirmed=True)
     assert delivery.callback(mid,second['attempt_id'],confirmed=True)['state']=='complete'
-    assert delivery.prepare(mid,'tmux')['state']=='noop'
+    assert delivery.prepare(mid,'herdr')['state']=='noop'
 
 def test_confirmed_retry_never_reinjects(server,launch,monkeypatch):
     client,delivery,row=launch;mid=send(server)
-    first=delivery.prepare(mid,'tmux')
+    first=delivery.prepare(mid,'herdr')
     original=delivery.completion
     def fail(*args):raise OSError('synthetic socket loss')
     monkeypatch.setattr(delivery,'completion',fail)
     with pytest.raises(OSError):delivery.callback(mid,first['attempt_id'],confirmed=True)
     monkeypatch.setattr(delivery,'completion',original)
-    assert delivery.prepare(mid,'tmux')['state']=='noop'
+    assert delivery.prepare(mid,'herdr')['state']=='noop'
 
 def test_status_digest_current_change_and_offline_abandon(launch,monkeypatch):
     client,delivery,row=launch
@@ -377,12 +381,12 @@ def test_operator_confirm_and_importance_do_not_clear_unhanded_hints(server,laun
     client,delivery,row=launch
     mid=send(server)
     monkeypatch.setenv('AGENTSTACK_MAIL_NOTIFY_MIN_IMPORTANCE','urgent')
-    blocked=delivery.prepare(mid,'tmux')
+    blocked=delivery.prepare(mid,'herdr')
     assert blocked['state']=='blocked' and blocked['reason']=='BELOW_MIN_IMPORTANCE'
     assert delivery.pending_messages(mid)
     monkeypatch.delenv('AGENTSTACK_MAIL_NOTIFY_MIN_IMPORTANCE')
-    notice=delivery.prepare(mid,'tmux')
-    result=delivery.operator('notification-confirm',{'message_id':mid,'attempt_id':notice['attempt_id'],'outcome':'tmux-submitted'})
+    notice=delivery.prepare(mid,'herdr')
+    result=delivery.operator('notification-confirm',{'message_id':mid,'attempt_id':notice['attempt_id'],'outcome':'herdr-submitted'})
     assert result['state']=='complete'
 
 
@@ -441,33 +445,22 @@ print(json.dumps(hooks('SessionEnd')),flush=True)
             except subprocess.TimeoutExpired:process.kill();process.communicate()
 
 
-def test_tmux_route_requires_same_provider_process_start_and_pane(launch,monkeypatch):
-    import socket,tempfile
-    import subprocess
+def test_herdr_route_requires_same_provider_process_birth_and_terminal(launch,monkeypatch):
+    from _herdr_global import instance, live_evidence
     client,delivery,row=launch
-    live={'kind':'orrery-global-live-session-v1','launch_id':row['launch_id'],'receipt_nonce':row['receipt_nonce'],'ended':False,
-          'pane_id':'%4','pid':123,'process_start':'provider-start'}
-    monkeypatch.setattr(delivery,'live_rows',lambda launch_id:[['session.json',live]])
-    monkeypatch.setitem(delivery.api,'process_start',lambda pid,**kw:'provider-start')
-    tmux_api=delivery.api['runtime_tmux_api']()
-    with tempfile.TemporaryDirectory(prefix='r2route-',dir='/private/tmp' if Path('/private/tmp').is_dir() else None) as directory:
-        path=Path(directory).resolve()/'fixture.sock'
-        with socket.socket(socket.AF_UNIX) as stream:
-            stream.bind(str(path));path.chmod(0o600)
-            def terminal(argv,**kw):
-                text=('$1\torrery-'+row['launch_id']+'\t%4\t123\n' if '#{session_id}' in argv[-1] else 'python')
-                return subprocess.CompletedProcess(argv,0,text,'')
-            transport=tmux_api['Transport'](path,binary='fixture-tmux',run=terminal)
-            monkeypatch.setitem(tmux_api['endpoint_candidates'].__globals__,'endpoint_candidates',lambda *args:[('legacy-default',transport)])
-            actual=delivery.tmux_target()
-            assert actual[0].path==path and actual[1]['pane_id']=='%4' and actual[1]['pid']==123
-            monkeypatch.setitem(delivery.api,'process_start',lambda pid,**kw:None)
-            assert delivery.tmux_target() is None
-            monkeypatch.setitem(delivery.api,'process_start',lambda pid,**kw:'reused-pid-start')
-            assert delivery.tmux_target() is None
-            monkeypatch.setitem(delivery.api,'process_start',lambda pid,**kw:'provider-start')
-            live['pid']=456
-            assert delivery.tmux_target() is None
+    with instance(api,client) as transport:
+        terminal=transport.launch(client.identity['name'],client.isolation,['/bin/sleep','60'])
+        live=live_evidence(api,client,terminal,'fixture-session',launch_id=row['launch_id'],
+                           receipt_nonce=row['receipt_nonce'],ended=False)
+        monkeypatch.setattr(delivery,'live_rows',lambda launch_id:[['session.json',live]])
+        actual=delivery.terminal_target()
+        assert actual[0].path==transport.path and actual[1].terminal_id==terminal.terminal_id
+        assert actual[1].pid==terminal.pid
+        live['process_start']='reused-pid-start'
+        assert delivery.terminal_target() is None
+        live['process_start']=terminal.process_start
+        live['pid']=1
+        assert delivery.terminal_target() is None
 
 
 @pytest.mark.parametrize('emit_init',[False,True])
@@ -529,7 +522,7 @@ def test_gemini_interactive_root_refuses_before_launch_effects(server):
 def test_fenced_delivery_abandon_uses_current_digest_and_preserves_server_fact(launch,server):
     client,delivery,row=launch
     mid=send(server)
-    prepared=delivery.prepare(mid,'tmux')
+    prepared=delivery.prepare(mid,'herdr')
     with delivery.message(mid) as path:
         old=delivery.local(path,'delivery_intent')
         old['launch_id']=str(uuid.uuid4())
@@ -546,59 +539,23 @@ def test_fenced_delivery_abandon_uses_current_digest_and_preserves_server_fact(l
         delivery.operator('resolve-delivery',request)
 
 
-def test_real_tmux_notification_uses_only_own_socket_and_completes_fact(launch,server,monkeypatch):
-    import os
-    import shlex
-    import shutil
-    import subprocess
-    import time
-    if not shutil.which('tmux'):
-        pytest.skip('tmux is unavailable')
+def test_native_herdr_notification_uses_only_own_socket_and_completes_fact(launch,server,monkeypatch):
+    from _herdr_global import instance, live_evidence, wait_for_screen
     client,delivery,row=launch
-    socket_name='fixture-4c-'+uuid.uuid4().hex[:12]
-    session='orrery-'+row['launch_id']
-    worker=client.isolation/'synthetic-terminal-provider.py'
+    worker=Path(__file__).with_name('_herdr_prompt_editor.py')
     output=client.isolation/'terminal-notification.txt'
-    worker.write_text(r"""
-import os,sys,tty
-tty.setraw(0)
-os.write(1,b'\x1b[?2004h'+'❯ '.encode())
-raw=b''
-while not raw.endswith(b'\x1b[201~'):
-    raw+=os.read(0,1)
-draft=raw.removeprefix(b'\x1b[200~').removesuffix(b'\x1b[201~')
-os.write(1,draft.replace(b'\n',b'\r\n'))
-assert os.read(0,1)==b'\r'
-open(sys.argv[1],'wb').write(draft)
-os.write(1,'\r\n❯ '.encode())
-import time;time.sleep(30)
-""")
-    def tmux(*args):
-        return subprocess.run(['tmux','-L',socket_name,*args],capture_output=True,text=True,timeout=10,check=True)
-    tmux('new-session','-d','-x','150','-s',session,shlex.join([sys.executable,str(worker),str(output)]))
-    try:
-        pane,pid,socket_path,server_pid=tmux('display-message','-p','-t',session,
-            '#{pane_id} #{pane_pid} #{socket_path} #{pid}').stdout.strip().split()
-        monkeypatch.setenv('TMUX',socket_path+','+server_pid+',0')
-        start=api['process_start'](int(pid))
-        assert start and start!='absent', 'provider process evidence requires sandbox-external ps'
-        live={'kind':'orrery-global-live-session-v1','launch_id':row['launch_id'],'receipt_nonce':row['receipt_nonce'],'ended':False,
-              'pane_id':pane,'pid':int(pid),'process_start':start}
+    with instance(api,client) as transport:
+        terminal=transport.launch(client.identity['name'],client.isolation,[sys.executable,str(worker),str(output)])
+        live=live_evidence(api,client,terminal,'fixture-session',launch_id=row['launch_id'],
+                           receipt_nonce=row['receipt_nonce'],ended=False)
         monkeypatch.setattr(delivery,'live_rows',lambda launch_id:[['session.json',live]])
-        deadline=time.monotonic()+5
-        while delivery.tmux_target() is None or '❯' not in tmux('capture-pane','-p','-t',pane).stdout:
-            assert time.monotonic()<deadline, 'synthetic provider did not become the pane process'
-            time.sleep(.03)
+        wait_for_screen(transport,terminal,lambda screen:'❯' in screen)
         mid=send(server)
-        result=delivery.deliver_tmux(mid)
+        result=delivery.deliver_terminal(mid)
         assert result['state']=='complete'
-        while not output.exists():
-            assert time.monotonic()<deadline, 'notification did not reach the synthetic provider'
-            time.sleep(.03)
-        assert b'hello' in output.read_bytes()
+        [submitted]=[json.loads(line) for line in output.read_text().splitlines()]
+        assert 'hello' in submitted
         assert delivery.pending_messages(mid)==[]
-    finally:
-        tmux('kill-server')
 
 
 def test_child_tool_selection_uses_existing_policy_and_fixed_provider_home(server,monkeypatch):
@@ -869,7 +826,7 @@ def test_hint_consumption_during_read_is_not_an_unsafe_file(server,launch,monkey
         delivery.hints()
 
 
-@pytest.mark.parametrize('channel',['tmux','codex-app'])
+@pytest.mark.parametrize('channel',['herdr','codex-app'])
 def test_channel_retry_bounds_survive_fresh_consumer_without_admission_attempts(server,launch,channel):
     client,delivery,_=launch
     mid=send(server)
@@ -896,7 +853,7 @@ def test_channel_retry_bounds_survive_fresh_consumer_without_admission_attempts(
 
 def test_operator_retry_keeps_duplicate_warning_and_evidence_limit(server,launch):
     _,delivery,_=launch
-    mid=send(server);delivery.prepare(mid,'tmux')
+    mid=send(server);delivery.prepare(mid,'herdr')
     current=delivery.delivery_status(mid)
     request={'message_id':mid,'expected_state_sha256':current['state_sha256'],'confirm':True,
         'resolution':{'action':'retry-at-least-once','operator_evidence':'x'*4097}}
@@ -905,7 +862,7 @@ def test_operator_retry_keeps_duplicate_warning_and_evidence_limit(server,launch
     assert delivery.delivery_status(mid)['state_sha256']==current['state_sha256']
     request['resolution']['operator_evidence']='x'*4096
     delivery.operator('resolve-delivery',request)
-    assert delivery.prepare(mid,'tmux')['duplicate_possible']
+    assert delivery.prepare(mid,'herdr')['duplicate_possible']
 
 
 def test_codex_hook_flush_failure_keeps_pending_for_at_least_once_retry(server,launch,monkeypatch):
@@ -999,11 +956,12 @@ def test_window_projection_interruption_replays_same_uuid_and_clears_pending(ser
     assert 'window_uuid' not in api['read_json'](fresh.credential)
 
 
-def test_confirmed_completion_recovers_without_signal_or_second_injection(server,launch,monkeypatch):
+@pytest.mark.parametrize('saved_channel',['herdr','tmux'])
+def test_confirmed_completion_recovers_without_signal_or_second_injection(server,launch,monkeypatch,saved_channel):
     import time
     client,delivery,_=launch
     mid=send(server)
-    attempt=delivery.prepare(mid,'tmux')
+    attempt=delivery.prepare(mid,saved_channel)
     path=delivery.consumer_agent()/'messages'/str(mid)/'intent.json'
     original=Path.unlink
     def interrupted(self,*args,**kwargs):
@@ -1020,8 +978,8 @@ def test_confirmed_completion_recovers_without_signal_or_second_injection(server
         time.sleep(.03)
     fresh=api['runtime_delivery'](api['RuntimeClient'](client.path))
     # A normal worker iteration discovers the existing intent even after the
-    # server has removed the hint. No tmux or provider call is needed.
-    monkeypatch.setattr(api['delivery_contract']()['RuntimeDelivery'],'tmux_target',lambda self: (_ for _ in ()).throw(AssertionError('second injection')))
+    # server has removed the hint. No terminal or provider call is needed.
+    monkeypatch.setattr(api['delivery_contract']()['RuntimeDelivery'],'terminal_target',lambda self: (_ for _ in ()).throw(AssertionError('second injection')))
     fresh.watch_once()
     assert not path.exists()
     assert fresh.intent_ids()==[]  # completion removes the empty candidate slot
@@ -1054,7 +1012,7 @@ def test_parallel_consumers_share_one_handoff_slot(server, launch):
     barrier = threading.Barrier(2)
     def prepare(consumer):
         barrier.wait(timeout=5)
-        return consumer.prepare(mid, 'tmux')
+        return consumer.prepare(mid, 'herdr')
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(prepare, consumers))
     assert sorted(result['state'] for result in results) == ['handoff', 'retry-wait']
@@ -1069,7 +1027,7 @@ def test_delivery_status_serializes_current_writer_and_rejects_old_digest(server
     import threading
     client, delivery, _ = launch
     mid = send(server)
-    delivery.prepare(mid, 'tmux')
+    delivery.prepare(mid, 'herdr')
     other = api['RuntimeClient'](client.path)
     writer = api['runtime_delivery'](other)
     captured, release, writing = threading.Event(), threading.Event(), threading.Event()

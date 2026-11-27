@@ -126,7 +126,7 @@ def test_backend_metadata_never_uses_model_vendor(tmp_path):
 @pytest.mark.parametrize('alive', [True, False, None])
 def test_views_and_controls_agree_on_native_liveness(monkeypatch, tmp_path, alive):
     name = 'FixtureAgent'
-    session = dict(name=name, created=100, session_id='$1', activity=200,
+    session = dict(name=name, created=100, session_id='term_first', activity=200,
                    attached=False, client_tty=None, cmd='node', pane_pid=10,
                    title='unparsed native TUI')
     registration = dict(model='gpt-fixture', model_raw='gpt-fixture', program='dsh',
@@ -136,7 +136,7 @@ def test_views_and_controls_agree_on_native_liveness(monkeypatch, tmp_path, aliv
     (directory / (name + '.json')).write_text(json.dumps(dict(
         agent_name=name, program='dsh', harness='dsh', harness_backend='strata')))
     monkeypatch.setattr(server, 'RUNTIME_DIR', str(tmp_path))
-    monkeypatch.setattr(server, 'tmux_state', lambda: {name: session})
+    monkeypatch.setattr(server, 'terminal_sessions', lambda: {name: session})
     monkeypatch.setattr(server, 'agentmail_state', lambda: ({name: registration}, {}))
     monkeypatch.setattr(server, '_mail_agent_for', lambda _: registration)
     monkeypatch.setattr(server, '_process_tree_snapshot', lambda: ({10: 'node'}, {}))
@@ -246,12 +246,11 @@ def test_native_context_unknown_never_reuses_previous_footer(monkeypatch):
     clock = [100.0]
     capture = ['ctx 19% (24k/128k)']
     monkeypatch.setattr(server.time, 'monotonic', lambda: clock[0])
-    monkeypatch.setattr(server, '_tmux_run', lambda *a, **k: SimpleNamespace(
-        returncode=0, stdout=capture[0]))
-    first = server._native_context_runtime('FixtureAgent', 100, '$1', 'dsh')
+    monkeypatch.setattr(server, '_terminal_capture', lambda *a, **k: capture[0])
+    first = server._native_context_runtime('FixtureAgent', 100, 'term_first', 'dsh')
     assert first == {'ctx_used': 19, 'ctx_window': '128K', 'act_state': None,
                      'dsh_card_effort': None}
     capture[0] = 'footer hidden'
     clock[0] += server._RT_TTL + 1
-    assert server._native_context_runtime('FixtureAgent', 100, '$1', 'dsh') == {
+    assert server._native_context_runtime('FixtureAgent', 100, 'term_first', 'dsh') == {
         'ctx_used': None, 'ctx_window': None, 'act_state': None, 'dsh_card_effort': None}

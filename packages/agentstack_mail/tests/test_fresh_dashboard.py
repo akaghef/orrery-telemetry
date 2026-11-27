@@ -1,6 +1,6 @@
 """Real dashboard Handler + private fresh ORM/HTTP and common launch handoff.
 
-Native executables and Transport are synthetic; OS tmux, real provider HOME,
+Native executables and Transport are synthetic; Herdr, real provider HOME,
 trust, login and services are deliberately not part of these tests.
 """
 import asyncio
@@ -9,7 +9,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
@@ -69,9 +68,8 @@ def test_roster_display_cache_parallel_get_expiry_and_owner_changes_are_not_auth
 class Transport:
     identity=(1,1)
     def __init__(self,tmp):self.path=tmp/'synthetic.sock';self.calls=[]
-    def command(self,*args):
-        self.calls.append(args)
-        return subprocess.CompletedProcess(args,0,'','')
+    def launch(self,name,cwd,argv,*,env):
+        self.calls.append((name,cwd,argv,env))
 
 
 @contextmanager
@@ -138,8 +136,8 @@ def test_handler_new_agent_native_common_handoff_and_roster(tmp_path,monkeypatch
                 task,prompt=await asyncio.to_thread(launch_task,child)
                 assert task['task']==payload['task']
                 assert ('Report to the parent Mail agent ID' in prompt) is not standalone
-                argv=shlex.split(transport.calls[0][-1]);env=dict(os.environ)
-                env.pop('TMUX',None);env.pop('TMUX_PANE',None)
+                _,_,argv,launch_env=transport.calls[0];env=dict(os.environ,**launch_env)
+                env.pop('HERDR_PANE_ID',None)
                 done=await asyncio.to_thread(subprocess.run,argv,env=env,cwd=tmp_path,
                     stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=60)
                 assert done.returncode==0,done.stderr
@@ -240,8 +238,8 @@ def test_handler_managed_selection_native_plugin_and_logical_parent(tmp_path,mon
                     _,prompt=await asyncio.to_thread(launch_task,child)
                     assert ('Report to the parent Mail agent ID' in prompt) is not standalone
                     assert payload['task'] in prompt
-                    argv=shlex.split(transport.calls[0][-1]);env=dict(os.environ)
-                    env.pop('TMUX',None);env.pop('TMUX_PANE',None)
+                    _,_,argv,launch_env=transport.calls[0];env=dict(os.environ,**launch_env)
+                    env.pop('HERDR_PANE_ID',None)
                     done=await asyncio.to_thread(subprocess.run,argv,env=env,cwd=tmp_path,
                         stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=60)
                     assert done.returncode==0,done.stderr
@@ -389,5 +387,5 @@ const input=JSON.parse(fs.readFileSync(0,'utf8'));
             assert all('SPAWNED' not in t[0] for t in events[0]['toasts'])
             (tmp_path/'api1-verdict-proof.json').write_text(json.dumps(dict(
                 actual_handler_status=True,actual_watchSpawnLaunch=True,synthetic_native_lifecycle=True,
-                actual_node=node,native_processes=0,tmux_processes=0,cases=events)))
+                actual_node=node,native_processes=0,herdr_processes=0,cases=events)))
     asyncio.run(run())

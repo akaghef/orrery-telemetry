@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -23,7 +22,7 @@ def observed(text, program):
 
 def sample(capture, evidence, **changes):
     return {**dict(name="ChildCurie", program="codex", agent_id=2, project_key="/fixture",
-                   generation="101:$1:17:23", parent="ParentNewton", capture_id=capture,
+                   generation="101:term_first:17:23", parent="ParentNewton", capture_id=capture,
                    human_wait=evidence), **changes}
 
 
@@ -192,21 +191,21 @@ def test_another_dashboard_observing_clear_restarts_the_full_timer(tmp_path):
 def test_shared_legacy_sweep_observes_children_before_the_first_turn(monkeypatch, program):
     native = human_wait.PROGRAMS[program]
     text = next(case["active"] for case in NATIVE_WAITS["cases"] if case["program"] == native)
-    session = dict(created=101, session_id="$1", pane_pid=17, server_pid="23")
-    monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": session, "Standalone": session})
+    session = dict(created=101, session_id="term_first", pane_pid=17, server_pid="23")
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {"ChildCurie": session, "Standalone": session})
     monkeypatch.setattr(server, "agentmail_state", lambda: ({
         name: {"program": program} for name in ("ChildCurie", "Standalone")}, {}))
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: {})
-    monkeypatch.setattr(server, "_tmux_row_state", lambda *args: (program, "agent", True, None))
+    monkeypatch.setattr(server, "_terminal_row_state", lambda *args: (program, "agent", True, None))
     monkeypatch.setattr(server, "_stall_parent", lambda name, gen: "ParentNewton" if name == "ChildCurie" else "")
-    monkeypatch.setattr(server, "_resume_registration", lambda *args: {"agent_id": 2, "project_key": "/fixture"})
+    for lookup in ("_resume_registration", "_codex_registration"):
+        monkeypatch.setattr(server, lookup, lambda *args: {"agent_id": 2, "project_key": "/fixture"})
     monkeypatch.setattr(server, "_rt_cache", {})
     monkeypatch.setattr(server, "_NATIVE_CONTEXT_CACHE", {})
     monkeypatch.setattr(server, "_provider_captures", {})
     monkeypatch.setattr(server, "_human_wait_captures", {})
     captures = []
-    monkeypatch.setattr(server, "_tmux_run", lambda args, **kw: captures.append(args)
-                        or SimpleNamespace(returncode=0, stdout=text))
+    monkeypatch.setattr(server, "_terminal_capture", lambda name, **kw: captures.append(name) or text)
 
     waits = []
     server._provider_stall_samples(waits)
@@ -214,7 +213,7 @@ def test_shared_legacy_sweep_observes_children_before_the_first_turn(monkeypatch
     [child] = waits
     assert child["human_wait"] == observed(text, native)
     assert child["name"] == "ChildCurie" and child["parent"] == "ParentNewton"
-    assert sum("ChildCurie" in " ".join(args) for args in captures) == 1
+    assert captures.count("ChildCurie") == 1
 
 
 @pytest.mark.parametrize("parent, owner, disabled, generation_ok", [
@@ -235,10 +234,9 @@ def test_sender_revalidates_the_child_parent_and_mail_enabled(tmp_path, monkeypa
     owner_file.write_text("fixture-owner")
     owner_file.chmod(0o600)
     monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
-    session = dict(created=101, session_id="$1", pane_pid=17, server_pid="23" if generation_ok else "24",
-                   mail_disabled=disabled)
-    monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": session})
-    monkeypatch.setattr(server, "_tmux", lambda argv: "PARENT_AGENT=ParentNewton\n")
+    session = dict(created=101, session_id="term_first", pane_pid=17, server_pid="23" if generation_ok else "24",
+                   mail_disabled=disabled, parent_agent="ParentNewton")
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {"ChildCurie": session})
     monkeypatch.setattr(server, "_resume_registration", lambda name, programs: {
         "agent_id": 2 if name == "ChildCurie" else 1, "project_key": "/fixture"})
     calls = []
@@ -308,9 +306,9 @@ async def _isolated_mail_scenario(tmp_path, monkeypatch):
             monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
             monkeypatch.setattr(server, "DB_PATH", str(database))
             monkeypatch.setattr(server, "_project_key", lambda: project)
-            session = dict(created=101, session_id="$1", pane_pid=17, server_pid="23")
-            monkeypatch.setattr(server, "tmux_state", lambda: {child_name: session})
-            monkeypatch.setattr(server, "_tmux", lambda args: f"PARENT_AGENT={parent_name}\n")
+            session = dict(created=101, session_id="term_first", pane_pid=17, server_pid="23",
+                           parent_agent=parent_name)
+            monkeypatch.setattr(server, "terminal_sessions", lambda: {child_name: session})
             monkeypatch.setattr(server, "_mcp_tool_parameters", lambda tool: None)
             loop = asyncio.get_running_loop()
             deliveries = []

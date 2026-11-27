@@ -2,25 +2,26 @@
 
 ## Test environment
 
-`packages/agentstack_mail` has real dependencies (fastmcp, sqlmodel,
-python-decouple, …), so a bare `python3 -m pytest` cannot even collect its
-tests. Create the repo-local venv once and run the suite from it:
+The macOS suite uses the [pinned Herdr build](docs/runtime-herdr.en.md) and the
+repo-local Python environment. Fixtures start Herdr servers on disposable sockets.
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e packages/agentstack_mail pytest pytest-asyncio pytest-timeout pytest-xdist
-PYTHONPATH=. .venv/bin/python -m pytest -q -n auto --dist loadfile
+test_herdr_dir=$(mktemp -d)
+./scripts/build-herdr.sh "$test_herdr_dir/herdr"
+PATH="$test_herdr_dir:$PATH" PYTHONPATH=.:packages/agentstack_mail/src \
+  .venv/bin/python -m pytest -q -n auto --dist loadfile \
+  tests/ --ignore=tests/windows integrations/ packages/agentstack_mail/tests/
 ```
 
 `.venv/` is gitignored. Do not install anything into a service venv under
 `~/.agentstack/` — those are production artifacts whose contents are pinned
 by cutover receipts.
 
-The full suite is about 1,650 tests. Serially it takes 20 minutes on a
-laptop; most of that is a long tail of installer and service rehearsals that
-each spawn real processes, not any one slow test. `-n auto --dist loadfile`
-runs files on parallel workers (6 minutes with six) while keeping the tests
-of one file together, since files share fixtures and fake homes. Every run
+Installer and service tests spawn real processes. `-n auto --dist loadfile`
+runs files on parallel workers and keeps tests that share fixtures in the same
+worker. Every run
 prints its 25 slowest tests; a test over 120 s is failed by `pytest-timeout`
 (both set in `pytest.ini`). Before calling a test "environment-dependent",
 note that `tests/conftest.py` strips `AGENTSTACK_*` from the environment for

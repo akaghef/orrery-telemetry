@@ -89,7 +89,7 @@ process.exit(result.status === null ? 1 : result.status);
         return result
     selected = check('bin="$(codex_find_bin)"\n[[ "$bin" == "$HOME/.nvm/versions/node/test/bin/codex" ]]\ncodex_launch_runner "$bin" --version\n')
     doctor_result = check('bin="$(resolve_launcher_codex_bin)"\n[[ -n "$bin" ]]\n[[ -z "$(codex_launcher_problem "$bin")" ]]\n')
-    # The exact script embedded in tmux, executed without creating a session.
+    # Exercise the exact shell prelude used by the Herdr child launcher.
     env["AGENTSTACK_CODEX_BIN"] = str(bin_dir / "codex")
     spawn_source = (repo / "hooks/spawn_child.sh").read_text()
     quote_line = next(line for line in spawn_source.splitlines()

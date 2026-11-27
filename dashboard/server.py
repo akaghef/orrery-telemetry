@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""Agent Dashboard — tmux 上で動く Claude エージェント一覧 + ワンクリック飛び先。
+"""Agent Dashboard — Herdr 上で動く Claude エージェント一覧 + ワンクリック飛び先。
 
 データソース (すべて read-only):
-  - tmux           : セッション / アクティブペインのタイトル(Claude のライブ作業表示) / アタッチ状況
+  - Herdr           : セッション / アクティブペインのタイトル(Claude のライブ作業表示) / アタッチ状況
   - ORRERY Mail    : storage.sqlite3 から task_description(受けた指示の要約) / model /
                      最終アクティブ時刻 / 最後に受信した指示メッセージ
 
 エンドポイント:
   GET  /              -> index.html
   GET  /api/agents    -> JSON (エージェント一覧、UI が数秒ごとにポーリング)
-  POST /api/jump      -> {session: NAME} 受信。対応端末で tmux attach/resume
+  POST /api/jump      -> {session: NAME} 受信。対応端末で Herdr attach/resume
 """
 
 from __future__ import annotations
 
 import atexit
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from contextvars import ContextVar
 import functools
 import hashlib
 import importlib.util
@@ -35,6 +37,7 @@ import asyncio
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -49,7 +52,7 @@ from collections import deque
 from urllib.parse import urlparse, parse_qs
 
 # Public dashboard compatibility generation (docs/tests read this source).
-API_GENERATION = 58
+API_GENERATION = 59
 # Mode admission is shared with hooks and operator/service entry points.
 import runpy as _runtime_runpy
 _MODE_API = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / 'bin/lib/runtime_client.py'))
@@ -119,13 +122,14 @@ except ModuleNotFoundError:  # direct script execution
 
 
 try:
-    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history
+    from dashboard import agent_card, agent_process, legacy_http_admission, claude_history, agy_history, herdr_state
 except ModuleNotFoundError:  # direct script execution
     import agent_card
     import agent_process
     import legacy_http_admission
     import claude_history
     import agy_history
+    import herdr_state
 
 
 def _same_origin_request(handler) -> bool:
@@ -595,19 +599,8 @@ def mobile_portrait_payload(name: str) -> tuple[int,bytes,str]:
         if png_image(data):return 200,data,'image/png'
     return 404,b'portrait unavailable','text/plain'
 
-# tmux フォーマットのフィールド区切り。制御文字 US(0x1f) はペインタイトルに出ない。
-SEP = "\x1f"
 _CLAUDE_CONVERSATION_TOOLS_ENV = "AGENTSTACK_CLAUDE_CONVERSATION_TOOLS"
-# tmux 3.4 (Ubuntu 24.04) は `-F` 出力の制御文字を可視化して 4 文字の "\037"
-# にする。macOS の 3.6a や WSL2 の tmux は素の 0x1f を返す。どちらも同じ
-# 区切りとして受けないと、Linux では list-sessions の全行が 1 フィールドに
-# なり、生きている agent が全部 gone に見える (#26)。
-_SEP_ESCAPED = "\\037"
 
-
-def _split_tmux_fields(line: str, maxsplit: int = -1) -> list[str]:
-    """Split one `-F` output row on SEP, whether tmux emitted it raw or escaped."""
-    return line.replace(_SEP_ESCAPED, SEP).split(SEP, maxsplit)
 
 def _is_activity_glyph(ch: str) -> bool:
     """Claude Code のスピナー/アクティビティ先頭グリフか判定。
@@ -674,230 +667,123 @@ WARMUP_NAMES = {"warm-opus", "warm-sonnet"}
 
 
 # --------------------------------------------------------------------------- #
-# tmux
+# Live terminal observation and exact target lookup
 # --------------------------------------------------------------------------- #
 
-# One consumer per tmux endpoint, kept while that endpoint's socket is the same
-# file. Building one resolves and verifies the endpoint (a display-message
-# process each time); _tmux_run used to build one per tmux command, about a
-# fifth of a /api/agents computation. What is reused is only the endpoint
-# resolution. Every use, kept or new, first passes the same entry check as a
-# build (_tmux_helper_entry: the installed helper, or the negative admission
-# when it is missing), and the key is the exact socket path the shared resolver
-# picks now (runtime_tmux.legacy_endpoint), so an alias that now points
-# elsewhere is a new endpoint. Every command is still admitted
-# by the consumer. A restarted server makes a new socket file: rebuilt.
-_TMUX_CONSUMER_LOCK = threading.Lock()
-_TMUX_CONSUMER_CACHE: dict = {"key": None, "consumer": None, "entry": None}
+_TERMINAL_OBSERVATION = ContextVar("terminal_observation", default=None)
+_TERMINAL_READERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="herdr-read")
+_TERMINAL_READ_BUDGET = 1.8
 
 
-def _reset_tmux_consumer_cache():
-    with _TMUX_CONSUMER_LOCK:
-        _TMUX_CONSUMER_CACHE.update(key=None, consumer=None, entry=None)
+def _with_terminal_observation(fn):
+    @functools.wraps(fn)
+    def request(*args, **kwargs):
+        observation = {}
+        token = _TERMINAL_OBSERVATION.set(observation)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            for capture in observation.get("captures", {}).values():
+                capture.cancel()
+            _TERMINAL_OBSERVATION.reset(token)
+
+    return request
 
 
-def _tmux_helper_entry():
-    """The installed transport helper a consumer is built from. When it is
-    missing: refused for a global or unproven placement, None (bare tmux) for a
-    proven pure legacy one. Run before every use, kept consumer or not."""
-    path=Path(HOOKS_DIR).parent/'bin/lib/runtime_tmux.py'
-    if not path.is_file():
-        # Mode admission above already rejected an unresolved global install.
-        if GLOBAL_MODE or _MODE_API['unproven_client_placement'](Path(HOOKS_DIR).parent):raise RuntimeError('GLOBAL_TARGET_HELPER_UNAVAILABLE')
-        return None
-    return path, path.with_name('legacy_consumer.py').is_file()
+def _terminal_bindings(herdr=None):
+    return herdr_state.bindings(RUNTIME_DIR, herdr)
 
 
-def _consumer_still_current(consumer) -> bool:
-    transport = getattr(consumer, 'transport', None)
-    tmux = getattr(consumer, 'tmux', None)
-    identity = getattr(transport, 'identity', None)
-    if identity is None or not isinstance(tmux, dict) or 'validate_socket' not in tmux:
-        return False
+def _terminal_status(name, *, allow_finished=False):
+    registry = _terminal_bindings()
+    status = registry.status(name)
+    if status == "live":
+        record = registry.resolve(name)
+        if not record or record["project_key"] != _project_key():
+            return "unavailable"
+    elif status == "replaced" and allow_finished:
+        record = registry.retained_terminal(name)
+        if record and record["project_key"] == _project_key():
+            return "finished"
+    return status
+
+
+def _terminal_target(name, herdr=None, *, terminal_id=None, allow_finished=False):
+    return herdr_state.target_for(name, RUNTIME_DIR, _project_key(),
+                                  herdr=herdr, terminal_id=terminal_id, allow_finished=allow_finished)
+
+
+def _terminal_capture(name, *, terminal_id=None, source="visible", lines=None, ansi=False,
+                      allow_finished=False):
+    observation = _TERMINAL_OBSERVATION.get()
+    if observation and terminal_id:
+        row = observation["sessions"].get(name)
+        if not row or row["session_id"] != terminal_id:
+            raise RuntimeError("Herdr terminal changed during observation")
+        if (source, lines, ansi) == ("recent-unwrapped", 45, False):
+            capture = observation.get("captures", {}).get(name)
+            if capture is not None:
+                return capture.result(timeout=max(0, observation["deadline"] - time.monotonic()))
+        return herdr_state.read_observed(observation["client"], row, source=source, lines=lines, ansi=ansi)
+    herdr = herdr_state.client()
+    return herdr.read(_terminal_target(name, herdr, terminal_id=terminal_id, allow_finished=allow_finished),
+                      source=source, lines=lines, ansi=ansi)
+
+
+def terminal_sessions() -> dict:
+    """Read Herdr state. The roster can still display retained Mail history."""
+    observation = _TERMINAL_OBSERVATION.get()
+    if observation:
+        return observation["sessions"]
     try:
-        return tmux['validate_socket'](transport.path) == identity
-    except Exception:
-        return False
-
-
-def _tmux_consumer_key():
-    """The endpoint the shared resolver picks now (its own legacy_endpoint, no
-    process): a retargeted TMUX_TMPDIR alias or another TMUX is another key.
-    None when it cannot be told this way; then nothing is kept."""
-    try:
-        api = _MODE_API['runtime_tmux_api']() if 'runtime_tmux_api' in _MODE_API else None
-        endpoint = api.get('legacy_endpoint') if isinstance(api, dict) else None
-        if endpoint is None:
-            return None
-        path, server_pid = endpoint(environ=os.environ)
-    except Exception:
-        return None
-    return (HOOKS_DIR, os.environ.get('AGENTSTACK_HOME'), str(path), server_pid, id(_MODE_API))
-
-
-def _consumer_matches_key(consumer, key) -> bool:
-    """The consumer's actual socket is exactly the endpoint the key names (the
-    path the shared resolver picks now). The key and the build resolve at
-    different moments, so an alias moved in between must not leave a consumer
-    of one endpoint under the key of another."""
-    transport = getattr(consumer, 'transport', None)
-    path = getattr(transport, 'path', None)
-    return path is not None and str(Path(path)) == key[2]
-
-
-def _legacy_tmux_consumer():
-    try:
-        entry = _tmux_helper_entry()  # the same check a build makes, every time
-    except RuntimeError:
-        _reset_tmux_consumer_cache()  # refused: nothing kept carries past a refusal
-        raise
-    if entry is None:
-        _reset_tmux_consumer_cache()
-        return None
-    key = _tmux_consumer_key()
-    with _TMUX_CONSUMER_LOCK:
-        if key is not None and _TMUX_CONSUMER_CACHE["key"] == key and _TMUX_CONSUMER_CACHE["entry"] == entry:
-            consumer = _TMUX_CONSUMER_CACHE["consumer"]
-            if (consumer is not None and _consumer_matches_key(consumer, key)
-                    and _consumer_still_current(consumer)):
-                return consumer
-    consumer = _build_legacy_tmux_consumer(entry)
-    with _TMUX_CONSUMER_LOCK:
-        if (key is not None and consumer is not None and _consumer_matches_key(consumer, key)
-                and _consumer_still_current(consumer)):
-            _TMUX_CONSUMER_CACHE.update(key=key, consumer=consumer, entry=entry)
-        else:
-            _TMUX_CONSUMER_CACHE.update(key=None, consumer=None, entry=None)
-    return consumer
-
-
-def _build_legacy_tmux_consumer(entry=None):
-    entry = _tmux_helper_entry() if entry is None else entry
-    if entry is None:
-        return None
-    path, has_factory = entry
-    api=(_MODE_API['runtime_tmux_api']() if 'runtime_tmux_api' in _MODE_API else _runtime_runpy.run_path(str(path)))
-    home=Path(os.environ.get('AGENTSTACK_HOME',str(Path(HOOKS_DIR).parent)))
-    if 'LegacyConsumer' in api:return api['LegacyConsumer'](home)
-    factory=path.with_name('legacy_consumer.py')
-    if has_factory:
-        return _runtime_runpy.run_path(str(factory))['LegacyConsumer'](home,transport_api=api)
-    # An older complete transport may prove a pure legacy placement; otherwise
-    # absence of the adapter is not permission to type into an unknown pane.
-    if 'global_inventory' in api:
-        inventory=api['global_inventory'](home)
-        if inventory['global_complete'] and not inventory['proofs']:return None
-    raise RuntimeError('GLOBAL_TARGET_HELPER_UNAVAILABLE')
-
-def _tmux_run(args,**kwargs):
-    consumer=_legacy_tmux_consumer()
-    if consumer is None:return subprocess.run(['tmux',*args],**kwargs)
-    return consumer.command(args,**kwargs)
-
-def _tmux(args: list[str]) -> str:
-    try:
-        out = _tmux_run(
-            args,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return out.stdout if out.returncode == 0 else ""
-    except Exception:
-        return ""
-
-
-def tmux_state() -> dict:
-    """Batch session and active-pane metadata for the roster and its callers."""
-    sessions: dict[str, dict] = {}
-
-    fmt = SEP.join([
-        "#{session_name}",
-        "#{session_created}",
-        "#{session_activity}",
-        "#{session_id}",
-        "#{AGENTSTACK_MAIL_DISABLED}",
-        "#{AGENTSTACK_MAIL_DISABLED_REASON}",
-        "#{PARENT_AGENT}",
-        "#{AGENTSTACK_CODEX_LAUNCH_ID}",
-        "#{pid}",
-        "#{" + claude_history.CONVERSATION_RESUME_OPTION + "}",
-        "#{" + _CLAUDE_CONVERSATION_TOOLS_ENV + "}",
-    ])
-    for line in _tmux(["list-sessions", "-F", fmt]).splitlines():
-        parts = _split_tmux_fields(line)
-        if len(parts) < 3:
-            continue
-        name, created, activity = parts[0], parts[1], parts[2]
-        sessions[name] = {
-            "name": name,
-            "created": _to_int(created),
-            "session_id": parts[3] if len(parts) >= 4 else "",
-            "mail_disabled": parts[4] if len(parts) >= 5 else "",
-            "mail_disabled_reason": parts[5] if len(parts) >= 6 else "",
-            "parent_agent": parts[6] if len(parts) >= 7 else "",
-            "codex_launch_id": parts[7] if len(parts) >= 8 else "",
-            "server_pid": parts[8] if len(parts) >= 9 else "",
-            "tmux_pid": _to_int(parts[8]) if len(parts) >= 9 else 0,
-            "claude_conversation_receipt": parts[9] if len(parts) >= 10 else "",
-            "claude_conversation_tools": parts[10] if len(parts) >= 11 else "",
-            "activity": _to_int(activity),
-            "attached": False,
-            "client_tty": None,
-            "cmd": "",
-            "pane_pid": 0,
-            "cwd": None,
-            "title": "",
-        }
-
-    # アクティブウィンドウのアクティブペインだけを採用 (title last + maxsplit)
-    fmt = SEP.join(
-        [
-            "#{session_name}",
-            "#{window_active}#{pane_active}",
-            "#{pane_current_command}",
-            "#{pane_pid}",
-            "cwd=#{pane_current_path}",
-            "#{pane_title}",
-        ]
-    )
-    for line in _tmux(["list-panes", "-a", "-F", fmt]).splitlines():
-        parts = _split_tmux_fields(line, 5)
-        cwd = None
-        if len(parts) >= 5:
-            name, flags, cmd, pane_pid = parts[:4]
-            if len(parts) == 6 and parts[4].startswith("cwd="):
-                cwd = agent_card.absolute_cwd(parts[4][4:])
-                title = parts[5]
-            else:
-                title = SEP.join(parts[4:])
-        elif len(parts) == 4:
-            # demo / older fake tmux adapters may still emit the historical
-            # four-field row even when a fifth format field was requested.
-            name, flags, cmd, title = parts
-            pane_pid = ""
-        else:
-            continue
-        if flags != "11":  # active window + active pane
-            continue
-        if name in sessions:
-            sessions[name]["cmd"] = cmd
-            sessions[name]["pane_pid"] = _to_int(pane_pid)
-            sessions[name]["cwd"] = cwd
-            sessions[name]["title"] = title
-
-    fmt = SEP.join(["#{client_session}", "#{client_tty}"])
-    for line in _tmux(["list-clients", "-F", fmt]).splitlines():
-        parts = _split_tmux_fields(line)
-        if len(parts) < 2:
-            continue
-        sname, tty = parts[0], parts[1]
-        if sname in sessions:
-            sessions[sname]["attached"] = True
-            sessions[sname]["client_tty"] = tty
-
+        herdr = herdr_state.client()
+        sessions = herdr_state.observe(RUNTIME_DIR, _project_key(), herdr)
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    if observation is not None:
+        observation.update(client=herdr, sessions=sessions)
     _prune_runtime_cache(sessions)
     return sessions
+
+
+def _prefetch_terminal_runtime(rows):
+    """Overlap checked reads for live rows with cold runtime caches."""
+    observation = _TERMINAL_OBSERVATION.get()
+    if not observation:
+        return
+    now = time.monotonic()
+    pending = {}
+    with _rt_lock:
+        for name, row, program in rows:
+            generation = _runtime_generation(row.get("created"), row.get("session_id"))
+            if program in harness_runtime.HARNESSES:
+                generation = (program, generation)
+                cached = _NATIVE_CONTEXT_CACHE.get(name)
+            else:
+                cached = _rt_cache.get(name)
+            if not cached or cached[1] != generation or now - cached[0] >= _RT_TTL:
+                pending[name] = row.copy()
+    deadline = now + _TERMINAL_READ_BUDGET
+    observation.update(deadline=deadline, captures={
+        name: _TERMINAL_READERS.submit(herdr_state.read_observed, observation["client"], row,
+                                       source="recent-unwrapped", lines=45, ansi=False, deadline=deadline)
+        for name, row in pending.items()
+    })
+
+
+def _terminal_capabilities():
+    available = editor_input = attachment = False
+    try:
+        herdr = herdr_state.client(timeout=0.4)
+        status = herdr.status()
+        available = status["status"] == "running"
+        features = herdr_state.terminal_capabilities(herdr)
+        editor_input = features.get("editor_snapshot") is True and features.get("guarded_input") is True
+        attachment = features.get("attachment_status") is True and features.get("close_when_detached") is True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return {"name": "herdr", "available": available, "editor_input": editor_input,
+            "detached_close": attachment}
 
 
 def _to_int(s: str) -> int:
@@ -1410,7 +1296,6 @@ def invalidate_display_reuse() -> None:
     """Forget every reused display answer; call after any state change."""
     _AGENTS_REUSE.invalidate()
     _GRAPH_REUSE.invalidate()
-    _card_local_tmux_value.cache_clear()
     with _parent_env_lock:
         _parent_env_memo.clear()
     for module_name in ("graph_data", "dashboard.graph_data"):
@@ -1644,7 +1529,7 @@ def classify(name: str, cmd: str, title: str, in_mail: bool,
     # alone cannot distinguish a live TUI from the shell-only husk left after
     # exit. A measured process tree (any registered program) is authoritative.
     # If measurement is unavailable, fall back to the cmd + glyph reading
-    # above, and for Codex to the historical registration + tmux rule rather
+    # above, and for Codex to the historical registration + Herdr rule rather
     # than turning a possibly-live agent into FINISHED.
     if in_mail and agent_alive is True:
         claude = True
@@ -1652,7 +1537,7 @@ def classify(name: str, cmd: str, title: str, in_mail: bool,
         claude = False
     elif program and program.startswith("codex") and in_mail and not claude:
         claude = True
-    # ※ 「program=claude-code で登録済み＋tmux 生存なら agent」という Codex 式の
+    # ※ 「program=claude-code で登録済み＋Herdr 生存なら agent」という Codex 式の
     # fallback は入れない。Claude は REPL が終了すると pane が zsh に戻るので、
     # その規則だと「登録は残るが REPL は死んだ」= finished を表現できなくなる
     # （dashboard-demo の Calm-Turing がまさにその状態で、PR #6 の fallback で
@@ -1698,7 +1583,7 @@ def _owned_private_json(path: pathlib.Path, *, limit: int = 1_048_576) -> dict:
 def _persistent_profiles() -> dict[str, dict]:
     """Return only non-secret, independently typed persistent profile fields.
 
-    ``surface`` describes the display/runtime carrier (tmux, Codex App) and is
+    ``surface`` describes the display/runtime carrier (Herdr, Codex App) and is
     intentionally not part of this result.  Existing rows therefore keep
     their current surface while receiving ``interaction=unknown`` below.
     Invalid, non-owned, or group/world-readable profiles are ignored rather
@@ -1823,8 +1708,8 @@ def _history_cutoff(days: float | None) -> tuple[str, tuple]:
     return "AND a.last_active_ts > datetime('now', ?)", (f"-{days:g} days",)
 
 
-def _tmux_row_state(name: str, s: dict, m: dict | None, process_tree) -> tuple[str, str, bool, dict | None]:
-    """(program, category, running, watcher health) of one live tmux session.
+def _terminal_row_state(name: str, s: dict, m: dict | None, process_tree) -> tuple[str, str, bool, dict | None]:
+    """(program, category, running, watcher health) of one live Herdr session.
 
     The one place that decides whether a session is running. build_agents()
     and lookup_agent() both call it, so exit/kill/jump judge an agent exactly
@@ -1832,6 +1717,11 @@ def _tmux_row_state(name: str, s: dict, m: dict | None, process_tree) -> tuple[s
     do_kill killed a live session).
     """
     program = (m or {}).get("program") or ""
+    if not s.get("cmd") and process_tree:
+        command = process_tree[0].get(s.get("identity_pid") or s.get("pane_pid"), "")
+        s["cmd"] = os.path.basename(command).lstrip("-")
+    if s.get("finished") is True:
+        return program, "finished", False, None
     if not program and s.get("mail_disabled") == "1" and s.get("claude_conversation_receipt"):
         # The owner may still be retired and absent from the active Mail roster.
         program = (_claude_registration(name) or {}).get("program", "")
@@ -1928,19 +1818,19 @@ def lookup_agent(name: str, history_days: float | None = None, *, sessions: dict
     """One agent's name, category, running, attached and program, by name and
     however old it is: the same verdict build_agents(None) gives that row,
     without building every row of the whole history (each with its resume
-    capability and Mail fields). It still reads the tmux snapshot (every
+    capability and Mail fields). It still reads the Herdr snapshot (every
     session, as the roster does) and one Mail registration; what it no longer
     does is the per-row work for every agent ever registered. exit/kill/jump need only this; under load the
     whole history took over ten seconds (2026-10-02, a bulk exit reported
     failed while the cockpit's relay gave up after six).
 
-    `history_days` limits an agent without a tmux session to the same window
+    `history_days` limits an agent without a Herdr session to the same window
     as build_agents(history_days); the default, None, is the whole history."""
-    s = (tmux_state() if sessions is None else sessions).get(name)
+    s = (terminal_sessions() if sessions is None else sessions).get(name)
     if s is not None:
         m = _mail_agent_for(name)
         process_tree = _process_tree_snapshot() if m is not None else None
-        program, cat, running, _ = _tmux_row_state(name, s, m, process_tree)
+        program, cat, running, _ = _terminal_row_state(name, s, m, process_tree)
         return {"name": name, "category": cat, "running": running,
                 "attached": s["attached"], "program": program, "created": s["created"],
                 **harness_runtime.metadata(RUNTIME_DIR, name, program)}
@@ -1991,8 +1881,9 @@ def _history_binding_fields(row: dict, *, now: float, claude_index=None, session
     if program in agy_history.PROGRAMS:
         if FRESH_MODE or GLOBAL_MODE:
             return agy_history.unbound("protected_history_required")
+        live = session_state if session_state and session_state.get("finished") is not True else None
         return agy_history.binding(RUNTIME_DIR, row["name"],
-                                   _resume_registration(row["name"], agy_history.PROGRAMS), session_state)
+                                   _resume_registration(row["name"], agy_history.PROGRAMS), live)
     if reuse_stopped and row.get("running") is False:
         key = (row.get("name"), row.get("program"), row.get("category"), row.get("created"))
         cached = _STOPPED_BINDING_REUSE.get(key)
@@ -2010,7 +1901,7 @@ def _history_binding_fields(row: dict, *, now: float, claude_index=None, session
         if row.get("running") and session_state and session_state.get("mail_disabled") == "1":
             receipt = session_state.get("claude_conversation_receipt")
             if receipt:
-                conversation_resume = (session_state["session_id"], session_state["tmux_pid"], receipt)
+                conversation_resume = (session_state["session_id"], session_state["identity_pid"], receipt)
         return _claude_history_binding(row["name"], index=claude_index,
                                        session_created=row.get("created"), conversation_resume=conversation_resume)
     if program == "dsh":
@@ -2058,7 +1949,7 @@ def history_binding_row(name: str) -> dict | None:
     when the name is not a live roster row (the cockpit treats that as
     agent_unavailable).
     """
-    sessions = tmux_state()
+    sessions = terminal_sessions()
     found = lookup_agent(name, HISTORY_DAYS_DEFAULT, sessions=sessions)
     if found is None or not _is_live_roster_row(found):
         return None
@@ -2094,19 +1985,10 @@ def _card_child_state(directory: Path, name: str, registration: dict) -> dict:
     return state
 
 
-@functools.lru_cache(maxsize=512)
-def _card_local_tmux_value(name, key, candidate, generation, refresh_bucket):
-    # tmux formats also see server-global values. A session-local lookup proves
-    # positive candidates only and its cache key follows the session generation.
-    value = _tmux(["show-environment", "-t", "=" + name, key]).rstrip("\n")
-    return candidate if value == f"{key}={candidate}" else ""
-
-
 def _card_session_env(name, session, key, candidate):
     if not candidate or not _valid(name):
         return ""
-    generation = (session.get("server_pid"), session.get("session_id"), session.get("created"))
-    return _card_local_tmux_value(name, key, candidate, generation, int(time.monotonic() // 10))
+    return candidate if session.get("environment", {}).get(key) == candidate else ""
 
 
 def _card_codex_provenance(row, session, registration):
@@ -2140,17 +2022,11 @@ _CLAUDE_DEFAULT_LAUNCH = "permission-default-"
 
 
 def _claude_live_default_tools(live, state):
-    # Earlier default launches deliberately omitted the private tools record.
-    # A measured live tmux launch without an allocated marker proves that
-    # case. A present marker with missing file is damaged launch evidence.
-    if not live or not state or not re.fullmatch(r"\$\d+", live.get("session_id", "")):
+    # Earlier default launches omitted the private tools record. A verified
+    # runtime binding with no allocated marker proves that case.
+    if not live or not state or "environment" not in live:
         return None
-    key = "AGENTSTACK_CLAUDE_LAUNCH_ID"
-    observed = _tmux_run(["show-environment", "-t", live["session_id"], key],
-                         capture_output=True, text=True, timeout=2)
-    empty = (observed.returncode == 0 and observed.stdout.strip() in (key + "=", "-" + key)
-             or observed.returncode == 1 and observed.stderr.strip() == f"unknown variable: {key}")
-    if not empty:
+    if live["environment"].get("AGENTSTACK_CLAUDE_LAUNCH_ID"):
         return None
     return {"base": "default", "tools": {}, "standalone": not state.get("parent_agent"),
             "claude_chrome": False, "chrome_device": "", "launch_id": _CLAUDE_DEFAULT_LAUNCH}
@@ -2206,7 +2082,7 @@ def _card_antigravity_permissions(plan, screen_launch, project, identity, *, sel
     if spec is None:
         return agent_card.antigravity_tool_permissions(None)
     browser_mode = spec["tools"].get("browser_mode")
-    if (screen_launch and plan.get("screen_tmux") == identity
+    if (screen_launch and plan.get("screen_terminal") == identity
             and screen_launch["project"] == project
             and screen_launch["generation"] == plan.get("screen_generation")):
         return {**agent_card.antigravity_tool_permissions(spec, screen_launch["computer_use"], screen_live=True),
@@ -2228,9 +2104,9 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
         state = _card_child_state(children, name, registration)
         plan = state.get("gemini_launch")
         if isinstance(plan, dict):
-            identity = f'{name}|{session.get("session_id")}|{session.get("created")}|{session.get("tmux_pid")}'
+            identity = f'{name}|{session.get("session_id")}|{session.get("created")}|{session.get("identity_pid")}'
             status = _card_private_mapping(children / f"{name}.agy-status.json") if row.get("running") else {}
-            if status.get("tmux") != identity:
+            if status.get("terminal") != identity:
                 status = {}
             selection = None
             reason = _PERMISSION_HISTORY_UNVERIFIED
@@ -2449,11 +2325,12 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
 
 
 @_with_registration_batch
+@_with_terminal_observation
 def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict]:
-    """Roster rows for the DECK. Live tmux sessions always appear; agents known
+    """Roster rows for the DECK. Live Herdr sessions always appear; agents known
     only to ORRERY Mail (gone / retired) appear when their last activity falls
     within `history_days` (None = every agent ever registered)."""
-    sessions = tmux_state()
+    sessions = terminal_sessions()
     mail_agents, mail_instr = agentmail_state()
     registrations = _batched_registrations()
     # One `ps` snapshot per refresh (4.5s TTL) shared by every registered
@@ -2467,9 +2344,15 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
     persistent_profiles = _persistent_profiles()
     rows = []
     runtime_by_name = {}
+    classified = {}
     for name, s in sessions.items():
         m = mail_agents.get(name)
-        program, cat, running, watcher_health = _tmux_row_state(name, s, m, process_tree)
+        classified[name] = _terminal_row_state(name, s, m, process_tree)
+    _prefetch_terminal_runtime((name, sessions[name], program)
+                               for name, (program, _, running, _) in classified.items() if running)
+    for name, s in sessions.items():
+        m = mail_agents.get(name)
+        program, cat, running, watcher_health = classified[name]
         title = s["title"].strip()
         # ペインタイトルがコマンド名そのものや空ならライブ表示としては無意味
         live = ""
@@ -2505,10 +2388,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                 "running": running,
                 "attached": s["attached"],
                 # Exact same-name presence in ORRERY Mail is the identity link.
-                # tmux client attachment is a separate UI/safety signal and
+                # Herdr client attachment is a separate UI/safety signal and
                 # must never imply that registration succeeded.
                 "mail_linked": m is not None,
-                # Alive here, retired over there. The sweep cannot see tmux;
+                # Alive here, retired over there. The sweep cannot see Herdr;
                 # this side can, so this side is where the contradiction shows
                 # up. Reported, never repaired on its own — the agent is still
                 # having a conversation, and silently changing its state is
@@ -2545,11 +2428,26 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                 "last_active": last_active,
                 "last_active_rel": _rel(last_active, now),
                 "created": s["created"],
-                "surface": "tmux",
+                "surface": "herdr",
                 **reader_fields,
             }
         )
-    # 2nd pass: tmux 不在の ORRERY Mail 登録 (retired / gone) も rows に含める。
+    if "mail-watcher" not in sessions and (
+            os.path.isfile(MAIL_WATCHER_PIDFILE) or os.path.isfile(MAIL_WATCHER_HEARTBEAT)):
+        health = mail_watcher_health()
+        if health.get("watcher_running") and health.get("watcher_mode"):
+            last_active = int(health.get("last_success_ts") or 0)
+            rows.append({
+                "name": "mail-watcher", "project_key": None, "category": "infra",
+                "running": True, "attached": False, "mail_linked": False,
+                "program": "mail-watcher", "cmd": "watch_agent_mail_signals.sh", "surface": "service",
+                "live": f"watcher: {health['watcher_mode']}", "task": "", "model": "", "model_raw": "",
+                "provider": "", "ctx_window": None, "ctx_used": None, "act_state": None,
+                "work_disp": None, "last_disp": None, "instruction": None, "deliv": 0,
+                "mail_active": None, "last_active": last_active, "last_active_rel": _rel(last_active, now),
+                "created": 0,
+            })
+    # 2nd pass: Herdr 不在の ORRERY Mail 登録 (retired / gone) も rows に含める。
     # これが無いと kill 直後の retired agent が deck の showAll でも見えず、
     # 検索・resume の起点が失われる (2026-05-20 ユーザー報告)。
     seen = {r["name"] for r in rows}
@@ -2600,9 +2498,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                     "mail_active": la,
                     "last_active": la, "last_active_rel": _rel(la, now),
                     "created": 0, "retired": bool(r["retired"]),
-                    "surface": "tmux",
+                    "surface": "herdr",
                 }
-                # A Codex App runtime has no tmux pane.  It may still be a
+                # A Codex App runtime has no Herdr pane.  It may still be a
                 # live dashboard agent, but only provider-validated snapshots
                 # are allowed to promote it from gone/retired.
                 runtime = None if r["retired"] else codex_apps.get(r["name"])
@@ -2610,7 +2508,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
                     _apply_codex_app_runtime(row, runtime)
                 rows.append(row)
         except Exception:
-            pass  # 失敗しても tmux ベースの rows は返す
+            pass  # 失敗しても Herdr ベースの rows は返す
         finally:
             if con is not None:
                 con.close()
@@ -2639,11 +2537,11 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT) -> list[dict
         )
         if row.get("program") in {"claude", "claude-code"} and claude_history_index is None:
             claude_history_index = claude_history.ReceiptIndex(SESSION_INDEX_DIR)
-        live_tmux = row["running"] and row["surface"] == "tmux"
+        live_terminal = row["running"] and row["surface"] == "herdr"
         binding = _history_binding_fields(row, now=observed_now, claude_index=claude_history_index,
                                           session_state=sessions.get(name), reuse_stopped=True,
-                                          include_activity=live_tmux)
-        if live_tmux:
+                                          include_activity=live_terminal)
+        if live_terminal:
             transcript_at = _transcript_active_at(row["program"], binding, observed_now)
             if transcript_at > row["last_active"]:
                 row["last_active"] = transcript_at
@@ -3018,7 +2916,7 @@ def _deliverables_index() -> dict:
 # Role annotations（ノードの「タスク内役割」ラベル: 人狼デモ / delegate 構図）
 #   $AGENTSTACK_RUNTIME_DIR/annotations.json =
 #       {agent_name: {"role": str, "emoji": str, "group": str}}
-#   tmux/agent-mail には無い情報を read-time に重ねる。色は spawn 系統に予約済
+#   Herdr/agent-mail には無い情報を read-time に重ねる。色は spawn 系統に予約済
 #   なので役割は色で塗らず、ノード下のチップ文字で表現（UI 規約に従う）。
 # --------------------------------------------------------------------------- #
 ANNOT_PATH = os.path.join(RUNTIME_DIR, "annotations.json")
@@ -3218,14 +3116,29 @@ def _graph_health(g: dict) -> dict:
     }
 
 
+def _graph_terminal_running(session, program, process_tree):
+    if session.get("finished") is True:
+        return False, False
+    title = (session.get("title") or "").strip()
+    running = session["cmd"] in ("node", "claude") or bool(title and _is_activity_glyph(title[:1]))
+    alive = _agent_process_alive(session.get("pane_pid"), process_tree, program)
+    if alive is not None:
+        running = alive
+    elif program in harness_runtime.HARNESSES:
+        running = False
+    elif program and program.startswith("codex"):
+        running = True
+    return running, alive
+
+
 def _graph_keep(nodes: list[dict], days: float, show_all: bool):
     """Which nodes a graph view shows: all of them, or the running and recent.
 
     Returns (keep, mx, sessions, codex_apps, process_tree) so the full payload
-    can reuse the tmux/process snapshot it was decided from."""
+    can reuse the Herdr/process snapshot it was decided from."""
     mx = max((n["last_active"] for n in nodes if n["last_active"]), default=0)
     win = days * 86400
-    sessions = tmux_state()  # name -> {attached, cmd, title, activity, ...}
+    sessions = terminal_sessions()  # name -> {attached, cmd, title, activity, ...}
     codex_apps = _codex_app_runtimes()
     programs = {n["name"]: (n.get("program") or "") for n in nodes}
     process_tree = (
@@ -3236,22 +3149,11 @@ def _graph_keep(nodes: list[dict], days: float, show_all: bool):
     if show_all:
         keep = {n["name"] for n in nodes}
     else:
-        # running_set: claude/node プロセスが alive な tmux session のみ。
+        # running_set: claude/node プロセスが alive な Herdr session のみ。
         # zsh husk (session 残存だが claude 非稼働) は除外する。
         running_set: set[str] = set()
         for nm, s in sessions.items():
-            t = (s.get("title") or "").strip()
-            running = s["cmd"] in ("node", "claude") or bool(
-                t and _is_activity_glyph(t[:1])
-            )
-            program = programs.get(nm, "")
-            agent_alive = _agent_process_alive(s.get("pane_pid"), process_tree, program)
-            if agent_alive is not None:
-                running = agent_alive
-            elif program in harness_runtime.HARNESSES:
-                running = False
-            elif program.startswith("codex") and not running:
-                running = True
+            running, _ = _graph_terminal_running(s, programs.get(nm, ""), process_tree)
             if running:
                 running_set.add(nm)
         retired_names = {n["name"] for n in nodes if n.get("retired")}
@@ -3307,8 +3209,9 @@ def graph_spawn_payload(days: float, show_all: bool) -> dict:
 
 
 @_with_registration_batch
+@_with_terminal_observation
 def graph_payload(days: float, show_all: bool) -> dict:
-    """recency で間引いた {nodes, edges, spawn} + tmux ライブ状態。
+    """recency で間引いた {nodes, edges, spawn} + Herdr ライブ状態。
 
     graph_data normalizes both Rust INTEGER microseconds and legacy ISO TEXT
     to UTC epoch seconds before this recency filter runs."""
@@ -3322,30 +3225,29 @@ def graph_payload(days: float, show_all: bool) -> dict:
         }
     keep, mx, sessions, codex_apps, process_tree = _graph_keep(nodes, days, show_all)
     now_real = int(time.time())
+    terminal_health = {}
+    for node in nodes:
+        name = node["name"]
+        if name in keep and name in sessions:
+            program = node.get("program")
+            terminal_health[name, program] = _graph_terminal_running(sessions[name], program, process_tree)
+    _prefetch_terminal_runtime((name, sessions[name], program)
+                               for (name, program), (running, _) in terminal_health.items() if running)
 
     def live(name: str, program: str | None = None) -> dict:
         s = sessions.get(name)
         if not s:
             if program == "codex-app" and (rec := codex_apps.get(name)):
                 return _codex_app_live(rec)
-            # tmux セッション無し = プロセス終了済み（DB登録のみ残る）
+            # Herdr セッション無し = プロセス終了済み（DB登録のみ残る）
             return {"present": False, "running": False, "attached": False,
                     "live": "", "state": "gone", "sig": 0.0}
         t = (s.get("title") or "").strip()
-        running = s["cmd"] in ("node", "claude") or (
-            bool(t) and _is_activity_glyph(t[:1])
-        )
-        agent_alive = _agent_process_alive(s.get("pane_pid"), process_tree, program)
-        if agent_alive is not None:
-            running = agent_alive
-        elif program in harness_runtime.HARNESSES:
-            running = False
-        elif program and program.startswith("codex") and not running:
-            running = True
+        running, agent_alive = terminal_health[name, program]
         live_txt = ""
         if t and t not in (s.get("cmd", ""), name) and not t.startswith("/"):
             live_txt = t
-        # 生存シグナル sig: tmux session_activity の新しさ＝実際に作業して
+        # 生存シグナル sig: Herdr session_activity の新しさ＝実際に作業して
         # いるかの近似。ORRERY Mail のメッセージ数(act)は作業量と無関係なので
         # 脈拍駆動には使わない（CalmKepler レビュー P1 指摘）
         delta = max(0, now_real - int(s.get("activity") or 0))
@@ -3441,31 +3343,6 @@ def graph_payload(days: float, show_all: bool) -> dict:
 # --------------------------------------------------------------------------- #
 # Jump
 # --------------------------------------------------------------------------- #
-# Ghostty 自身の Scripting Suite を使う(System Events 非依存 = launchd でも可)。
-# OSC2 でセットした端末タイトル(= セッション名)を持つ terminal を探して focus。
-FOCUS_OSA = """
-on run argv
-  set tgt to item 1 of argv
-  tell application "Ghostty"
-    activate
-    repeat with w in windows
-      repeat with t in tabs of w
-        repeat with trm in terminals of t
-          try
-            if (name of trm) contains tgt then
-              focus trm
-              return "raised"
-            end if
-          end try
-        end repeat
-      end repeat
-    end repeat
-  end tell
-  return "activated"
-end run
-"""
-
-
 _NAME_RE = re.compile(r"[A-Za-z0-9_.\-]+")
 
 
@@ -3474,13 +3351,12 @@ def _valid(session: str) -> bool:
 
 
 def _has_session(session: str) -> bool:
-    # The tmux consumer refuses has-session on a missing target
-    # (TMUX_TARGET_UNAVAILABLE) instead of answering "no", so read absence
-    # from the session list and ask has-session only for a listed name.
-    listed = _tmux_run(['list-sessions', '-F', '#{session_name}'], capture_output=True, text=True)
-    if listed.returncode == 0 and session not in (listed.stdout or "").splitlines():
+    status = _terminal_status(session, allow_finished=True)
+    if status in {"live", "finished"}:
+        return True
+    if status in {"absent", "replaced"}:
         return False
-    return _tmux_run(['has-session', '-t', f'={session}'], capture_output=True).returncode == 0
+    raise RuntimeError("ORRERY terminal inventory is unavailable")
 
 
 ITERM_OSA = """
@@ -3530,7 +3406,7 @@ def _wsl_distro() -> str:
 def _auto_terminal() -> str:
     if sys.platform != "darwin":
         # WSL2: Windows Terminal is reachable through interop as wt.exe, and a
-        # new tab running `wsl.exe -d <distro> --exec tmux attach` is the
+        # new tab running `wsl.exe -d <distro> --exec Herdr attach` is the
         # click-to-jump equivalent of a Ghostty window (2026-09-07).
         if _is_wsl() and _wsl_distro() and shutil.which("wt.exe"):
             return "wt"
@@ -3566,7 +3442,7 @@ def _zsh_safe_quote(a: str) -> str:
 
     shlex.quote は `=` と `~` を「安全」扱いして裸で返すが、zsh は
     先頭 `=` を EQUALS 展開(`=cmd` → コマンドのパス)、先頭 `~` を
-    チルダ展開する。tmux の完全一致ターゲット `=SwiftBohr` をそのまま
+    チルダ展開する。等号で始まる引数をそのまま
     `do script`(Terminal/iTerm は zsh で実行)へ渡すと
     `zsh: SwiftBohr not found` になる。先頭がこれらの文字なら強制クオート。
     """
@@ -3580,11 +3456,11 @@ def _shell_join(argv: list[str]) -> str:
     return " ".join(_zsh_safe_quote(a) for a in argv)
 
 
-def _write_wt_launcher(tmux_args: list[str], title: str) -> str:
+def _write_wt_launcher(argv: list[str], title: str) -> str:
     """One-shot launcher script for the wt adapter (see there).
 
     Lives under the runtime dir, named after the session so a re-launch
-    overwrites rather than accumulates; removes itself once tmux has exec'd.
+    overwrites rather than accumulates; removes itself before opening the terminal.
     """
     d = os.path.join(RUNTIME_DIR, "wt-launch")
     os.makedirs(d, exist_ok=True)
@@ -3593,7 +3469,7 @@ def _write_wt_launcher(tmux_args: list[str], title: str) -> str:
     body = (
         "#!/bin/bash\n"
         f"rm -f {shlex.quote(path)}\n"
-        f"exec env -u TMUX -u TMUX_PANE {shlex.join(tmux_args)}\n"
+        f"exec {shlex.join(argv)}\n"
     )
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -3603,46 +3479,31 @@ def _write_wt_launcher(tmux_args: list[str], title: str) -> str:
     return path
 
 
-def _legacy_terminal_argv(tmux_args: list[str]) -> list[str]:
-    """Admit now and re-admit inside the actual terminal child."""
-    if not tmux_args or tmux_args[0] != 'tmux':
-        return tmux_args
-    consumer = _legacy_tmux_consumer()
-    if consumer is None:
-        return tmux_args
-    consumer.admitted_argv(tmux_args[1:])
-    helper = Path(HOOKS_DIR).parent / 'bin/lib/runtime_tmux_consumer.py'
-    transport = consumer.transport
-    fixed = ['env', 'AGENTSTACK_HOME='+str(consumer.home)]
-    if transport.identity is not None:
-        fixed.append('TMUX='+str(transport.path)+','+str(transport.server_pid)+',0')
-    else:
-        fixed = ['env', '-u', 'TMUX', 'AGENTSTACK_HOME='+str(consumer.home), 'TMUX_TMPDIR='+str(transport.path.parent.parent)]
-    return [*fixed, sys.executable, str(helper), *tmux_args[1:]]
-
-
-def _open_terminal_tmux(tmux_args: list[str], title: str) -> dict:
+def _open_terminal(argv: list[str], title: str) -> dict:
     adapter = _terminal_adapter()
     if adapter == "none":return _terminal_unsupported()
     try:
-        tmux_args = _legacy_terminal_argv(tmux_args)
+        # Desktop terminal apps can start under a different login environment
+        # from the dashboard service. Carry the selected Herdr executable.
+        binary = _env_text("AGENTSTACK_HERDR_BIN", "") or shutil.which("herdr")
+        if binary:
+            argv = ["/usr/bin/env", f"AGENTSTACK_HERDR_BIN={binary}", *argv]
         if adapter == "ghostty":
             cmd = [
-                "env", "-u", "TMUX", "-u", "TMUX_PANE",
                 "open", "-na", "Ghostty.app", "--args",
                 f"--title={title}", "-e",
-            ] + tmux_args
+            ] + argv
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
         elif adapter == "wt":
             # Windows Terminal, new tab in the current window (-w 0), running
-            # the tmux command back inside this distro. The argv is written to
+            # the Herdr command back inside this distro. The argv is written to
             # a launcher script first: wt.exe's own CLI splits on `;` and the
             # WSL interop re-quotes every argument, so a resume line such as
             # `export A=..; exec claude --resume ..` came apart in transit
             # ("The system cannot find the file specified", 2026-09-07). The
             # script path has no spaces or quotes, so nothing on the Windows
             # side has anything to reinterpret.
-            script = _write_wt_launcher(tmux_args, title)
+            script = _write_wt_launcher(argv, title)
             cmd = [
                 "wt.exe", "-w", "0", "new-tab", "--title", title,
                 "wsl.exe", "-d", _wsl_distro(), "--exec", "bash", script,
@@ -3657,9 +3518,7 @@ def _open_terminal_tmux(tmux_args: list[str], title: str) -> dict:
             if r.returncode != 0:
                 anchor.invalidate_interop(env.get("WSL_INTEROP", ""))
         else:
-            shell_cmd = _shell_join(
-                ["env", "-u", "TMUX", "-u", "TMUX_PANE"] + tmux_args
-            )
+            shell_cmd = _shell_join(argv)
             osa = ITERM_OSA if adapter == "iterm" else TERMINAL_OSA
             r = subprocess.run(
                 ["osascript", "-e", osa, shell_cmd],
@@ -3673,152 +3532,153 @@ def _open_terminal_tmux(tmux_args: list[str], title: str) -> dict:
         return {"ok": False, "error": f"{adapter} launch failed: {e}"}
 
 
+def _attach_terminal(name, *, terminal_id=None, target=None, takeover=False):
+    try:
+        herdr = herdr_state.client()
+        if target is None:
+            target = _terminal_target(name, herdr, terminal_id=terminal_id, allow_finished=True)
+        wrapper = Path(HOOKS_DIR).parent / "bin" / "agentstack-herdr"
+        argv = [sys.executable, str(wrapper), "--socket", str(herdr.path), "attach", target.terminal_id,
+                "--expected-pid", str(target.pid), "--expected-start", target.process_start,
+                "--server-pid", str(target.server_pid), "--server-start", target.server_start,
+                "--socket-identity", ":".join(map(str, target.socket_identity)),
+                "--pane-hint", target.pane_id]
+        if takeover:
+            argv.extend(["--takeover", "--registry-directory", RUNTIME_DIR,
+                         "--registered-name", name, "--registered-project", _project_key()])
+        return _open_terminal(argv, title=name)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def _resume_opens_terminal(open_terminal: bool | None = None) -> bool:
     return open_terminal if open_terminal is not None else _env_text("AGENTSTACK_AUTO_OPEN_CHILD", "1") != "0"
 
 
-def _launch_resume_tmux(tmux_args: list[str], title: str, open_terminal: bool | None = None) -> dict:
-    if _resume_opens_terminal(open_terminal):
-        return _open_terminal_tmux(tmux_args, title=title)
-    # -A would attach to an existing session and block the HTTP request.
-    detached = ["-d" if arg == "-A" else arg for arg in tmux_args]
+_RESUME_WAIT_SECONDS = 8
+_STAGE_PREFIX = "pending-orrery-resume-"
+_TERMINAL_IDENTITY = re.compile(r"(term_[A-Za-z0-9_-]+)\|([1-9]\d*)\|([1-9]\d*)")
+_STAGE_RESUME = """
+set -eu
+python="$1"; bindings="$2"; staging="$3"; title="$4"; gate="$5"
+shift 5
+"$python" "$bindings" bind-current "$staging" --owner-pid "$$" --display-name "$title"
+# The prepared directory disappears if the dashboard dies before publication.
+for ((attempt=0; attempt<200; attempt++)); do
+    if [[ -f "$gate" ]]; then rm "$gate"; exec "$@"; fi
+    if [[ ! -d "${gate%/*}" ]]; then exit 1; fi
+    sleep 0.1
+done
+exit 1
+"""
+
+
+def _identity_for_binding(record):
+    target = record["target"]
+    return f'{target["terminal_id"]}|{int(record["created_at"])}|{target["pid"]}'
+
+
+def _current_terminal_identity(name):
+    record = _terminal_bindings().resolve(name)
+    if record and record["project_key"] == _project_key():
+        return _identity_for_binding(record)
+    return None
+
+
+def _launch_terminal_resume(cwd, argv, environment, *, title, open_terminal=None,
+                            replace_husk=False, conversation=None, include_identity=False,
+                            expected_husk=None):
+    """Publish a prepared Herdr command only after the original target is checked."""
+    target = None
+    published = False
     try:
-        if detached and detached[0]=='tmux':
-            result = _tmux_run(detached[1:],capture_output=True,text=True,timeout=8)
-        else:
-            result = subprocess.run(["env", "-u", "TMUX", "-u", "TMUX_PANE", *detached],
-                                    capture_output=True,text=True,timeout=8)
-    except Exception as exc:
-        return {"ok": False, "error": f"detached tmux launch failed: {exc}"}
-    if result.returncode:
-        return {"ok": False, "error": (result.stderr or result.stdout or "detached tmux launch failed").strip()}
-    result_fields = {"ok": True, "adapter": "detached"}
-    if "-P" in tmux_args:
-        result_fields["tmux_identity"] = (result.stdout or "").strip()
-    return result_fields
-
-
-def _launch_claude_resume_tmux(tmux_args: list[str], title: str,
-                             open_terminal: bool | None, replace_husk: bool, *,
-                             conversation: tuple[dict, str, str] | None = None,
-                             include_identity: bool = False, expected_husk: str | None = None) -> dict:
-    """Prepare a gated replacement, preserving the old shell until startup commits."""
-    generation = secrets.token_hex(12)
-    staging = f"{title}.resume-{generation}"
-    backup = f"{title}.husk-{generation}"
-    channel = f"agentstack-resume-{generation}"
-    old_id = new_id = None
-    old_renamed = False
-    creation_attempted = False
-    control_env = {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}}
-
-    def tmux(*args):
-        result = _tmux_run([*args], capture_output=True, text=True, timeout=8, env=control_env)
-        if result.returncode:
-            raise RuntimeError("tmux resume preparation failed")
-        return result.stdout.strip()
-
-    try:
+        bindings_script = Path(HOOKS_DIR).parent / "bin/lib/herdr_agent_bindings.py"
+        if not bindings_script.is_file():
+            raise RuntimeError("Installed ORRERY Herdr binding helper is missing")
+        herdr = herdr_state.client()
+        registry = _terminal_bindings(herdr)
+        old = registry.resolve(title) or registry.retained_terminal(title)
+        if old is not None and old["project_key"] != _project_key():
+            raise RuntimeError("The original terminal belongs to another project")
         if replace_husk:
-            listing = tmux("list-sessions", "-F", "#{session_name}\t#{session_id}")
-            old_id = next((row.split("\t", 1)[1] for row in listing.splitlines()
-                           if row.startswith(title + "\t")), None)
-            if old_id is None or not re.fullmatch(r"\$\d+", old_id):
-                raise RuntimeError("Existing Claude shell could not be identified")
-        staged = list(tmux_args)
-        staged[staged.index("-s") + 1] = staging
-        staged = ["-d" if arg == "-A" else arg for arg in staged]
-        launch_format = "#{session_id}"
-        if conversation is not None or include_identity:
-            launch_format += "|#{session_created}|#{pid}"
-        staged[2:2] = ["-P", "-F", launch_format]
-        wait_bin = shlex.quote(shutil.which("tmux") or "tmux")
-        staged[-1] = f"{wait_bin} wait-for {shlex.quote(channel)} || exit $?; " + staged[-1]
-        creation_attempted = True
-        result = subprocess.run(["env", "-u", "TMUX", "-u", "TMUX_PANE", *staged],
-                                capture_output=True, text=True, timeout=8)
-        if result.returncode:
-            raise RuntimeError("Detached Claude tmux preparation failed")
-        new_id = result.stdout.strip()
-        if conversation is not None or include_identity:
-            new_id, *launch_fields = new_id.split("|")
-        if not re.fullmatch(r"\$\d+", new_id):
-            # A successful creation has a unique name even if its receipt is malformed.
-            new_id = f"={staging}"
-            raise RuntimeError("New Claude session could not be identified")
-        if conversation is not None or include_identity:
-            if len(launch_fields) != 2 or not all(_to_int(value) > 0 for value in launch_fields):
-                raise RuntimeError("New Claude session creation could not be verified")
-        if conversation is not None:
-            created, tmux_pid = map(int, launch_fields)
-            receipt = claude_history.conversation_resume_receipt(
-                *conversation, tmux_id=new_id, created=created, tmux_pid=tmux_pid)
-            tmux("set-option", "-t", new_id, claude_history.CONVERSATION_RESUME_OPTION, receipt)
-        adapter = "detached"
-        if _resume_opens_terminal(open_terminal):
-            opened = _open_terminal_tmux(["tmux", "attach-session", "-t", new_id], title=title)
-            if not opened.get("ok"):
-                raise RuntimeError("Claude terminal window could not be opened")
-            adapter = opened.get("adapter")
-        if old_id is not None:
-            if expected_husk is not None and (
-                    _permission_stopped_terminal(title, tmux_state()) != expected_husk
-                    or tmux("display-message", "-t", old_id, "-p",
-                            "#{session_id}|#{session_created}|#{pid}") != expected_husk):
+            husk = _permission_stopped_terminal(title, terminal_sessions())
+            if not old or not husk or husk != _identity_for_binding(old) or (expected_husk and expected_husk != husk):
                 raise RuntimeError("The original terminal changed before resume")
-            tmux("rename-session", "-t", old_id, backup)
-            old_renamed = True
-        tmux("rename-session", "-t", new_id, title)
-        tmux("wait-for", "-S", channel)
-    except Exception as exc:
-        errors = []
-        if new_id is not None:
+        elif old is not None:
+            raise RuntimeError("Another terminal already owns this agent name")
+
+        staging = _STAGE_PREFIX + secrets.token_hex(16)
+        deadline = time.monotonic() + _RESUME_WAIT_SECONDS
+        # Only the gate is stored here. The provider argv is passed to Herdr.
+        with tempfile.TemporaryDirectory(prefix=".resume-", dir=RUNTIME_DIR) as directory:
+            gate = Path(directory) / "committed"
+            pending_gate = Path(directory) / "prepared"
+            pending_gate.touch(mode=0o600, exist_ok=False)
+            variables = {**environment, "AGENTSTACK_RUNTIME_DIR": RUNTIME_DIR,
+                         "AGENTSTACK_HERDR_SOCKET": str(herdr.path)}
+            target = herdr.launch(title, cwd,
+                                  ["/bin/bash", "-c", _STAGE_RESUME, "orrery-resume", sys.executable,
+                                   str(bindings_script), staging, title, str(gate), *argv],
+                                  variables, deadline=deadline)
+            record = None
+            while time.monotonic() < deadline:
+                if record := registry.resolve(staging):
+                    break
+                time.sleep(0.05)
+            if not record or record["project_key"] != _project_key():
+                raise RuntimeError("Prepared Herdr terminal did not report a verified launch")
+
+            identity = _identity_for_binding(record)
+            metadata = {}
+            if conversation is not None:
+                metadata["AGENTSTACK_CLAUDE_CONVERSATION_RECEIPT"] = claude_history.conversation_resume_receipt(
+                    *conversation, terminal_id=target.terminal_id, created=int(record["created_at"]),
+                    process_id=target.pid)
+            adapter = "detached"
+            if _resume_opens_terminal(open_terminal):
+                opened = _attach_terminal(title, target=target)
+                if not opened.get("ok"):
+                    raise RuntimeError("Herdr terminal window could not be opened")
+                adapter = opened["adapter"]
+            if old is not None and _permission_stopped_terminal(title, terminal_sessions()) != husk:
+                raise RuntimeError("The original terminal changed before resume")
+            registry.publish_staged(staging, title, target.as_dict(),
+                                    old["target"] if old else None, metadata)
+            published = True
             try:
-                tmux("kill-session", "-t", new_id)
-            except Exception:
-                errors.append("Prepared Claude session could not be removed")
-        elif creation_attempted:
-            # The tmux request can time out after creating the gated session.
-            # Its unique name is safe to clean even when no receipt was returned.
-            try:
-                _tmux_run(['kill-session', '-t', f'={staging}'], capture_output=True, text=True, timeout=8, env=control_env)
-            except Exception:
-                errors.append("Prepared Claude session cleanup could not be confirmed")
-        if old_renamed:
-            try:
-                tmux("rename-session", "-t", old_id, title)
-            except Exception:
-                errors.append(f"Original shell remains in {backup}; its name could not be restored")
+                os.replace(pending_gate, gate)
+            except OSError:
+                if pending_gate.exists() and not gate.exists():
+                    registry.rollback_publication(title, target.as_dict(), old)
+                    published = False
+                raise
+            # Keep the gate until the prepared wrapper enters the provider.
+            # Removing it earlier can leave a successfully published shell waiting.
+            while time.monotonic() < deadline and gate.exists():
+                time.sleep(0.05)
+            if gate.exists():
+                raise RuntimeError("The Herdr resume command did not start")
+    except (OSError, RuntimeError, ValueError) as exc:
         answer = {"ok": False, "error": str(exc)}
-        if errors:
-            answer["rollback_errors"] = errors
+        if target is not None and not published:
+            try:
+                herdr.close(target)
+            except (OSError, RuntimeError, ValueError):
+                answer["rollback_errors"] = ["Prepared Herdr terminal could not be removed"]
+        if published:
+            answer["resume_confirmation_pending"] = True
         return answer
-    # Startup is now committed. Failure to dispose the old shell must not
-    # turn a running CLI into a reported failed launch or retire its identity.
-    answer = {"ok": True, "adapter": adapter}
+    result = {"ok": True, "adapter": adapter}
     if include_identity:
-        answer["tmux_identity"] = "|".join([new_id, *launch_fields])
-    if old_id is not None:
+        result["terminal_identity"] = identity
+    if old is not None:
         try:
-            tmux("kill-session", "-t", old_id)
-        except Exception:
-            answer["warning"] = f"Original shell retained in {backup}"
-    return answer
-
-
-def _focus_existing_terminal(session: str) -> bool:
-    if _terminal_adapter() != "ghostty":
-        return False
-    try:
-        r = subprocess.run(
-            ["osascript", "-e", FOCUS_OSA, session],
-            capture_output=True,
-            text=True,
-            timeout=8,
-        )
-        return (r.stdout or "").strip() == "raised"
-    except Exception:
-        return False
+            if not herdr_state.terminal_capabilities(herdr).get("close_when_detached"):
+                raise RuntimeError("The Herdr server cannot safely close a detached terminal")
+            herdr.close_when_detached(herdr_state.bound_target(old))
+        except (OSError, RuntimeError, ValueError):
+            result["warning"] = "The previous shell remains open because detached closure could not be verified"
+    return result
 
 
 CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
@@ -4077,14 +3937,14 @@ def _indexed_transcript(name: str) -> str | None:
 
 
 def _transcript_path(session: str) -> str | None:
-    """tmux セッション/エージェント名 → Claude transcript JSONL を特定。
+    """Herdr セッション/エージェント名 → Claude transcript JSONL を特定。
 
     各 transcript には自分の名前が JSON 値 `"<name>"`(register/inbox/
     reservation/sender 等)として突出して多く現れる。これを使い:
 
-    1) 稼働中: tmux ペインの cwd → projects ディレクトリ配下で自己参照
+    1) 稼働中: Herdr ペインの cwd → projects ディレクトリ配下で自己参照
        最多の jsonl を選ぶ。
-    2) 終了済み(tmux ペイン無し): ORRERY Mail の活動期間(inception〜
+    2) 終了済み(Herdr ペイン無し): ORRERY Mail の活動期間(inception〜
        last_active)で全 projects の jsonl を mtime 絞り込みし、自己参照
        最多の jsonl を選ぶ。データは DB/ディスクに残るので閲覧可能。
 
@@ -4099,10 +3959,9 @@ def _transcript_path(session: str) -> str | None:
     chosen: str | None = None
     chosen_score = 0
 
-    # 1) 稼働中: tmux ペイン cwd 由来
-    out = _tmux_run(['display-message', '-p', '-t', session, '#{pane_current_path}'], capture_output=True, text=True, timeout=4)
-    cwd = (out.stdout or "").strip()
-    if out.returncode == 0 and cwd:
+    # 1) 稼働中: Herdr ペイン cwd 由来
+    cwd = terminal_sessions().get(session, {}).get("cwd")
+    if cwd:
         d = os.path.join(CLAUDE_PROJECTS, re.sub(r"[^A-Za-z0-9]", "-", cwd))
         if os.path.isdir(d):
             js = sorted(
@@ -4152,7 +4011,7 @@ ABS_CLAUDE = os.path.expanduser("~/.local/bin/claude")
 
 
 def _login_shell() -> str:
-    """Shell for `<shell> -lic <inner>` tmux launches.
+    """Shell for `<shell> -lic <inner>` Herdr launches.
 
     zsh when installed (macOS default), otherwise bash: a stock Ubuntu / WSL2
     has no zsh, and a hard-coded "zsh" made every resume fail there with
@@ -4323,11 +4182,11 @@ def _claude_resume_tools_capability(session: str, sid: str, transcript: str) -> 
 def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: bool = False,
               conversation_tools: dict | None = None, expected_history_session_id: str | None = None,
               permission_husk: str | None = None) -> dict:
-    """retire 済み / 過去セッションを tmux 再開する。
+    """retire 済み / 過去セッションを Herdr 再開する。
 
     Claude は `claude --resume <sid>`、Codex は `codex resume <sid>`。
     transcript ファイル名/メタ = sessionId、`cwd` = 元の作業ディレクトリ。
-    Claude は detached tmux で CLI を待機させ、起動準備の成功後に解放する。
+    Claude は detached Herdr で CLI を待機させ、起動準備の成功後に解放する。
     セッション名はエージェント名に揃える(identity 整合)。
 
     ※ codex agent は ~/.claude/projects/ に自分の transcript を持たないため
@@ -4355,7 +4214,7 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
             return _do_resume_codex(session, open_terminal=open_terminal,
                                     expected_history_session_id=expected_history_session_id,
                                     **({"permission_husk": permission_husk} if permission_husk else {}))
-        return _do_resume_codex(session) if open_terminal is None else _do_resume_codex(session, open_terminal=open_terminal)
+        return _do_resume_codex(session, open_terminal=open_terminal, replace_husk=replace_husk)
     if not program.startswith("claude"):
         return {
             "ok": False,
@@ -4396,20 +4255,8 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     except _ResumeCapabilityError as exc:
         return {"ok": False, "resume_capability": exc.code, "error": str(exc)}
 
-    # Claude tmux is prepared detached; an optional terminal attaches afterward.
-    #
-    # 重要: claude を「単一文字列」で tmux に渡すと tmux は `/bin/sh -c`
-    # で実行し ~/.zshrc を読まない → ~/.local/bin が PATH に入らず
-    # ("Native installation ... not in your PATH") claude/フックが
-    # 不安定化しクラッシュループした(2026-05-18 事故)。
-    # 対策: `zsh -lic <inner>` を独立 argv で渡す。tmux は複数引数なら
-    # execvp で直接起動するので sh 層が消え、ログイン対話 zsh が .zshrc
-    # (24行目で ~/.local/bin を PATH へ追加) を source する。多重防御
-    # として inner 先頭でも明示 export し、exec で claude にプロセス
-    # 置換(余分なシェルを残さず tmux セッション名=エージェント名を維持)。
-    # zshexit 事故(2026-05-18)は .zshrc 側で根治済み(真因は巨大 context
-    # ではなく zshexit が Bash サブシェル exit 毎に tmux セッションを kill
-    # していた事)。サイズに関わらず常に --resume で会話を完全復元する。
+    # Pass the login shell and its arguments directly to the staged launch.
+    # Set PATH again inside the launcher because login profiles may rewrite it.
     # AGENT_NAME を export してから exec claude する。これがないと claude
     # 内部の register_agent で AGENT_NAME 環境変数が空となり、サーバーが
     # ランダム名を発番してしまう (2026-05-22 GreenOstwald 事例、
@@ -4532,7 +4379,7 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
         resume_environment["AGENTSTACK_PYTHON"] = os.environ["AGENTSTACK_PYTHON"]
     # The resumed session's SessionStart hook re-registers from the shell and
     # takes its model from here. Without it the registered model was replaced
-    # by `claude-code`, or by a model the tmux server environment carried
+    # by `claude-code`, or by a model inherited from a generic launcher
     # (#144). Only this session-scoped name is set: AGENTSTACK_CLAUDE_MODEL is
     # the default for agents this session later launches.
     resume_environment["CLAUDE_CHILD_MODEL"] = registration.get("model") or "claude-code"
@@ -4561,13 +4408,8 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
         else:
             exit_warning = "Cleanup helper unavailable; the Mail row stays active after this agent exits"
 
-    # env -u TMUX -u TMUX_PANE: 端末プロセスに TMUX が継承されると
-    # 以後の全ウィンドウへ幽霊 TMUX が伝播し、cx 等の `[[ -n "$TMUX" ]]` 判定が
-    # 誤爆する(2026-06-02 調査)。dashboard が tmux 内から再起動された場合に備え剥がす。
-    launch = _launch_claude_resume_tmux(
-        ["tmux", "new-session", "-A", "-s", session, "-c", cwd,
-         *[arg for key, value in resume_environment.items() for arg in ("-e", f"{key}={value}")],
-         _login_shell(), "-lic", inner],
+    launch = _launch_terminal_resume(
+        cwd, [_login_shell(), "-lic", inner], resume_environment,
         title=session,
         open_terminal=open_terminal,
         replace_husk=replace_husk,
@@ -4586,12 +4428,14 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
             "ok": True,
             "action": "resumed",
             "resume_mode": "mail",
-            "detail": f"会話を tmux で再開 (sid {sid[:8]}… / {cwd})",
+            "detail": f"Herdr で会話を再開 ({cwd})",
             "terminal": launch.get("adapter"),
         }
         if launch.get("warning") or exit_warning:
             result["warning"] = "; ".join(filter(None, (launch.get("warning"), exit_warning)))
         return result
+    if launch.get("resume_confirmation_pending"):
+        return launch
     result = {"ok": False, "error": f"resume 起動失敗: {launch.get('error')}"}
     if launch.get("rollback_errors"):
         result["rollback_errors"] = launch["rollback_errors"]
@@ -5272,24 +5116,25 @@ def _launch_claude_conversation(session: str, sid: str, path: str, cwd: str, rea
                      'export PATH="$HOME/.local/bin:$PATH"; ' +
                      ''.join(f"export {key}={shlex.quote(value)}; " for key, value in environment.items()) +
                      "printf '%s\n' " + shlex.quote(notice) + "; exec " + shlex.join(command))
-            launch = _launch_claude_resume_tmux(
-                ["tmux", "new-session", "-A", "-s", session, "-c", cwd,
-                 *[arg for key, value in environment.items() for arg in ("-e", f"{key}={value}")],
-                 _login_shell(), "-lic", inner], title=session, open_terminal=open_terminal, replace_husk=replace_husk,
+            launch = _launch_terminal_resume(
+                cwd, [_login_shell(), "-lic", inner], environment,
+                title=session, open_terminal=open_terminal, replace_husk=replace_husk,
                 conversation=(registration, sid, path))
-            if not launch.get("ok") and screen is not None:
+            if not launch.get("ok") and not launch.get("resume_confirmation_pending") and screen is not None:
                 try:
                     screen_store.revoke(screen_target)
                 except (OSError, ValueError, sqlite3.Error):
                     launch.setdefault("rollback_errors", []).append("Computer use launch state could not be revoked")
     except module.ResumeStateError as exc:
         raise _ResumeCapabilityError(exc.code, str(exc)) from exc
+    if launch.get("resume_confirmation_pending"):
+        return {**fields, **launch}
     if not launch.get("ok"):
         return {"ok": False, "error": "Conversation resume startup failed", **fields,
                 **({"rollback_errors": launch["rollback_errors"]} if launch.get("rollback_errors") else {})}
     _invalidate_resume_capability_cache(session)
     return {"ok": True, "action": "resumed", "resume_mode": "conversation_only", "resume_capability": "ready",
-            "detail": f"Conversation resumed in tmux (sid {sid[:8]}… / {cwd}); Mail unavailable",
+            "detail": f"Conversation resumed in Herdr ({cwd}); Mail unavailable",
             "terminal": launch.get("adapter"), **fields,
             **({"tools": chosen} if tools is not None else {}),
             **({"warning": launch["warning"]} if launch.get("warning") else {})}
@@ -5301,15 +5146,15 @@ def _claude_row_mail_fields(row: dict, *, category: str, session_state: dict | N
         return {}
     # A running conversation-only session retains its explicit warning across
     # dashboard restarts. There is no inferred/secret runtime sidecar. Only
-    # _launch_claude_conversation sets the tmux marker, so an empty program is
+    # _launch_claude_conversation sets the Herdr marker, so an empty program is
     # read too: the running row of a retired owner has no Mail program.
     if row.get("running"):
         if session_state is not None:
             reason = session_state.get("mail_disabled_reason", "") if session_state.get("mail_disabled") == "1" else ""
         else:
             try:
-                disabled = _tmux_session_env(row["name"], "AGENTSTACK_MAIL_DISABLED")
-                reason = _tmux_session_env(row["name"], "AGENTSTACK_MAIL_DISABLED_REASON") if disabled == "1" else ""
+                disabled = _terminal_session_env(row["name"], "AGENTSTACK_MAIL_DISABLED")
+                reason = _terminal_session_env(row["name"], "AGENTSTACK_MAIL_DISABLED_REASON") if disabled == "1" else ""
             except (OSError, subprocess.SubprocessError):
                 reason = ""
         return _conversation_mail_fields(reason) if reason in _CLAUDE_MAIL_UNAVAILABLE else {}
@@ -5680,21 +5525,20 @@ def _native_prepare_resume(session):
 
 
 def _await_native_permission_resume(session, program, sid, identity, generation, *, timeout=30):
-    if not re.fullmatch(r"\$\d+\|[1-9]\d*\|[1-9]\d*", identity):
+    match = _TERMINAL_IDENTITY.fullmatch(identity)
+    if not match:
         return False
-    target, created, _pid = identity.split('|')
+    terminal_id, created, _pid = match.groups()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        observed = _tmux(['display-message', '-t', target, '-p',
-                          '#{session_name}|#{session_id}|#{session_created}|#{pid}']).strip()
-        if observed != f'{session}|{identity}':
+        if _current_terminal_identity(session) != identity:
             return False
         if program == 'dsh':
             history = _dsh_history_binding(session, session_created=int(created))
         else:
             history = _hermes_history_binding(session, session_created=int(created), tools_generation=generation)
         if history.get('history_binding') == 'bound' and history.get('history_session_id') == sid:
-            pane = _tmux(['capture-pane', '-p', '-t', target, '-S', '-120'])
+            pane = _terminal_capture(session, terminal_id=terminal_id, source="recent-unwrapped", lines=120)
             if harness_activity.parse_activity(pane, program) == 'wait':
                 # Hermes can retain the old callback even for a successful
                 # resume. Its TUI prints the loaded ID after the resume glyph.
@@ -5739,15 +5583,15 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
         command = shlex.join(['/bin/bash', SPAWN_SCRIPT, '--resume-native', session])
         verify_permission = expected_history_session_id is not None
         launch_options = {'include_identity': True} if verify_permission else {}
-        launched = _launch_claude_resume_tmux(
-            ['tmux', 'new-session', '-A', '-s', session, '-c', document['cwd'],
-             *[arg for key, value in environment.items() for arg in ('-e', key + '=' + value)],
-             _login_shell(), '-lic', command], title=session,
+        launched = _launch_terminal_resume(
+            document['cwd'], [_login_shell(), '-lic', command], environment, title=session,
             open_terminal=open_terminal, replace_husk=replace_husk, **launch_options)
+        if launched.get('resume_confirmation_pending'):
+            return launched
         if not launched.get('ok'):
             raise _ResumeCapabilityError('config_unrestorable', 'Native resume startup failed')
         if verify_permission and not _await_native_permission_resume(
-                session, program, expected_history_session_id, launched.get('tmux_identity', ''), generation):
+                session, program, expected_history_session_id, launched.get('terminal_identity', ''), generation):
             if _child_session_live(session, module.boot_time()) is not False:
                 return {'ok': False, 'error': 'Could not confirm the conversation resumed; check its terminal',
                         'resume_confirmation_pending': True}
@@ -5822,20 +5666,20 @@ def _gemini_resume_material(session, *, live=None):
 
 
 def _await_gemini_permission_resume(session, registration, sid, identity, *, timeout=30):
-    if not re.fullmatch(r"\$\d+\|[1-9]\d*\|[1-9]\d*", identity):
+    match = _TERMINAL_IDENTITY.fullmatch(identity)
+    if not match:
         return False
-    target, created, pid = identity.split("|")
-    launch = {"session_id": target, "created": int(created), "tmux_pid": int(pid)}
+    terminal_id, created, pid = match.groups()
+    launch = {"session_id": terminal_id, "created": int(created), "identity_pid": int(pid)}
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        observed = _tmux(["display-message", "-t", target, "-p",
-                          "#{session_name}|#{session_id}|#{session_created}|#{pid}"]).strip()
-        if observed != f"{session}|{identity}":
+        if _current_terminal_identity(session) != identity:
             return False
+        observed = f"{session}|{identity}"
         history = agy_history.binding(RUNTIME_DIR, session, registration, launch)
         status = _card_private_mapping(Path(RUNTIME_DIR) / "child-agents" / f"{session}.agy-status.json")
         if (history.get("history_binding") == "bound" and history.get("history_session_id") == sid
-                and status.get("tmux") == observed and status.get("activity") == "wait"):
+                and status.get("terminal") == observed and status.get("activity") == "wait"):
             return True
         time.sleep(0.25)
     return False
@@ -5897,17 +5741,15 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
         launch_options = {"include_identity": True} if verify_permission else {}
         if permission_husk:
             launch_options["expected_husk"] = permission_husk
-        launched = _launch_claude_resume_tmux(
-            ["tmux", "new-session", "-A", "-s", session, "-c", str(cwd),
-             *[value for key, item in environment.items() for value in ("-e", key + "=" + item)],
-             # The launcher prepends the wait gate to the Bash command. Split
-             # argv keeps tmux from running it through the user's default shell.
-             "/bin/bash", "-c", command],
+        launched = _launch_terminal_resume(
+            str(cwd), ["/bin/bash", "-c", command], environment,
             title=session, open_terminal=open_terminal, replace_husk=replace_husk, **launch_options)
+        if launched.get("resume_confirmation_pending"):
+            return launched
         if not launched.get("ok"):
-            raise _ResumeCapabilityError("config_unrestorable", "Antigravity tmux resume could not be started")
+            raise _ResumeCapabilityError("config_unrestorable", "Antigravity Herdr resume could not be started")
         if verify_permission and not _await_gemini_permission_resume(
-                session, registration, sid, launched.get("tmux_identity", "")):
+                session, registration, sid, launched.get("terminal_identity", "")):
             if _child_session_live(session, module.boot_time()) is not False:
                 return {"ok": False, "error": "Could not confirm the Antigravity conversation resumed; check its terminal",
                         "resume_confirmation_pending": True}
@@ -6072,6 +5914,8 @@ def _resume_capability_for_row(
     deliberately bypasses this cache and calls ``_resume_capability`` itself.
     """
 
+    if category == "infra":
+        return "not_required"
     normalized_program = (program or "").strip().lower()
     transcript_catalog_key = (
         _claude_transcript_catalog_key()
@@ -6201,22 +6045,21 @@ def _rebuild_codex_child_home(
 _CODEX_PERMISSION_START_TIMEOUT = 15.0
 
 
-def _await_codex_permission_resume(session, registration, sid, tmux_identity, *, timeout=None, require_fresh_receipt=False):
+def _await_codex_permission_resume(session, registration, sid, terminal_identity, *, timeout=None, require_fresh_receipt=False):
     """Confirm this newly created pane through existing binding and prompt evidence."""
-    if not re.fullmatch(r"\$\d+\|[1-9]\d*\|[1-9]\d*", tmux_identity):
+    match = _TERMINAL_IDENTITY.fullmatch(terminal_identity)
+    if not match:
         return False
-    target, created, _pid = tmux_identity.split("|")
+    terminal_id, created, _pid = match.groups()
     deadline = time.monotonic() + (_CODEX_PERMISSION_START_TIMEOUT if timeout is None else timeout)
     launch_file = pathlib.Path(CODEX_LAUNCH_DIR) / f"{registration['agent_id']}.json"
     while (remaining := deadline - time.monotonic()) > 0:
         try:
-            present = _tmux_run(["has-session", "-t", target], capture_output=True,
-                                text=True, timeout=min(remaining, 2))
-            if present.returncode and "can't find session" in (present.stderr or ""):
+            if _current_terminal_identity(session) != terminal_identity:
                 return False
             launch = _card_private_mapping(launch_file)
             expected_at = launch.get("expected_at")
-            if (present.returncode == 0 and launch.get("launch_kind") == "resume"
+            if (launch.get("launch_kind") == "resume"
                     and launch.get("launch_origin") == "child"
                     and all(launch.get(key) == registration[key] for key in ("agent_id", "project_key", "program"))
                     and launch.get("agent_name") == session
@@ -6232,10 +6075,8 @@ def _await_codex_permission_resume(session, registration, sid, tmux_identity, *,
                                 or receipt.get("codex_mcp_profile") != launch.get("codex_mcp_profile")):
                             time.sleep(min(remaining, 0.25))
                             continue
-                    pane = _tmux_run(["capture-pane", "-p", "-t", target], capture_output=True,
-                                     text=True, timeout=min(remaining, 2))
-                    if (pane.returncode == 0
-                            and compact_refusal(compact_readiness(pane.stdout or "", "codex")) is None
+                    pane = _terminal_capture(session, terminal_id=terminal_id)
+                    if (compact_refusal(compact_readiness(pane, "codex")) is None
                             and _card_private_mapping(launch_file) == launch
                             and time.monotonic() <= deadline):
                         return True
@@ -6247,18 +6088,17 @@ def _await_codex_permission_resume(session, registration, sid, tmux_identity, *,
     return False
 
 
-def _unconfirmed_codex_permission_resume(session, registration, tmux_identity):
+def _unconfirmed_codex_permission_resume(session, registration, terminal_identity):
     result = {"ok": False, "error": "Could not confirm Codex resumed"}
     module = _child_resume_module()
-    if re.fullmatch(r"\$\d+\|[1-9]\d*\|[1-9]\d*", tmux_identity):
-        target = tmux_identity.split("|", 1)[0]
-        observed = _tmux(["display-message", "-t", target, "-p",
-                          "#{session_name}|#{session_id}|#{session_created}|#{pid}"]).strip()
-        if observed == f"{session}|{tmux_identity}":
-            try:
-                _tmux_run(["kill-session", "-t", target], capture_output=True, text=True, timeout=3)
-            except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
-                pass
+    match = _TERMINAL_IDENTITY.fullmatch(terminal_identity)
+    if match:
+        try:
+            if _current_terminal_identity(session) == terminal_identity:
+                herdr = herdr_state.client()
+                herdr.close_when_detached(_terminal_target(session, herdr, terminal_id=match[1]))
+        except (OSError, RuntimeError, ValueError):
+            pass
     if _child_session_live(session, module.boot_time()) is not False:
         return {**result, "error": "Could not confirm Codex resumed or stopped; check its session",
                 "resume_confirmation_pending": True}
@@ -6280,13 +6120,13 @@ def _unconfirmed_codex_permission_resume(session, registration, tmux_identity):
 
 def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
                      expected_history_session_id: str | None = None,
-                     permission_husk: str | None = None) -> dict:
-    """Codex agent を `codex resume <sid>` で tmux 再開する。
+                     permission_husk: str | None = None, replace_husk=False) -> dict:
+    """Codex agent を `codex resume <sid>` で Herdr 再開する。
 
     rollout は ~/.codex/sessions/.../rollout-*.jsonl。session_meta.payload の
     id=session_id / cwd=作業ディレクトリ。cx と同じ起動条件を再現する:
       - installed agentstack-codex-bootstrap を source（AGENT_NAME export + ORRERY Mail
-        再登録 + mail-watcher 起動 + tmux リネーム）
+        再登録 + mail-watcher 起動 + Herdr リネーム）
       - launch_codex_workspace.sh と同じ writable scope / sandbox / approval
     project-scoped session index と rollout header の ID 一致で path を引き、
     時刻 / cwd / selfref の推測へ落ちない（_codex_transcript_path）。"""
@@ -6431,32 +6271,22 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
             f"export {key}={shlex.quote(value)}; " for key, value in resume_environment.items()
         )
         inner = exports + inner
-    # Claude in Chrome defaults (possibly in the tmux server env) belong to
+    # Claude in Chrome defaults (possibly in the Herdr server env) belong to
     # Claude children; a Codex child must not hand them on to its own spawns.
     inner = 'unset AGENTSTACK_CLAUDE_CHILD_CHROME AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE; ' + inner
-    tmux_environment = [
-        argument
-        for key, value in resume_environment.items()
-        for argument in ("-e", f"{key}={value}")
-    ]
-    # Confirm a new session was created before optionally opening a window.
-    # An attach-on-duplicate launch cannot acknowledge a permission change.
     permission_resume = expected_history_session_id is not None
-    start_flags = (["-d", "-P", "-F", "#{session_id}|#{session_created}|#{pid}"]
-                   if permission_resume and not permission_husk else ["-A"])
-    argv = ["tmux", "new-session", *start_flags, "-s", session, "-c", cwd,
-            *tmux_environment, _login_shell(), "-lic", inner]
-    if permission_husk:
-        launch = _launch_claude_resume_tmux(argv, title=session, open_terminal=False, replace_husk=True,
-                                            include_identity=True, expected_husk=permission_husk)
-    else:
-        launch = _launch_resume_tmux(argv, title=session, open_terminal=False if permission_resume else open_terminal)
+    launch = _launch_terminal_resume(
+        cwd, [_login_shell(), "-lic", inner], resume_environment, title=session,
+        open_terminal=False if permission_resume else open_terminal,
+        replace_husk=bool(permission_husk) or replace_husk, expected_husk=permission_husk,
+        include_identity=permission_resume,
+    )
     if launch.get("ok"):
-        tmux_identity = launch.get("tmux_identity", "")
+        terminal_identity = launch.get("terminal_identity", "")
         if permission_resume and not _await_codex_permission_resume(
-                session, registration, sid, tmux_identity, **({"require_fresh_receipt": True} if adopting else {})):
-            return _unconfirmed_codex_permission_resume(session, registration, tmux_identity)
-        detail = f"Codex 会話を tmux で再開 (sid {sid[:8]}… / {cwd})"
+                session, registration, sid, terminal_identity, **({"require_fresh_receipt": True} if adopting else {})):
+            return _unconfirmed_codex_permission_resume(session, registration, terminal_identity)
+        detail = f"Herdr で Codex の会話を再開 ({cwd})"
         result = {
             "ok": True,
             "action": "resumed",
@@ -6464,12 +6294,14 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
             "terminal": launch.get("adapter"),
         }
         if permission_resume and _resume_opens_terminal(open_terminal):
-            opened = _open_terminal_tmux(["tmux", "attach-session", "-t", tmux_identity.split("|", 1)[0]], title=session)
+            opened = _attach_terminal(session, terminal_id=terminal_identity.split("|", 1)[0])
             if opened.get("ok"):
                 result["terminal"] = opened.get("adapter")
             else:
                 result["warning"] = "Codex resumed detached; the terminal window could not be opened"
         return result
+    if launch.get("resume_confirmation_pending"):
+        return launch
     return {"ok": False, "error": f"codex resume 起動失敗: {launch.get('error')}"}
 
 
@@ -7696,7 +7528,7 @@ except ModuleNotFoundError:
         current_modal_activity, reader_compaction,
     )
 # --------------------------------------------------------------------------- #
-# Agent runtime probe — コンテキスト残量(HP) + 動作状態を tmux ペインから読む
+# Agent runtime probe — コンテキスト残量(HP) + 動作状態を Herdr ペインから読む
 #   Claude Code / Codex の TUI 表示を read-only パース。新データ源は持たない。
 #   - ctx_used : Claude "ctx: N% used" / Codex "Context N% left|used" → HP
 #   - act_state: work(生成中) / wait(返答待ち) / ask(承認待ち)
@@ -7722,7 +7554,7 @@ except ModuleNotFoundError:
 #     (1) 継続行は非空行のみ = 空行は折返しでなく別ブロックの開始
 #     (2) グリフ行が "… for 8s" 形の完了マーカーなら除外（末尾が "…" の正当な
 #         スピナーは末尾が duration でないので巻き添えにならない）
-#   全 tmux 37 セッションで現行版と比較し、落ちるのは誤検知1体のみ・正しい
+#   全 Herdr 37 セッションで現行版と比較し、落ちるのは誤検知1体のみ・正しい
 #   work 判定は不変であることを実測済み。
 # Codex 生成中スピナー行: "• Working (1s • esc to interrupt)" / "• Thinking (…"。
 #   "esc to interrupt" は _WORK_RE でも拾えるが、文言変更に備え spinner+経過尺
@@ -7934,8 +7766,7 @@ def _stall_parent(name: str, generation: str) -> str:
         hit = _parent_env_memo.get(name)
         if hit and hit[0] == generation:
             return hit[1]
-    env = _tmux(["show-environment", "-t", "=" + name, "PARENT_AGENT"]).strip()
-    parent = env.removeprefix("PARENT_AGENT=") if env.startswith("PARENT_AGENT=") else ""
+    parent = _terminal_session_env(name, "PARENT_AGENT")
     if parent:
         with _parent_env_lock:
             _parent_env_memo[name] = (generation, parent)
@@ -7945,7 +7776,7 @@ def _stall_parent(name: str, generation: str) -> str:
 @_with_registration_batch
 def _provider_stall_samples(human_samples=None):
     samples = []
-    sessions = tmux_state()
+    sessions = terminal_sessions()
     agents, _ = agentmail_state()
     tree = _process_tree_snapshot() if agents else None
     for name, session in sessions.items():
@@ -7955,7 +7786,7 @@ def _provider_stall_samples(human_samples=None):
         if not native or (native != "codex" and human_samples is None):
             continue
         try:
-            if not _tmux_row_state(name, session, agent, tree)[2]:
+            if not _terminal_row_state(name, session, agent, tree)[2]:
                 continue
             parent = _stall_parent(name, _provider_generation(session))
             human = human_samples is not None and parent and session.get("mail_disabled") != "1"
@@ -7996,12 +7827,11 @@ def _child_observation_mail(row: dict, subject: str, body: str, *, human=False) 
     name, parent = row["name"], row["parent"]
     if not _valid(name) or not _valid(parent) or parent == name:
         return "parent_unverified"
-    session = tmux_state().get(name)
+    session = terminal_sessions().get(name)
     generation = _human_wait_generation if human else _provider_generation
     if not session or generation(session) != row["generation"] or (human and session.get("mail_disabled") == "1"):
         return "parent_unverified"
-    env = _tmux(["show-environment", "-t", "=" + name, "PARENT_AGENT"]).strip()
-    if env != "PARENT_AGENT=" + parent:
+    if session.get("parent_agent") != parent:
         return "parent_unverified"
     program = row["program"] if human else "codex"
     registration = _resume_registration(name, {program}) if human else _codex_registration(name)
@@ -8258,12 +8088,12 @@ def _parse_runtime(text: str, *, current_activity=None) -> dict:
 
 
 def _runtime_generation(created: int | None, session_id: str | None) -> str:
-    """tmux server 内で session を一意にする generation token。"""
+    """Herdr server 内で session を一意にする generation token。"""
     return f"{int(created or 0)}:{session_id or ''}"
 
 
 def _prune_runtime_cache(sessions: dict[str, dict]) -> None:
-    """終了または同名で再作成された tmux session の runtime を破棄する。"""
+    """終了または同名で再作成された Herdr session の runtime を破棄する。"""
     generations = {
         name: _runtime_generation(
             record.get("created"), record.get("session_id")
@@ -8295,19 +8125,16 @@ def _native_context_runtime(session, created, session_id, program):
     evidence = None
     if _valid(session):
         try:
-            # A pane target needs the colon after an exact session selector.
-            capture = _tmux_run(['capture-pane', '-p', '-J', '-t', f'={session}:', '-S', '-45'],
-                                capture_output=True, text=True, timeout=3)
-            if capture.returncode == 0:
-                result = harness_context.parse_context(capture.stdout, program)
-                result['act_state'] = harness_activity.parse_activity(capture.stdout, program)
-                evidence = human_wait.observe(capture.stdout, program, result['act_state'])
-                phase = reader_compaction(capture.stdout, (program,))
-                if phase:
-                    result["_reader_compaction"] = phase
-                if program == 'dsh':
-                    result['dsh_card_effort'] = harness_context.dsh_effort(capture.stdout)
-        except (OSError, subprocess.SubprocessError):
+            capture = _terminal_capture(session, terminal_id=session_id, source="recent-unwrapped", lines=45)
+            result = harness_context.parse_context(capture, program)
+            result['act_state'] = harness_activity.parse_activity(capture, program)
+            evidence = human_wait.observe(capture, program, result['act_state'])
+            phase = reader_compaction(capture, (program,))
+            if phase:
+                result["_reader_compaction"] = phase
+            if program == 'dsh':
+                result['dsh_card_effort'] = harness_context.dsh_effort(capture)
+        except (OSError, RuntimeError, ValueError):
             pass
     with _rt_lock:
         if len(_NATIVE_CONTEXT_CACHE) > 512:
@@ -8338,17 +8165,13 @@ def _agent_runtime(
     observed = {}
     if _valid(session):
         try:
-            r = _tmux_run(['capture-pane', '-p', '-J', '-t', session, '-S', '-45'], capture_output=True, text=True, timeout=3)
-            if r.returncode == 0:
-                current = _runtime_activity(r.stdout, unknown=None)
-                out = _parse_runtime(r.stdout, current_activity=current)
-                observed = {program: human_wait.observe(r.stdout, program, current[0])
-                            for program in ("codex", "claude", "agy")}
-                with _rt_lock:
-                    _provider_captures[session] = (generation, now, provider_stalls.observe(r.stdout))
-            else:
-                with _rt_lock:
-                    _provider_captures[session] = (generation, now, {"state": "unknown"})
+            capture = _terminal_capture(session, terminal_id=session_id, source="recent-unwrapped", lines=45)
+            current = _runtime_activity(capture, unknown=None)
+            out = _parse_runtime(capture, current_activity=current)
+            observed = {program: human_wait.observe(capture, program, current[0])
+                        for program in ("codex", "claude", "agy")}
+            with _rt_lock:
+                _provider_captures[session] = (generation, now, provider_stalls.observe(capture))
         except Exception:
             with _rt_lock:
                 _provider_captures[session] = (generation, now, {"state": "unknown"})
@@ -8364,21 +8187,16 @@ def _agent_runtime(
 
 
 def term_capture(session: str, lines: int) -> dict:
-    """tmux ペインを ANSI 付き(-e)でキャプチャ。読み取り専用。
-
-    capture-pane -e は SGR(色)のみ出力しカーソル制御は含まないため、
-    フロントは SGR パーサだけで安全に描画できる。"""
+    """Read the registered Herdr terminal without taking control of it."""
     if not _valid(session):
         return {"ok": False, "error": "invalid session name"}
-    if not _has_session(session):
-        return {"ok": False, "error": f"session '{session}' は存在しません"}
     lines = max(40, min(4000, lines))
-    # capture-pane の -t はペイン指定。= 接頭辞は不可なのでセッション名を
-    # そのまま渡す(存在は上で has-session -t =session で厳密確認済み)。
-    out = _tmux_run(['capture-pane', '-e', '-p', '-J', '-t', session, '-S', f'-{lines}'], capture_output=True, text=True, timeout=6)
-    if out.returncode != 0:
-        return {"ok": False, "error": "capture-pane 失敗"}
-    return {"ok": True, "session": session, "content": out.stdout}
+    try:
+        content = _terminal_capture(session, source="recent-unwrapped", lines=lines, ansi=True,
+                                    allow_finished=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "session": session, "content": content}
 
 
 _TOOLS_UNSET = object()
@@ -8450,7 +8268,7 @@ def _standalone_permission_state(registration, provider, sid, cwd, *, live=None,
     if live:
         name = registration["agent_name"]
         candidate = live.get("parent_agent")
-        if candidate or _tmux_session_env(name, "PARENT_AGENT"):
+        if candidate or _terminal_session_env(name, "PARENT_AGENT"):
             raise ValueError("Only a parentless direct launch can move to managed permissions")
     runtime = Path(RUNTIME_DIR)
     name = registration["agent_name"]
@@ -8486,7 +8304,7 @@ def _permission_resume_material(session, sid, *, live=None):
     if reason:
         raise ValueError(reason)
     if live:
-        if not (re.fullmatch(r"\$\d+", live.get("session_id", "")) and live.get("created", 0) > 0):
+        if not (re.fullmatch(r"term_[A-Za-z0-9_-]+", live.get("session_id", "")) and live.get("created", 0) > 0):
             raise ValueError(_PERMISSION_HISTORY_UNVERIFIED)
         if live.get("mail_disabled") == "1":
             raise ValueError("Conversation-only resume has no saved permissions")
@@ -8603,7 +8421,7 @@ def _permission_resume_material(session, sid, *, live=None):
     if standalone and state.get("parent_agent"):
         raise ValueError("The saved standalone launch has a parent")
     if (live and standalone and provider == "claude"
-            and _tmux_session_env(session, "AGENTSTACK_CLAUDE_LAUNCH_ID") != saved["launch_id"]):
+            and _terminal_session_env(session, "AGENTSTACK_CLAUDE_LAUNCH_ID") != saved["launch_id"]):
         if not (saved["launch_id"].startswith(_CLAUDE_DEFAULT_LAUNCH)
                 and _claude_live_default_tools(live, state) is not None):
             raise ValueError(_PERMISSION_SETTINGS_MISSING)
@@ -8644,25 +8462,26 @@ def do_jump(session: str, *, open_terminal: bool | None = None,
 
 
 def _permission_stopped_terminal(session, sessions):
-    """Only a single, idle shell may be replaced after a direct agent exits."""
+    """Only a lone, stopped shell may hand its registration to a resumed agent."""
     live = sessions.get(session)
-    if not live or not re.fullmatch(r"\$\d+", live.get("session_id", "")):
+    if not live:
         return None
     row = lookup_agent(session, sessions=sessions)
     if not row or row.get("category") != "finished" or row.get("running") is not False:
         return None
-    pane = _tmux(["list-panes", "-s", "-t", live["session_id"], "-F",
-                  "#{pane_pid}|#{pane_current_command}"]).strip()
-    match = re.fullmatch(r"([1-9]\d*)\|(?:zsh|bash|sh|fish|ksh|dash|tcsh|csh)", pane)
-    if not match:
+    try:
+        target = _terminal_target(session, terminal_id=live["session_id"], allow_finished=True)
+        if target.pid != live["identity_pid"] or target.process_start != live["process_start"]:
+            return None
+        tree = _process_tree_snapshot(fresh=True)
+        if tree is None or tree[1].get(target.pid):
+            return None
+        command = os.path.basename(tree[0].get(target.pid, "")).lstrip("-")
+        if command not in {"zsh", "bash", "sh", "fish", "ksh", "dash", "tcsh", "csh"}:
+            return None
+        return f'{target.terminal_id}|{live["created"]}|{target.pid}'
+    except (KeyError, OSError, RuntimeError, ValueError):
         return None
-    measured = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True,
-                              text=True, timeout=3, check=True)
-    tree = _parse_process_tree(measured.stdout)
-    pid = int(match[1])
-    if tree is None or pid not in tree[0] or tree[1].get(pid):
-        return None
-    return f"{live['session_id']}|{live['created']}|{live['server_pid']}"
 
 
 def _jump_with_tools(session, module, *, base, tools, open_terminal, permission=None, check_only=False):
@@ -8671,7 +8490,7 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, permission=
     if live is None:
         return {"ok": False, "error": "Cannot confirm whether the agent has stopped"}
     husk = None
-    sessions = tmux_state() if live and (check_only or permission and permission.get("adopt")) else {}
+    sessions = terminal_sessions() if live and (check_only or permission and permission.get("adopt")) else {}
     if live and not check_only:
         if permission and permission.get("adopt"):
             husk = _permission_stopped_terminal(session, sessions)
@@ -8844,7 +8663,7 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, permission=
             if permission is None:
                 result = _do_jump(session, open_terminal=open_terminal)
             elif (husk is None and _child_session_live(session, boot) is not False
-                  or husk is not None and _permission_stopped_terminal(session, tmux_state()) != husk):
+                  or husk is not None and _permission_stopped_terminal(session, terminal_sessions()) != husk):
                 result = {"ok": False, "error": "Cannot confirm that the child is still stopped"}
             else:
                 capability = _resume_capability(session, program, category="gone", open_terminal=open_terminal)
@@ -8877,7 +8696,7 @@ def _do_jump(session: str, *, open_terminal: bool | None = None,
              conversation_tools: dict | None = None) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_.\-]+", session or ""):
         return {"ok": False, "error": "invalid session name"}
-    # Codex App lives outside tmux and its provider owns the safe activation
+    # Codex App lives outside Herdr and its provider owns the safe activation
     # action.  Check it before the terminal-adapter gate. Keep the program
     # read-back for the finished-session policy below as well.
     program = _agent_program(session)
@@ -8894,23 +8713,21 @@ def _do_jump(session: str, *, open_terminal: bool | None = None,
     resume_options = dict(preference)
     if conversation_tools is not None:
         resume_options["conversation_tools"] = conversation_tools
-    has_session = _has_session(session)
+    try:
+        has_session = _has_session(session)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
     if not has_session:
-        # tmux セッションが無い = retire済み/過去セッション(gone)。
+        # Herdr セッションが無い = retire済み/過去セッション(gone)。
         # UI の表示時点を信用せず、同じ capability を API 境界で再検査する。
         capability = _resume_capability(session, program, category="gone", **preference)
         if capability != "ready":
             return _resume_unavailable(capability)
         return do_resume(session, **resume_options)
 
-    # tmux セッションは在るが、claude が死んで「素の zsh 残骸(husk)」だけが
-    # 残っている場合がある(= category 'finished')。この husk に attach しても
-    # 死んだシェルに繋がるだけで会話は復元しない。さらに do_resume へ流しても
-    # `tmux new-session -A` が husk を掴んで resume コマンドを実行しないため、
-    # 先に husk を kill してから do_resume で新規セッションを作る必要がある。
-    # (2026-06-04「dashboard から resume が起こらない」報告の真因)
-    # 信頼源は build_agents() の category（do_kill と同じ流儀。do_jump 内に
-    # 独自 running 判定を書かない＝2026-05-20 自己kill 事故の教訓）。
+    # Reuse the roster classification. A shell retained after its provider
+    # exits needs a validated conversation resume before the registration moves
+    # to a new Herdr terminal.
     cat = None
     try:
         found = lookup_agent(session)  # by name: however old the agent is
@@ -8930,10 +8747,7 @@ def _do_jump(session: str, *, open_terminal: bool | None = None,
         capability = _resume_capability(session, program, category="finished", **preference)
         if capability != "ready":
             return _resume_unavailable(capability)
-        if program.startswith("claude") or program in harness_runtime.HARNESSES:
-            return do_resume(session, replace_husk=True, **resume_options)
-        _tmux_run(['kill-session', '-t', f'={session}'], capture_output=True)
-        return do_resume(session, **preference)
+        return do_resume(session, replace_husk=True, **resume_options)
 
     if conversation_tools is not None:
         return {"ok": False, "error": "Exit the agent and confirm it has stopped before selecting tools"}
@@ -8942,25 +8756,14 @@ def _do_jump(session: str, *, open_terminal: bool | None = None,
     if _terminal_adapter() == "none":
         return _terminal_unsupported()
 
-    # 1) Ghostty adapter では既存ウィンドウの前面化を試みる。
-    if _focus_existing_terminal(session):
-        return {
-            "ok": True,
-            "action": "raised",
-            "detail": "既存ウィンドウを前面化",
-            "terminal": "ghostty",
-        }
-
-    # 2) 対応端末で新規ウィンドウを開き、tmux attach -d で古いクライアントを外す。
-    launch = _open_terminal_tmux(
-        ["tmux", "attach", "-d", "-t", f"={session}"],
-        title=session,
-    )
+    # Jump is an explicit request to bring this exact terminal into the
+    # operator's terminal app. A window title alone cannot identify it.
+    launch = _attach_terminal(session, takeover=True)
     if launch.get("ok"):
         return {
             "ok": True,
             "action": "opened",
-            "detail": "固定タイトル付き新規ウィンドウで attach (-d)",
+            "detail": "固定タイトル付き新規ウィンドウで Herdr ターミナルに接続",
             "terminal": launch.get("adapter"),
         }
     return {"ok": False, "error": f"open 失敗: {launch.get('error')}"}
@@ -8969,7 +8772,7 @@ def _do_jump(session: str, *, open_terminal: bool | None = None,
 def do_kill(session: str, mode: str = "both") -> dict:
     """finished/gone エージェントを kill する。
 
-    mode: 'tmux' (husk shell のみ kill) / 'retire' (ORRERY Mail soft retire のみ) /
+    mode: 'terminal' (husk shell のみ閉じる) / 'retire' (ORRERY Mail soft retire のみ) /
           'both' (デフォ＝両方)。
 
     安全弁:
@@ -8981,7 +8784,7 @@ def do_kill(session: str, mode: str = "both") -> dict:
       - hard_delete は使わない (ORRERY Mail timestamp 情報を保持し
         _transcript_path() の finished-branch 探索を温存)
     """
-    if mode not in ("both", "tmux", "retire"):
+    if mode not in ("both", "terminal", "retire", "tmux"):
         return {"ok": False, "error": "invalid mode"}
     if not _valid(session):
         return {"ok": False, "error": "invalid session name"}
@@ -8993,9 +8796,9 @@ def do_kill(session: str, mode: str = "both") -> dict:
     # のみで title 活動グリフ条件を抜かしており、SwiftFaraday(自分自身)を
     # kill する事故が発生。build_agents の compound 判定 (cmd OR activity
     # glyph) を信頼源として再利用する。
-    target = None
     try:
-        target = lookup_agent(session)  # by name: however old the agent is
+        sessions = terminal_sessions()
+        target = lookup_agent(session, sessions=sessions)
     except Exception as e:
         return {"ok": False, "error": f"failed to enumerate agents: {e}"}
     if target is None:
@@ -9004,15 +8807,9 @@ def do_kill(session: str, mode: str = "both") -> dict:
         return {"ok": False,
                 "error": f"agent '{session}' is running - refusing to kill",
                 "category": target.get("category")}
-    # attached=True は「人間が現に画面で見ている tmux client がいる」状態。
-    # running 判定が /compact 等で false negative になっても、attached は
-    # tmux 直接シグナルで信頼できる。2026-05-20 SilverBoltzmann kill 起点の
-    # SwiftFaraday 連鎖事故の真因はここの穴 (running=False かつ attached=True
-    # で kill ボタンが出てしまった)。defense in depth として独立ガード化。
     if target.get("attached"):
         return {"ok": False,
-                "error": f"agent '{session}' has an attached tmux client "
-                         "- refusing to kill (detach first)",
+                "error": f"agent '{session}' has an attached terminal client; detach first",
                 "category": target.get("category")}
     if target["category"] not in ("finished", "gone"):
         return {"ok": False,
@@ -9021,7 +8818,24 @@ def do_kill(session: str, mode: str = "both") -> dict:
 
     actions = []
 
-    # 1) retire 先 (ORRERY Mail の retired_at を立てる)
+    if mode in ("both", "terminal", "tmux"):
+        try:
+            live = sessions.get(session)
+            if _has_session(session):
+                if not live or live.get("attached") is not False:
+                    return {"ok": False, "error": "Herdr cannot confirm that the terminal is detached",
+                            "category": target["category"]}
+                herdr = herdr_state.client()
+                terminal = _terminal_target(session, herdr, terminal_id=live["session_id"], allow_finished=True)
+                if (terminal.pid, terminal.process_start) != (live["identity_pid"], live["process_start"]):
+                    return {"ok": False, "error": "The Herdr terminal changed before removal"}
+                herdr.close_when_detached(terminal)
+                actions.append("terminal-closed")
+            else:
+                actions.append("terminal-absent")
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+
     if mode in ("both", "retire"):
         project_key = _project_key()
         if not project_key:
@@ -9048,7 +8862,7 @@ def do_kill(session: str, mode: str = "both") -> dict:
             # `retire_agent` is the published MCP tool; loopback callers may
             # soft-retire without the registration token. The old mail UI's
             # `/mail/api/retire-agent` route is not served by ORRERY Mail
-            # (404), which left DECK's RETIRE killing tmux but never retiring.
+            # (404), which left DECK unable to retire the Mail identity.
             retired = _mcp_call(
                 "retire_agent",
                 {"project_key": project_key, "agent_name": session},
@@ -9056,15 +8870,6 @@ def do_kill(session: str, mode: str = "both") -> dict:
             )
             actions.append("retired" if retired.get("ok")
                            else f"retire-err:{retired.get('error')}")
-
-    # 2) tmux kill (husk shell があれば)
-    if mode in ("both", "tmux"):
-        if _has_session(session):
-            r = _tmux_run(['kill-session', '-t', f'={session}'], capture_output=True, text=True)
-            actions.append("tmux-killed" if r.returncode == 0
-                           else f"tmux-fail:{r.stderr.strip()}")
-        else:
-            actions.append("tmux-absent")
 
     return {"ok": True, "session": session, "mode": mode, "actions": actions}
 
@@ -9074,7 +8879,7 @@ def do_kill(session: str, mode: str = "both") -> dict:
 #   1) ORRERY Mail に HTTP/JSON-RPC で register_agent → child name 取得
 #   2) /api/annotate ロジックで role/emoji/group を反映 (失敗しても続行)
 #   3) HTTP/JSON-RPC で send_message → child inbox にタスクメッセージ投函
-#   4) spawn_child.sh --pre-registered を background で起動 (tmux + terminal)
+#   4) spawn_child.sh --pre-registered を background で起動 (Herdr + terminal)
 #   観測専用だった dashboard を control plane として完結させる。
 # --------------------------------------------------------------------------- #
 MCP_HTTP_URL = _env_text(
@@ -9138,7 +8943,7 @@ def _agent_name_comparison_key(name: str) -> str:
     """Normalize only for identity comparisons across stock/local servers.
 
     Legacy Mail preserved ``Adjective-Scientist`` while some local
-    deployments deterministically remove the hyphen.  API calls, tmux names,
+    deployments deterministically remove the hyphen.  API calls, Herdr names,
     and credential paths must keep the register_agent read-back verbatim; this
     helper is deliberately limited to occupancy/duplicate comparisons.
     """
@@ -9962,7 +9767,7 @@ _SPAWN_FAILURE_CLEANUP_SECONDS = 30.0
 # The page's wait for an asynchronous verdict: never shorter than the 140s it
 # has always used; current servers advertise their larger cleanup budget.
 _SPAWN_DEFAULT_WATCH_SECONDS = 140
-# Covers the page's 2s poll, the tmux probes and the credential checks that run
+# Covers the page's 2s poll, the Herdr probes and the credential checks that run
 # after the launcher is reaped but before the verdict is recorded.
 _SPAWN_WATCH_MARGIN_SECONDS = 10.0
 # Longest registration token read back from a runtime credential file.
@@ -10340,7 +10145,7 @@ def do_spawn(payload: dict) -> dict:
                 "error": f"claude_chrome not supported for provider: {provider}"}
     # base / tools (hooks/child_tools.py). Everything that depends on the
     # child's final directory is checked again by the launcher, which fails
-    # closed before tmux starts.
+    # closed before Herdr starts.
     tools_args, tools_error = _spawn_tools_args(payload, harness if is_native else provider, chrome, chrome_device)
     if tools_error:
         return {"ok": False, "error": tools_error}
@@ -10504,19 +10309,16 @@ def _spawn_argv(request: dict, spec: SpawnLaunchSpec,
     return args
 
 
-def _codex_self_update_on_screen(session: str) -> bool | None:
+def _codex_self_update_on_screen(session: str, *, terminal_id=None) -> bool | None:
     """Whether Codex is replacing itself, or None if the pane is unreadable.
 
     A global npm install renames directories as it goes; killing it midway
     left neither the old nor the new codex usable on the machine (#60).
     """
     try:
-        result = _tmux_run(['capture-pane', '-t', f'={session}', '-p'], capture_output=True, text=True, timeout=5)
-    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return "Updating Codex via" in _terminal_capture(session, terminal_id=terminal_id)
+    except (OSError, RuntimeError, ValueError):
         return None
-    if result.returncode != 0 or not isinstance(result.stdout, str):
-        return None
-    return "Updating Codex via" in result.stdout
 
 
 def _failed_spawn_cleanup(script: str, child_name: str, environment: dict) -> bool:
@@ -10827,24 +10629,25 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
             # The launcher never acknowledged ownership of this session.
             return False
         try:
-            probe = _tmux_run(['has-session', '-t', f'={child_name}'], capture_output=True, text=True, timeout=5)
-            if probe.returncode == 0:
-                updating = _codex_self_update_on_screen(child_name) if provider == "codex" else False
+            status = _terminal_status(child_name)
+            if status == "live":
+                herdr = herdr_state.client()
+                target = _terminal_target(child_name, herdr)
+                updating = (_codex_self_update_on_screen(child_name, terminal_id=target.terminal_id)
+                            if provider == "codex" else False)
                 if updating is True:
                     print(f"spawn {child_name}: Codex is updating itself; session left running (#60)", file=sys.stderr)
                     return False
                 if updating is False:
-                    killed = _tmux_run(['kill-session', '-t', f'={child_name}'], capture_output=True, text=True, timeout=5)
-                    spawn_stop_confirmed = killed.returncode == 0
-            elif (getattr(probe, 'stderr', '') or '').startswith("can't find session:"):
-                spawn_stop_confirmed = True
-        except (OSError, RuntimeError, subprocess.SubprocessError):
+                    herdr.close(target)
+        except (OSError, RuntimeError, ValueError):
             pass
-        if not spawn_stop_confirmed:
-            # A failed capture or guarded target refusal can mean the session
-            # disappeared mid-cleanup. Confirm absence without targeting it.
-            listed = _tmux_observed(['list-sessions', '-F', '#{session_name}'])
-            spawn_stop_confirmed = listed is not None and child_name not in listed.splitlines()
+        # A pane can exit while a guarded read or close is in flight. Confirm
+        # that no current terminal owns the name before retiring the Mail row.
+        try:
+            spawn_stop_confirmed = _terminal_status(child_name) in {"absent", "replaced"}
+        except (OSError, RuntimeError, ValueError):
+            pass
         return spawn_stop_confirmed
 
     def failed_spawn_result(error, **fields):
@@ -10936,9 +10739,9 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
     else:
         env["PARENT_AGENT"] = parent
     env["PROJECT_KEY"] = project_key
-    # launchd の最小 PATH には ~/.local/bin が無く、spawn_child.sh が tmux 内で
+    # launchd の最小 PATH には ~/.local/bin が無く、spawn_child.sh が Herdr 内で
     # 起動する `zsh -lc` は非対話シェルのため ~/.zshrc を source せず claude が
-    # PATH に乗らない (cold start で claude 即落ち → tmux session が cleanup-
+    # PATH に乗らない (cold start で claude 即落ち → Herdr session が cleanup-
     # child-agent.sh で kill され "can't find pane" になる)。ここで明示的に
     # ~/.local/bin を先頭に挿しておく (Claude CLI の標準インストール位置)。
     home_local = os.path.expanduser("~/.local/bin")
@@ -10963,7 +10766,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
 
         # The launcher performs readiness/death detection and consumes the
         # one-shot token before returning.  Wait for that verdict instead of
-        # treating a briefly-created tmux session as success.
+        # treating a briefly-created Herdr session as success.
         def signal_launcher(signum: int) -> None:
             if spec.signal_process_group:
                 # start_new_session made the launcher its group leader, so the
@@ -11024,11 +10827,10 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                         f"{reason} ({error})" if reason else error,
                         detail=tail)
 
-            probe = _tmux_run(['has-session', '-t', f'={child_name}'], capture_output=True, text=True)
-            if probe.returncode:
+            if _terminal_status(child_name) != "live":
                 kill_spawn_session()
                 tail, reason = _spawn_log_tail_and_reason(log_path, log_start_offset)
-                error = "spawn launcher exited before a live tmux session was created"
+                error = "spawn launcher exited before a live Herdr terminal was registered"
                 return failed_spawn_result(
                     f"{reason} ({error})" if reason else error,
                     detail=tail)
@@ -11038,7 +10840,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                 "child_name": child_name,
                 "requested_name": requested_name,
                 "name_substituted": name_substituted,
-                "tmux_session": child_name,
+                "terminal_session": child_name,
                 "annot": annot_status,
                 "worktree": worktree,
                 "standalone": standalone,
@@ -11059,7 +10861,7 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
                 "child_name": child_name,
                 "requested_name": requested_name,
                 "name_substituted": name_substituted,
-                "tmux_session": child_name,
+                "terminal_session": child_name,
                 "annot": annot_status,
                 "worktree": worktree,
                 "standalone": standalone,
@@ -11103,28 +10905,25 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
 _AGENT_PROCESS_NAMES = {"claude", "codex", "node", "agy"}
 
 
-def _tmux_session_env(session: str, key: str) -> str:
-    """Read one tmux session environment value without executing shell text."""
-    if not _valid(session) or re.fullmatch(r"[A-Z0-9_]+", key or "") is None:
+def _terminal_session_env(session: str, key: str) -> str:
+    """Read whitelisted metadata of the current ORRERY terminal."""
+    if not _valid(session):
         return ""
-    result = _tmux_run(['show-environment', '-t', f'={session}', key], capture_output=True, text=True, timeout=3)
-    if result.returncode != 0:
+    try:
+        record = _terminal_bindings().resolve(session)
+    except (OSError, RuntimeError, ValueError):
         return ""
-    line = (result.stdout or "").strip()
-    prefix = f"{key}="
-    return line[len(prefix):] if line.startswith(prefix) else ""
+    return (record["launch_env"].get(key, "")
+            if record and record["project_key"] == _project_key() else "")
 
 
 def _fresh_agent_process_pid(session: str, program: str | None) -> int | None:
-    """Re-read tmux + ps immediately before a destructive provider signal."""
+    """Re-read Herdr + ps immediately before signalling a provider."""
     if not _valid(session) or not _supports_agent_process_liveness(program):
         return None
-    pane = _tmux_run(['display-message', '-t', session, '-p', '#{pane_pid}'], capture_output=True, text=True, timeout=3)
     try:
-        pane_pid = int((pane.stdout or "").strip()) if pane.returncode == 0 else 0
-    except ValueError:
-        return None
-    if pane_pid <= 0:
+        pane_pid = _terminal_target(session).pid
+    except (OSError, RuntimeError, ValueError):
         return None
     try:
         measured = subprocess.run(
@@ -11149,14 +10948,13 @@ def _pane_agent_process(session: str, ps_output: str | None = None) -> str:
     instead of trusting the leader's name.
     """
     if ps_output is None:
-        pid_r = _tmux_run(['display-message', '-t', session, '-p', '#{pane_pid}'], capture_output=True, text=True)
         try:
-            pane_pid = int(pid_r.stdout.strip())
-        except ValueError:
+            root = _terminal_target(session).pid
+            ps_r = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="],
+                                  capture_output=True, text=True, timeout=3, check=True)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return ""
-        ps_r = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True)
         ps_output = ps_r.stdout
-        root = pane_pid
     else:
         root = None
     children: dict[int, list[tuple[int, str]]] = {}
@@ -11194,9 +10992,9 @@ def do_exit(session: str, *, history_session_id=_TOOLS_UNSET) -> dict:
         return {"ok": False, "error": "Invalid or protected session"}
     try:
         with _child_resume_module().tools_change_lock(pathlib.Path(RUNTIME_DIR), session):
-            sessions = tmux_state()
+            sessions = terminal_sessions()
             live = sessions.get(session)
-            if not live or not re.fullmatch(r"\$\d+", live.get("session_id", "")):
+            if not live or not re.fullmatch(r"term_[A-Za-z0-9_-]+", live.get("session_id", "")):
                 return {"ok": False, "error": _PERMISSION_HISTORY_UNVERIFIED}
             program, provider, _state, record, saved, _cwd = _permission_resume_material(
                 session, history_session_id, live=live)
@@ -11213,121 +11011,129 @@ def do_exit(session: str, *, history_session_id=_TOOLS_UNSET) -> dict:
 
 
 def _do_exit(session: str, *, sessions=None, verified_program=None) -> dict:
-    """running/finished エージェントに `/exit` を送り、Claude を graceful exit させる。
-
-    安全弁:
-      - session 名 _valid() 必須、warm-*/pending-* は拒否
-      - build_agents() の category を信頼源に running/finished のみ許可（gone は拒否）
-      - _has_session() で tmux session が実在することを確認
-      - attached=True は拒否せず、actions に警告を含める
-    """
-    if not _valid(session):
-        return {"ok": False, "error": "invalid session name"}
-    if session.startswith("warm-") or session.startswith("pending-"):
-        return {"ok": False, "error": "warmup/pending sessions are protected"}
-
-    target = None
+    """Gracefully quit an agent from its verified Herdr terminal."""
+    if not _valid(session) or session.startswith(("warm-", "pending-")):
+        return {"ok": False, "error": "Invalid or protected session"}
     try:
-        target = lookup_agent(session) if sessions is None else lookup_agent(session, sessions=sessions)
-    except Exception as e:
-        return {"ok": False, "error": f"failed to enumerate agents: {e}"}
-    if target is None:
-        return {"ok": False, "error": f"agent '{session}' not found"}
-    if target["category"] not in ("agent", "finished"):
-        return {"ok": False,
-                "error": f"agent '{session}' category={target['category']} "
-                         "- only running/finished are exitable",
-                "category": target.get("category")}
-    selector = session
-    if verified_program is not None and target.get("program") != verified_program:
-        return {"ok": False, "error": "The agent's provider changed before exit"}
-    if sessions is None:
-        if not _has_session(session):
-            return {"ok": False, "error": f"tmux session '{session}' not found"}
-    else:
-        live = sessions[session]
-        selector = live["session_id"]
-    target_format = "#{session_name}|#{session_created}|#{pid}|#{pane_id}"
-    def observed_target():
-        return _tmux(["display-message", "-t", selector, "-p", target_format]).strip()
+        sessions = terminal_sessions() if sessions is None else sessions
+        state = sessions.get(session)
+        row = lookup_agent(session, sessions=sessions)
+        if not row:
+            return {"ok": False, "error": f"agent '{session}' not found"}
+        if row["category"] not in {"agent", "finished"}:
+            return {"ok": False, "category": row["category"],
+                    "error": f"agent '{session}' category={row['category']} - only running/finished are exitable"}
+        if not state:
+            return {"ok": False, "error": "No Herdr terminal was verified"}
+        if state.get("finished") is True:
+            return {"ok": False, "error": "The agent has already exited. Close the remaining shell from its terminal."}
+        program = verified_program or row.get("program") or _agent_program(session)
+        if verified_program is not None and row.get("program") != verified_program:
+            return {"ok": False, "error": "The agent's provider changed before exit"}
 
-    actions = []
-    if target.get("attached"):
-        actions.append("warn-attached")
+        herdr = herdr_state.client()
+        target = _terminal_target(session, herdr, terminal_id=state["session_id"])
+        identity = _current_terminal_identity(session)
+        if (target.pid != state["identity_pid"] or target.process_start != state["process_start"]
+                or identity != f'{target.terminal_id}|{state["created"]}|{target.pid}'):
+            return {"ok": False, "error": "The agent's Herdr terminal changed before exit"}
 
-    # Delegated Antigravity children are non-interactive stream-json runners.
-    # Sending `/exit` to their pane cannot reach the provider safely. Re-read
-    # the process tree now (not the 4.5s dashboard cache), signal only the
-    # measured `agy` PID, and leave the bash runner alive so it can report,
-    # release reservations, retire the child, and clean transient state.
-    program = verified_program or _agent_program(session)
-    if (
-        target["category"] == "agent"
-        and program.startswith("antigravity")
-        and _tmux_session_env(session, "AGENTSTACK_RESERVED_IDENTITY") == "1"
-        and _tmux_session_env(session, "AGENTSTACK_GEMINI_INTERACTIVE") != "1"
-    ):
-        provider_pid = _fresh_agent_process_pid(session, program)
-        if provider_pid is None:
-            return {
-                "ok": False,
-                "error": "Antigravity process could not be revalidated; refusing to signal",
-            }
-        try:
-            _MODE_API['request_provider_exit'](send=None,
-                interrupt=lambda signum: os.kill(provider_pid, signum),
+        def admit():
+            return _current_terminal_identity(session) == identity
+
+        actions = ["warn-attached"] if row.get("attached") else []
+        environment = state["environment"]
+        if (row["category"] == "agent" and program.startswith("antigravity")
+                and environment.get("AGENTSTACK_RESERVED_IDENTITY") == "1"
+                and environment.get("AGENTSTACK_GEMINI_INTERACTIVE") != "1"):
+            provider_pid = _fresh_agent_process_pid(session, program)
+            if provider_pid is None or not admit():
+                return {"ok": False, "error": "The Antigravity process could not be revalidated"}
+            provider = herdr.target(target.terminal_id, expected_pid=provider_pid)
+            _MODE_API["request_provider_exit"](
+                send=None, interrupt=lambda signum: os.kill(herdr.refresh(provider).pid, signum),
                 delegated_antigravity=True)
-        except ProcessLookupError:
-            return {
-                "ok": False,
-                "error": "Antigravity process exited before the interrupt could be sent",
-            }
-        except OSError as exc:
-            return {"ok": False, "error": f"Antigravity interrupt failed: {exc}"}
-        actions.extend(["provider-headless:antigravity", "interrupt-sent"])
+            actions.extend(["provider-headless:antigravity", "interrupt-sent"])
+        else:
+            if row["category"] == "finished":
+                provider_process = _pane_agent_process(session)
+                if not provider_process:
+                    return {"ok": False, "error": "The agent has already exited. Close the remaining shell from its terminal."}
+                if state.get("cmd"):
+                    actions.append(f'wrapper-shell:{state["cmd"]}>{provider_process}')
+            submission = herdr_state._import_runtime("pane_submission")
+            reason = "input_not_found"
+            interrupt = ("ctrl+c" if program == "hermes" else "esc") if verified_program in harness_runtime.HARNESSES else None
+            prepared = False
+            interrupted = False
+            running = False
+
+            def deferred(value):
+                nonlocal reason
+                reason = value
+
+            def admit_exit():
+                nonlocal prepared, interrupted
+                if not admit():
+                    return False
+                if interrupt is None or prepared:
+                    return True
+                frame = editor.capture()
+                if frame is None or not frame.empty:
+                    return False
+                prepared = True
+                if not running:
+                    return True
+                if not editor.press_key(interrupt):
+                    return False
+                interrupted = True
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    idle = editor.capture()
+                    if idle and idle.identity == frame.identity and idle.empty:
+                        return True
+                    time.sleep(submission.POLL)
+                return False
+
+            class ExitEditor(submission.HerdrEditor):
+                entered = False
+
+                def capture(self):
+                    nonlocal running
+                    frame = super().capture()
+                    if frame is None or not frame.editor or frame.scrolled or frame.draft_continues:
+                        return None
+                    plain = [submission.SGR.sub("", line) for line in self.last_lines]
+                    activity = harness_activity.parse_activity("\n".join(plain), program)
+                    running = frame.running or activity == "work"
+                    if current_modal_activity(plain) or activity in ("ask", "question"):
+                        return None
+                    return None if running and (interrupt is None or prepared) else frame
+
+                def press_key(self, key):
+                    pressed = super().press_key(key)
+                    if pressed and key in {"C-m", "enter"}:
+                        self.entered = True
+                    return pressed
+
+            editor = ExitEditor(herdr, target, admit=admit)
+            result = submission.submit_terminal(editor, admit_exit, "/exit", on_wait=deferred, operator=True)
+            if not editor.entered:
+                if reason == "herdr_editor_unavailable":
+                    return {"ok": False, "error": "Herdr cannot verify the current input editor"}
+                if reason == "pane_locked":
+                    return {"ok": False, "error": "The agent input is in use. Try Exit again."}
+                if result == "unknown":
+                    return {"ok": False, "error": "Cannot confirm /exit in the agent input. Check the terminal before trying Exit again."}
+                if running:
+                    return {"ok": False, "error": "The agent is working. Wait for its input prompt and try Exit again."}
+                return {"ok": False, "error": "Close any selection or approval, clear the draft, and try Exit again."}
+            if interrupted:
+                actions.append("interrupted")
+            actions.append("exit-sent")
         return {"ok": True, "session": session, "actions": actions}
-
-    observed = observed_target()
-    fields = observed.split("|")
-    if (len(fields) != 4 or fields[0] != session or not all(field.isdigit() for field in fields[1:3])
-            or not re.fullmatch(r"%\d+", fields[3])
-            or sessions is not None and fields[1:3] != [str(live["created"]), str(live["server_pid"])]):
-        return {"ok": False, "error": "The agent's tmux session changed before exit"}
-    pane = fields[3]
-
-    # pane で動いているプロセスを確認
-    # Claude Code は Python プロセス → "Python" / シェルゾンビは "zsh"/"bash" 等
-    _SHELL_PROCS = {"zsh", "bash", "sh", "fish", "csh", "tcsh", "dash"}
-    pane_cmd_r = _tmux_run(['display-message', '-t', pane, '-p', '#{pane_current_command}'], capture_output=True, text=True)
-    pane_cmd = pane_cmd_r.stdout.strip().lower()
-
-    # build_agents() resolves Codex liveness from the shared process snapshot
-    # (#19), so a measured Codex husk arrives here as "finished". Claude is
-    # still classified from pane_current_command plus the title glyph, and on
-    # macOS every Claude session is `zsh > claude` (the pane leader is the
-    # shell), so a Claude whose title carries no glyph is "finished" while its
-    # REPL is alive. The descendant walk keeps those wrapped agents eligible.
-    agent_proc = ""
-    if pane_cmd in _SHELL_PROCS and target["category"] == "finished":
-        agent_proc = _pane_agent_process(pane)
-        if agent_proc:
-            actions.append(f"wrapper-shell:{pane_cmd}>{agent_proc}")
-
-    if pane_cmd in _SHELL_PROCS and target["category"] == "finished" and not agent_proc:
-        return {"ok": False, "error": "The agent has already exited. Close the remaining shell from its terminal."}
-    interrupt_key = None
-    if verified_program in harness_runtime.HARNESSES:
-        interrupt_key = "C-c" if program == "hermes" else "Escape"
-    error, interrupted = _MODE_API['runtime_tmux_api']()['submit_terminal_exit'](
-        lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
-        lambda: observed_target() == observed, pane, interrupt_key=interrupt_key,
-        activity=lambda screen: harness_activity.parse_activity(screen, program))
-    if error:
-        return {"ok": False, "error": error}
-    if interrupted:
-        actions.append("interrupted")
-    actions.append("exit-sent")
-    return {"ok": True, "session": session, "actions": actions}
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 # --------------------------------------------------------------------------- #
@@ -11906,7 +11712,9 @@ class Handler(BaseHTTPRequestHandler):
             # API (ORRERY cockpit): raise it only when something they rely on
             # is added or changes meaning; record it in a changelog.d fragment.
             # Managed this way from 2 on; every earlier release reported 1.
-            self._send(200, json.dumps({"name": "orrery-telemetry", "version": version, "api": API_GENERATION}).encode(), "application/json; charset=utf-8")
+            payload = {"name": "orrery-telemetry", "version": version, "api": API_GENERATION,
+                       "terminal_backend": _terminal_capabilities()}
+            self._send(200, json.dumps(payload).encode(), "application/json; charset=utf-8")
         elif path == "/api/mobile-portrait":
             import ipaddress
             if not ipaddress.ip_address(self.client_address[0]).is_loopback:
@@ -12223,7 +12031,7 @@ class Handler(BaseHTTPRequestHandler):
                     resolved=os.path.realpath(value)
                     if not any(_is_within_root(resolved,root) for root in _spawn_roots()):raise BackendError('SPAWN_DIRECTORY_OUTSIDE_ROOTS',400)
                     return resolved
-                result=Backend(GLOBAL_SERVER_CONFIG).post(path,payload,cwd,_open_terminal_tmux)
+                result=Backend(GLOBAL_SERVER_CONFIG).post(path,payload,cwd,_open_terminal)
                 self._send(200 if result.get('ok') else 409,json.dumps(result,ensure_ascii=False).encode(),'application/json; charset=utf-8')
             except Exception as exc:
                 self._global_failure(exc)
@@ -12234,7 +12042,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain")
             return
 
-        # All POST endpoints mutate local tmux/agent state.  Browsers must prove
+        # All POST endpoints mutate local Herdr/agent state.  Browsers must prove
         # same-origin, while CLI clients remain usable by omitting both browser
         # provenance headers.  Requiring JSON prevents simple-form CSRF.
         content_type = self.headers.get_content_type().lower()
@@ -12301,7 +12109,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path=='/api/spawn':result=do_spawn(body)
             elif path in {'/api/jump','/api/exit','/api/kill'}:
                 try:
-                    result=asyncio.run(_fresh_backend().target_action(path,body,opener=_open_terminal_tmux,
+                    result=asyncio.run(_fresh_backend().target_action(path,body,opener=_open_terminal,
                         open_default=_resume_opens_terminal()))
                 except Exception as exc:result=_fresh_failure(exc)
             else:result={'ok':False,'error':'fresh_route_not_connected'}
@@ -12361,13 +12169,8 @@ class Handler(BaseHTTPRequestHandler):
 # 素通りし、**受信だけが黙って拒否される** ので、本人も人間も気づけない。
 # 他 agent のメールが bounce して初めて分かる。
 #
-# resume はこれを直せない。resume は「tmux が無い = 終了済み」を前提にした
-# 復元路で、生きた session に当てても attach するだけで再登録は走らない。
-# 直すには会話を捨てて再起動するしかなかった。
-#
-# ここは dashboard にしかできない仕事である。tmux が生きているかどうかを
-# 知っているのは ORRERY Mail ではなくこちら側だから。自動では戻さない:
-# 黙って直すのは、今日一日で 4 つの形で踏んだ失敗そのものなので。
+# Revalidate the live Herdr binding before unretiring the Mail identity.
+# Resume only restores stopped providers; it is unrelated to Mail admission.
 # --------------------------------------------------------------------------- #
 def _mail_web_url(path: str) -> str:
     """ORRERY Mail の web API を、設定済み endpoint と同じ host:port で叩く。
@@ -12393,9 +12196,13 @@ def do_reactivate(session: str) -> dict:
     if not project_key:
         return {"ok": False,
                 "error": "AGENTSTACK_PROJECT_KEY or AGENTSTACK_VAULT is not configured"}
-    if not _has_session(session):
+    try:
+        live = _terminal_status(session) == "live"
+    except (OSError, RuntimeError, ValueError):
+        live = False
+    if not live:
         return {"ok": False,
-                "error": f"agent '{session}' has no live tmux session; "
+                "error": f"agent '{session}' has no live Herdr terminal; "
                          "use resume to restore a finished one"}
     con = None
     try:
@@ -12464,7 +12271,7 @@ def _start_supervisor_watchdog():
 
 def _child_session_live(name: str, boot: float | None) -> bool | None:
     return _child_resume_module().child_session_live(
-        pathlib.Path(RUNTIME_DIR), name, boot=boot, tmux_run=_tmux_run,
+        pathlib.Path(RUNTIME_DIR), name, boot=boot,
     )
 
 
@@ -12499,7 +12306,7 @@ def _start_child_resume_maintenance() -> None:
                 next_purge = time.monotonic() + 3600
                 try:
                     removed = _child_resume_module().purge_expired(
-                        pathlib.Path(RUNTIME_DIR), tmux_run=_tmux_run,
+                        pathlib.Path(RUNTIME_DIR),
                     )
                     if removed:
                         logging.info("purged expired child resume material (count=%d)", len(removed))
@@ -12525,28 +12332,6 @@ def _wsl_anchor_module():
 _WSL_ANCHOR: dict = {"controller": None}
 
 
-def _tmux_observed(args: list[str]) -> str | None:
-    """tmux output, "" when no server runs (nothing to see), None on failure.
-
-    `_tmux` returns "" for both, and a failed observation must not read as
-    "every agent has exited".
-    """
-    try:
-        out = _tmux_run(args, capture_output=True, text=True, timeout=5)
-    except Exception:  # noqa: BLE001 - tmux missing now, timeout...: unknown
-        return None
-    if out.returncode == 0:
-        return out.stdout
-    err = (out.stderr or "").strip().lower()
-    # Only "there is no server" is a measurement of nothing running. A socket
-    # that exists but cannot be opened (permission denied, ...) is not.
-    if err == "no sessions" or err.startswith("no server running on ") or (
-        err.startswith("error connecting to ") and "(no such file or directory)" in err
-    ):
-        return ""
-    return None
-
-
 def _wsl_agent_command_matches(pid: int, name: str, program: str) -> bool:
     if program != "claude" or os.path.basename(name).lower() != "node":
         return True
@@ -12566,23 +12351,16 @@ def _wsl_agent_command_matches(pid: int, name: str, program: str) -> bool:
 
 
 def _wsl_anchor_work() -> tuple[dict, list, bool]:
-    """What keeps the distro running now (see dashboard/wsl_anchor.py).
-
-    A live claude / codex / antigravity process in any pane of any tmux
-    session except infra and warm-up pools. Only the process's exit ends it,
-    so an agent waiting for approval or a reply keeps holding. The dashboard,
-    Mail, the watcher and tmux control clients do not count. A recorder
-    may stay attached even when nobody is viewing the session.
-    Launch reservations and page leases are counted by the controller.
-    Returns known=False when tmux or ps could not be read.
-    """
+    """Keep WSL live while a managed Herdr agent still runs."""
     anchor = _wsl_anchor_module()
-    fmt = SEP.join(["#{session_name}", "#{pane_pid}"])
-    panes = _tmux_observed(["list-panes", "-a", "-F", fmt])
-    if panes is None:
+    try:
+        sessions = herdr_state.observe(RUNTIME_DIR, _project_key())
+    except (OSError, RuntimeError, ValueError) as exc:
+        if getattr(exc, "code", None) == "HERDR_SERVER_NOT_RUNNING":
+            return {"agents": 0}, [], True
         return {}, [], False
-    rows = [parts for parts in (_split_tmux_fields(line) for line in panes.splitlines())
-            if len(parts) >= 2 and parts[0] not in INFRA_NAMES and parts[0] not in WARMUP_NAMES]
+    rows = [(name, row["pane_pid"]) for name, row in sessions.items()
+            if name not in INFRA_NAMES and name not in WARMUP_NAMES]
     if not rows:
         return {"agents": 0}, [], True
     tree = _process_tree_snapshot()

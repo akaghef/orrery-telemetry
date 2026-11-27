@@ -21,7 +21,7 @@ CODEX_TAIL = '''  Worked for 37s • 13:58
 
 def test_installed_watcher_loads_codex_question_parser(tmp_path):
     copy_client_library(tmp_path)
-    runtime = runpy.run_path(str(tmp_path / 'bin/lib/runtime_tmux.py'))
+    runtime = runpy.run_path(str(tmp_path / 'bin/lib/runtime_herdr.py'))
     question = '''  Question 1/1 (1 unanswered)
   Which report should we use?
   › 1. Summary            Use the short report.
@@ -29,7 +29,7 @@ def test_installed_watcher_loads_codex_question_parser(tmp_path):
   tab to add notes | enter to submit answer | esc to interrupt'''
     terminal = runtime['module_api']('terminal_state')
     assert terminal['activity'](question) == 'question'
-    assert terminal['compact_refusal'](runtime['compact_readiness'](question, 'codex')) == 'TMUX_TARGET_NOT_IDLE'
+    assert terminal['compact_refusal'](runtime['compact_readiness'](question, 'codex')) == 'HERDR_TARGET_NOT_IDLE'
     assert runtime['compact_readiness'](CODEX_TAIL, 'codex')['state'] == 'idle'
 
 
@@ -63,7 +63,7 @@ def test_warning_footer_on_its_own_row(footer):
 def test_unknown_rows_below_empty_composer_stay_unknown(extra):
     value = API['compact_readiness'](CODEX_TAIL + extra, 'codex')
     assert value['state'] == 'unknown' and value['input_empty'] is None
-    assert API['compact_refusal'](value) == 'TMUX_TARGET_NOT_IDLE'
+    assert API['compact_refusal'](value) == 'HERDR_TARGET_NOT_IDLE'
 
 
 @pytest.mark.parametrize('draft', ['pending input', 'Ask Codex to do anything else'])
@@ -71,14 +71,14 @@ def test_native_footer_does_not_hide_a_draft(draft):
     text = CODEX_TAIL.replace('Ask Codex to do anything', draft)
     value = API['compact_readiness'](text, 'codex')
     assert value['input_empty'] is False
-    assert API['compact_refusal'](value) == 'TMUX_TARGET_INPUT_NOT_EMPTY'
+    assert API['compact_refusal'](value) == 'HERDR_TARGET_INPUT_NOT_EMPTY'
 
 
 def test_native_footer_does_not_hide_work_or_approval():
     for prefix in ('• Working (1s • esc to interrupt)',
                    'Press enter to confirm or esc to cancel'):
         value = API['compact_readiness'](prefix + '\n' + CODEX_TAIL, 'codex')
-        assert API['compact_refusal'](value) == 'TMUX_TARGET_NOT_IDLE'
+        assert API['compact_refusal'](value) == 'HERDR_TARGET_NOT_IDLE'
 
 
 def test_captured_claude_empty_composer_is_ready():
@@ -105,4 +105,4 @@ def test_footer_rows_have_bounded_count_and_order(rows):
     # Includes RockyTuring's empty-first-line multiline draft reproduction.
     value = API['compact_readiness']('›\n' + '\n'.join(rows), 'codex')
     assert value['state'] == 'unknown' and value['input_empty'] is None
-    assert API['compact_refusal'](value) == 'TMUX_TARGET_NOT_IDLE'
+    assert API['compact_refusal'](value) == 'HERDR_TARGET_NOT_IDLE'

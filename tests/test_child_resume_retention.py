@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from _installed_client_payload import copy_client_library
+from _herdr_resume_pty import resume_pty
 
 from dashboard import server
 
@@ -432,7 +433,7 @@ def test_resume_bootstrap_preserves_child_provenance_before_unretire(
             "AGENT_NAME": AGENT,
             "FAKE_MCP_CALL_LOG": str(call_log),
             "FAIL_UNRETIRE": "0" if unretire_succeeds else "1",
-            "TMUX": "",
+            "HERDR_PANE_ID": "",
         },
         text=True,
         capture_output=True,
@@ -579,8 +580,8 @@ def test_failure_before_codex_exec_discards_home_but_keeps_retired_credential(
     )
     monkeypatch.setattr(
         server,
-        "_open_terminal_tmux",
-        lambda args, **_kwargs: launched.append(args)
+        "_launch_terminal_resume",
+        lambda cwd, args, environment, **_kwargs: launched.append(args)
         or {"ok": True, "adapter": "fixture"},
     )
 
@@ -604,7 +605,7 @@ def test_failure_before_codex_exec_discards_home_but_keeps_retired_credential(
 
 
 def test_real_resume_command_can_cleanup_and_resume_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume_pty,
 ) -> None:
     """Exercise the actual shell registration/prepare/cleanup command chain."""
 
@@ -761,26 +762,6 @@ def test_real_resume_command_can_cleanup_and_resume_again(
 
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
-    fake_tmux = fake_bin / "tmux"
-    fake_tmux.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -eu\n"
-        "if [[ \"${1:-}\" == new-session ]]; then\n"
-        "  shift; session= cwd=\n"
-        "  while [[ $# -gt 0 ]]; do\n"
-        "    case \"$1\" in -A) shift;; -s) session=$2; shift 2;; -c) cwd=$2; shift 2;; *) break;; esac\n"
-        "  done\n"
-        "  export TMUX=/tmp/fixture TMUX_PANE=%0 FAKE_TMUX_SESSION=$session\n"
-        "  cd \"$cwd\"\n"
-        "  exec /bin/bash -c \"${@: -1}\"\n"
-        "fi\n"
-        "case \"${1:-}\" in\n"
-        "  display-message) printf '%s\\n' \"$FAKE_TMUX_SESSION\";;\n"
-        "  has-session) exit 1;;\n"
-        "  *) exit 0;;\n"
-        "esac\n",
-        encoding="utf-8",
-    )
     fake_codex = fake_bin / "codex"
     fake_codex.write_text(
         "#!/usr/bin/env bash\n"
@@ -792,7 +773,6 @@ def test_real_resume_command_can_cleanup_and_resume_again(
         "\"$AGENTSTACK_PYTHON\" \"$FAKE_RECORDER\" < \"$FAKE_HOOK_PAYLOAD\"\n",
         encoding="utf-8",
     )
-    fake_tmux.chmod(0o755)
     fake_codex.chmod(0o755)
     hook_payload = tmp_path / "hook.json"
     hook_payload.write_text(
@@ -851,22 +831,20 @@ def test_real_resume_command_can_cleanup_and_resume_again(
         },
     )
 
-    def run_terminal(args, **_kwargs):
-        completed = subprocess.run(
-            [str(fake_tmux), *args[1:]],
-            env=os.environ.copy(),
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=30,
-        )
+    attempts = []
+
+    def run_terminal(cwd, argv, environment, **_kwargs):
+        completion = tmp_path / f"terminal-{len(attempts)}.exit"
+        target = resume_pty.launch(cwd, argv, environment, completion)
+        attempts.append(completion)
+        status = resume_pty.exit_status(target, completion, timeout=30)
         return {
-            "ok": completed.returncode == 0,
+            "ok": status == 0,
             "adapter": "fixture",
-            "error": completed.stderr or completed.stdout,
+            "error": resume_pty.recent_output(target),
         }
 
-    monkeypatch.setattr(server, "_open_terminal_tmux", run_terminal)
+    monkeypatch.setattr(server, "_launch_terminal_resume", run_terminal)
     try:
         first = server._do_resume_codex(AGENT)
         assert first["ok"] is True, first

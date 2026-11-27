@@ -1,9 +1,9 @@
 Community-maintained / experimental.
-検証環境は Windows 11 build 26200、CPython 3.12.10、Windows PowerShell 5.1、Codex 0.153.4、WinGet の `arndawg.tmux-windows` version `3.6a-win32.7`（binary `tmux3.6a-win32`）です。
+Herdr を使う経路はネイティブ Windows 実機での確認が残っています。
 
 # Windows Codex child launcher（PR1）
 
-[Issue #14](https://github.com/gyroid-eth/orrery-telemetry/issues/14) に対する PR1 は、事前登録済みの Codex child を専用の native Windows tmux server で起動するための実験的な境界です。
+[Issue #14](https://github.com/gyroid-eth/orrery-telemetry/issues/14) に対する PR1 は、事前登録済みの Codex child を専用の native Windows Herdr server で起動するための実験的な境界です。
 Native Windows は ORRERY Telemetry の supported environment ではありません。
 Windows で検証する経路は WSL2 です。
 Dashboard の NEW AGENT / SPAWN は引き続き無効であり、この launcher も Dashboard SPAWN を有効にしません。
@@ -13,8 +13,7 @@ parent agent は ORRERY Mail で child identity を事前登録し、contact と
 
 ## Launch 前の準備
 
-- native tmux を別途インストールします。
-  検証環境では `arndawg.tmux-windows` の `3.6a-win32.7` と binary `tmux3.6a-win32` を使いました。
+- [ネイティブ Windows 用の Herdr](https://herdr.dev/tui/docs/windows-beta/) を導入します。`PATH` にない場合は `AGENTSTACK_HERDR_BIN` に実行ファイルの絶対パスを指定します。
 - `--codex-home` には、既存の child 専用 private directory を指定します。
   ACL は current user SID だけに access を許可しなければなりません。
   利用者自身の `config.toml` は置かないでください。
@@ -70,7 +69,7 @@ $Launcher = 'C:\path\to\orrery-telemetry\scripts\windows\codex_launcher.py'
 | `--approval` | `never`、`on-request`、`untrusted` のいずれかで、既定値は `never` です。 |
 | `--ready-timeout` | recognized prompt を待つ秒数で、既定値は 90 秒です。 |
 
-launcher は専用の tmux server を起動し、client command を発行する前に server の PID、creation time、executable を記録します。
+launcher は専用の Herdr server を起動し、client command を発行する前に server の PID、creation time、executable を記録します。
 server が named pipe の準備前に終了すると、launcher は 2 つ目の server を作らずに失敗します。
 child が recognized prompt に到達しない場合、pane を private state に保存し、task を送信しません。
 Codex が `--cwd` を信頼するか確認した場合、対話型の PowerShell では、launcher を起動した画面に確認を表示します。
@@ -79,16 +78,21 @@ Codex が `--cwd` を信頼するか確認した場合、対話型の PowerShell
 launcher がディレクトリを自動で信頼することはありません。
 
 Dashboard など入力を受け付ける画面がない呼び出し元では、入力を待たずに `status=trust_required` を返します。
-返された state、socket、session を使って tmux へ接続し、**Yes, continue** を選択してから `resume` を実行します。
+別の PowerShell ウィンドウから記録済みの専用 Herdr server に接続し、**Yes, continue** を選びます。`Ctrl+B`、`Q` の順で切断して、記録済み state directory を使って `resume` を実行します。
 
 ```powershell
-tmux -S '<tmux_socket>' attach-session -t '<session>'
+$env:HERDR_CONFIG_PATH = '<herdr_config>'
+$env:HERDR_SOCKET_PATH = '<herdr_socket>'
+$env:XDG_CONFIG_HOME = Split-Path -Parent $env:HERDR_CONFIG_PATH
+$env:XDG_STATE_HOME = $env:XDG_CONFIG_HOME
+$env:XDG_CACHE_HOME = $env:XDG_CONFIG_HOME
+& '<herdr_bin>'
 
 $State = 'C:\path\to\private-launch-state\<state-directory-returned-by-launch>'
 & $Python -X utf8 $Launcher resume --state-directory $State
 ```
 
-launch result または stderr に示された `tmux_socket` と `session` の値をそのまま使います。
+launch result または stderr に示された `herdr_socket`、`herdr_config`、`herdr_bin` の値をそのまま使います。
 `-S` が socket の指定で、`-L` は使いません。
 
 ## Token と state の境界

@@ -2301,64 +2301,44 @@ def test_help_routes_enrollment_receipt_to_profile_start():
 
 @pytest.mark.parametrize("mode", ["interactive", "headless", "invalid", "dangling-link", "missing-helper"])
 def test_watcher_routes_persistent_delivery(tmp_path: Path, mode: str):
-    runtime, _wake_socket, signal_file = _delivery_fixture(tmp_path)
-    manifest = runtime / "persistent" / "PersistentBot.json"
-    if mode in {"interactive", "missing-helper"}:
-        payload = json.loads(manifest.read_text())
-        payload["interaction"] = "interactive"
-        del payload["bridge_contract"], payload["wake_socket"]
-        manifest.write_text(json.dumps(payload))
-    elif mode == "invalid":
-        manifest.write_text("{}")
-    elif mode == "dangling-link":
-        manifest.unlink()
-        manifest.symlink_to(tmp_path / "missing.json")
+    from _herdr_fixture import wait_until
+    from test_mail_watcher_stale_signals import installed_watcher
 
-    source = (ROOT / "hooks" / "watch_agent_mail_signals.sh").read_text(encoding="utf-8")
-    worker = source[source.index("deliver_worker() {") : source.index("process_existing_signals() {")]
-    script = worker + r'''
-set -euo pipefail
-STATE_DIR=$1
-PERSISTENT_DELIVER=$2
-TMUX_TIMEOUT=5
-HEADLESS_REPLY_TIMEOUT=1
-run_to() { shift; "$@"; }
-sleep() { :; }
-log() { :; }
-state_mark_result() { printf '%s %s\n' "$3" "$4"; }
-release_delivery_lease() { :; }
-tmux() {
-    touch "$STATE_DIR/tmux-called"
-    case "$1" in
-        list-sessions) echo PersistentBot ;;
-        capture-pane) echo Claude ;;
-        display-message)
-            [[ "$*" == 'display-message -p -t =PersistentBot #{pane_id}' ]] || return 98
-            printf '%%1\n'
-            ;;
-        submit-input)
-            [[ "$2" == '%1' && -s "$3" ]] || return 98
-            printf 'submit %s %s\n' "$2" "$(cat "$3")"
-            ;;
-        show-environment) : ;;
-        *) return 98 ;;
-    esac
-}
-deliver_worker "$3" PersistentBot 12 Sender subject high 1
-'''
-    helper = tmp_path / "missing-helper" if mode == "missing-helper" else DELIVER
-    result = subprocess.run(
-        ["/bin/bash", "-c", script, "fixture", str(runtime), str(helper), str(signal_file)],
-        capture_output=True, text=True, timeout=10,
-    )
-    assert result.returncode == 0, result.stderr
-    if mode == "interactive":
-        assert result.stdout.splitlines() == [
-            "submit %1 ORRERY Mail notification: message from Sender [high]: subject. Please call fetch_inbox to read it.",
-            "success watcher",
-        ]
-        assert not signal_file.exists()
-    else:
-        assert result.stdout.splitlines() == ["headless_reply_failed persistent-headless"]
-        assert not (runtime / "tmux-called").exists()
-        assert signal_file.exists()
+    with installed_watcher(tmp_path / "home") as watcher:
+        runtime, _, _ = _delivery_fixture(watcher.runtime.parent)
+        manifest = runtime / "persistent" / "PersistentBot.json"
+        if mode in {"interactive", "missing-helper"}:
+            payload = json.loads(manifest.read_text())
+            payload["interaction"] = "interactive"
+            del payload["bridge_contract"], payload["wake_socket"]
+            manifest.write_text(json.dumps(payload))
+        elif mode == "invalid":
+            manifest.write_text("{}")
+        elif mode == "dangling-link":
+            manifest.unlink()
+            manifest.symlink_to(tmp_path / "missing.json")
+
+        editor = Path(__file__).with_name("_herdr_prompt_editor.py")
+        submitted = tmp_path / "terminal-submissions.jsonl"
+        pane = watcher.launch("PersistentBot", editor, str(submitted))
+        wait_until(lambda: "❯" in watcher.client.read(pane))
+        signal_file = watcher.signal("PersistentBot", 12)
+        signal_file.write_text(json.dumps({"message": {
+            "id": 12, "from": "Sender", "subject": "subject", "importance": "high",
+        }}))
+        helper = tmp_path / "missing-helper" if mode == "missing-helper" else DELIVER
+        watcher.env.update(AGENTSTACK_PERSISTENT_DELIVER=str(helper), AGENTSTACK_HEADLESS_REPLY_TIMEOUT="1")
+        result = watcher.run()
+        state = watcher.state()["PersistentBot:12"]
+        if mode == "interactive":
+            assert state["last_result"] == "success", result.stdout + result.stderr
+            assert state["source"] == "watcher"
+            assert json.loads(submitted.read_text()) == (
+                "ORRERY Mail notification: message from Sender [high]: subject. Please call fetch_inbox to read it."
+            )
+            assert not signal_file.exists()
+        else:
+            assert state["last_result"] == "headless_reply_failed", result.stdout + result.stderr
+            assert state["source"] == "persistent-headless"
+            assert not submitted.exists()
+            assert signal_file.exists()

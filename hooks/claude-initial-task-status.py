@@ -307,7 +307,7 @@ def _quote(text: str) -> str:
 def notice(kind: str, child: str, parent: str, wait: int, text: str) -> tuple[str, str]:
     """(subject, body) of a launcher notice. Never presented as the child's words."""
     first = f"この Mail は {child} 本人ではなく、ORRERY の launcher（spawn_child.sh）が自動で送りました。\n\n"
-    look = f"tmux session `{child}` を開いて様子を見るか、タスクを渡し直してください。\n"
+    look = f"Herdr ターミナル `{child}` を開いて様子を見るか、タスクを渡し直してください。\n"
     notices = {
         "declined": (
             f"[launcher] {child} がタスクを始めていません",
@@ -394,12 +394,20 @@ def send_notice(kind: str, child: str, parent: str, wait: int, text: str) -> str
     return ""
 
 
+def _terminal_cli(*args):
+    root = Path(__file__).resolve().parents[1]
+    library = root / "bin/lib/agentstack-launch.sh"
+    script = '. "$1"; shift; "$@"'
+    return subprocess.run(["/bin/bash", "-c", script, "_", str(library), *args],
+                          capture_output=True, text=True, timeout=10)
+
+
 def _session_alive(child: str) -> bool:
     try:
-        return subprocess.run(["tmux", "has-session", "-t", f"={child}"],
-                              capture_output=True, timeout=10).returncode == 0
+        # Only a confirmed missing binding proves the terminal disappeared.
+        return _terminal_cli("ags_child_terminal_exists", child).returncode != 1
     except (OSError, subprocess.SubprocessError):
-        return True  # cannot tell: keep watching until the time limit
+        return True
 
 
 @cache
@@ -411,8 +419,7 @@ def _terminal_state():
 
 def _chrome_question_open(child: str) -> bool | None:
     try:
-        result = subprocess.run(["tmux", "capture-pane", "-p", "-t", f"={child}:"],
-                                capture_output=True, text=True, timeout=10)
+        result = _terminal_cli("ags_bound_terminal", "read", child, "--source", "visible")
         if result.returncode or not result.stdout.strip():
             return None
         terminal = _terminal_state()
@@ -426,7 +433,7 @@ def watch(child: str, parent: str, prompt_head: str, launched: float | None = No
     poll = float(os.environ.get("CHILD_START_POLL_SECONDS") or 5)
     limit = float(os.environ.get("CHILD_START_WATCH_MAX_SECONDS") or 6 * 3600)
     projects = _projects_dir("")
-    # When the launcher started the child (just before tmux, or the paste into
+    # When the launcher started the child (just before terminal launch, or the paste into
     # a warm session), not when this watcher started: that is after the ready
     # wait and registration, and a quick child may have answered by then.
     started_at = launched if launched else time.time()

@@ -1,7 +1,7 @@
 #!/bin/bash
 # resolve-agent-name.sh
 # Resolve the current ORRERY Mail identity for hook scripts.
-# Priority: AGENT_NAME env -> TMUX_PANE metadata -> that pane's tmux session -> empty.
+# Priority: AGENT_NAME env -> verified Herdr terminal -> registered conversation.
 #
 # Usage: source this script, then read RESOLVED_AGENT and RESOLVED_AGENT_SRC.
 
@@ -25,7 +25,7 @@ fi
 
 # One definition, shared with the guards. Keeping a private copy here meant the
 # same value could be "not an identity" to one caller and a claim to another --
-# which is how placeholder pane metadata came to contradict a real tmux session
+# which is how placeholder pane metadata came to contradict a live Herdr binding
 # and refuse a session whose identity was never in doubt.
 AGENTSTACK_POLICY_FOR_RESOLVER="${AGENTSTACK_HOOKS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}/session-identity-policy.sh"
 if [ -f "$AGENTSTACK_POLICY_FOR_RESOLVER" ] && ! command -v agentstack_is_placeholder_name >/dev/null 2>&1; then
@@ -49,7 +49,7 @@ is_agent_name_placeholder() {
 #
 # A placeholder is remembered as the reason nothing was found, but it does not
 # end the search: returning here meant "pending-1234" left in the environment
-# could hide a live tmux identity or a session that had registered perfectly
+# could hide a live Herdr identity or a session that had registered perfectly
 # well, making a known agent unresolvable.
 if [ -n "${AGENT_NAME:-}" ]; then
     if is_agent_name_placeholder "$AGENT_NAME"; then
@@ -61,46 +61,22 @@ if [ -n "${AGENT_NAME:-}" ]; then
     fi
 fi
 
-# 2. Resolve the exact targeted pane session. Pane metadata is corroboration,
-# never authority by itself because stale files survive pane/session reuse.
-if [ -n "${TMUX_PANE:-}" ]; then
-    PANE_NAME_HELPER="${_ags_client%/bin/lib/runtime_client.py}/hooks/pane-name.py"
-    PANE_RECORD="$("${AGENTSTACK_PYTHON:-python3}" "$PANE_NAME_HELPER" read "$RUNTIME_DIR" "$TMUX_PANE")" || {
+# Only the verified owner of this Herdr terminal can supply a live claim.
+if [ -n "${HERDR_PANE_ID:-}" ]; then
+    _ags_herdr_rc=0
+    PANE_AGENT="$(agentstack_herdr_current_name)" || _ags_herdr_rc=$?
+    if [ "$_ags_herdr_rc" -gt 1 ]; then
         RESOLVED_AGENT_SRC="identity-conflict"
-        return 0 2>/dev/null || exit 0
-    }
-    PANE_METADATA="${PANE_RECORD#*|}"
-    # A placeholder in the metadata is not a competing identity; it is a
-    # pane that had not been named when the file was written.
-    if is_agent_name_placeholder "$PANE_METADATA"; then
-        PANE_METADATA=""
-    fi
-    PANE_SESSION=$(tmux display-message -t "$TMUX_PANE" -p '#S' 2>/dev/null)
-    if is_agent_name_placeholder "$PANE_SESSION"; then
-        PANE_SESSION=""
-    fi
-    if [ -n "$PANE_SESSION" ] && [ -n "$PANE_METADATA" ] \
-        && [ "$PANE_SESSION" != "$PANE_METADATA" ]; then
-        RESOLVED_AGENT_SRC="identity-conflict"
-        # Named on stderr so the caller can report which claim collided without
-        # threading a second value back through a command substitution.
-        echo "identity conflict: pane metadata ($PANE_METADATA) does not match the exact tmux session ($PANE_SESSION)." >&2
-    elif [ -n "$PANE_SESSION" ]; then
-        RESOLVED_AGENT="$PANE_SESSION"
-        if [ -n "$PANE_METADATA" ]; then
-            RESOLVED_AGENT_SRC="metafile+tmux-session"
-        else
-            RESOLVED_AGENT_SRC="tmux-session"
-        fi
-    elif [ -n "$PANE_METADATA" ]; then
-        RESOLVED_AGENT_SRC="unconfirmed-metafile"
+    elif ! is_agent_name_placeholder "$PANE_AGENT"; then
+        RESOLVED_AGENT="$PANE_AGENT"
+        RESOLVED_AGENT_SRC="herdr"
     fi
 fi
 
 # 3. A session that registered without a launcher still has an identity: the
 # PostToolUse hook on register_agent wrote it into the session index. Clients
 # that start Claude Code directly (an IDE panel, the desktop app) never get
-# AGENT_NAME and are not inside tmux, so without this they look anonymous even
+# AGENT_NAME and are not running inside Herdr, so without this they look anonymous even
 # after registering, and the reservation guard has nothing to check against.
 #
 # Two rules keep this from becoming a way to borrow someone else's name:
@@ -203,5 +179,5 @@ INDEXPY
     esac
 fi
 
-# 4. With no TMUX_PANE, never query an untargeted ambient tmux session.
+# Never resolve identity through ambient focus or a terminal's display label.
 # Empty means unresolved. Each caller applies its own safety boundary.

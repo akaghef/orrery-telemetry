@@ -3,8 +3,7 @@
 # Decide explicit global context before loading any legacy environment/state.
 _ags_global_loader="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin/lib" && pwd)/global-client-loader.sh"
 . "$_ags_global_loader"
-_ags_legacy_consumer="$(dirname "$_ags_global_loader")/legacy-tmux-consumer.sh"
-if [[ -f "$_ags_legacy_consumer" ]]; then . "$_ags_legacy_consumer"; fi || exit 2
+. "$(dirname "$_ags_global_loader")/agentstack-launch.sh" || exit 2
 if declare -F ags_client_entry >/dev/null; then
   if ags_client_entry end-session "$@"; then exit 0; else _ags_global_rc=$?; fi
   if [[ "$_ags_global_rc" != 125 ]]; then
@@ -212,27 +211,26 @@ conn.close()
 # Is this identity still live in another session? Only the retire-only exit of
 # a resumed top-level Claude asks: exiting one copy must not release the
 # reservations of, or retire, a copy still in use (#143 review). Evidence is a
-# live tmux pane other than ours whose pane metadata names the agent, or a
-# SessionStart lease whose provider PID is still running (ours has exited).
-# When tmux cannot be read, the answer is unknown: keep the identity.
+# live Herdr binding outside this runner or a live SessionStart lease. An
+# unavailable observation cannot authorize releasing someone else's Mail.
 identity_live_elsewhere() {
-    local name="$1" panes pane record lease pid
-    if panes="$(tmux list-panes -a -F '#{pane_id}' 2>/dev/null)"; then
-        while IFS= read -r pane; do
-            [[ -n "$pane" && "$pane" != "${TMUX_PANE:-}" ]] || continue
-            record="$("${AGENTSTACK_PYTHON:-python3}" "${PROJECT_CONTEXT_LIB%/*}/pane-name.py" \
-                read "$RUNTIME_DIR" "$pane")" || return 0
-            if [[ "${record#*|}" == "$name" ]]; then
-                return 0
-            fi
-        done <<< "$panes"
-    else
-        return 0
-    fi
+    local name="$1" lease pid rc=0 current_rc=0 current
+    ags_child_terminal_exists "$name" || rc=$?
+    case "$rc" in
+      0)
+        current="$(ags_current_agent_name)" || current_rc=$?
+        if [[ "$current_rc" != 0 || "$current" != "$name" ]]; then
+            return 0
+        fi
+        ;;
+      1) ;;
+      *) return 0 ;;
+    esac
     # A lease written before this machine booted names a PID that may now be
     # another process; child_resume.py ignores those (162nd seminar: after a
     # forced shutdown, stale leases made identities look alive).
-    local helper="${AGENTSTACK_CHILD_RESUME_HELPER:-$HOOKS_DIR/child_resume.py}" rc=2
+    local helper="${AGENTSTACK_CHILD_RESUME_HELPER:-$HOOKS_DIR/child_resume.py}"
+    rc=2
     if [[ -f "$helper" ]]; then
         "${AGENTSTACK_PYTHON:-$(agentstack_installed_env_value AGENTSTACK_PYTHON 2>/dev/null || true)}" "$helper" live-lease --runtime-dir "$RUNTIME_DIR" \
             --agent-name "$name" >/dev/null 2>&1 && rc=0 || rc=$?

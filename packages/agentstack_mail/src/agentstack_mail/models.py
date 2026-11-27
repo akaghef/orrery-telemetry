@@ -233,7 +233,7 @@ class AgentLink(SQLModel, table=True):
 
 
 class WindowIdentity(SQLModel, table=True):
-    """Persistent window-based agent identity tied to a tmux/terminal window.
+    """Persistent window-based agent identity tied to a managed terminal.
 
     Agents that share the same window_uuid within a project share a persistent
     identity that survives session restarts, eliminating per-session registration

@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Deliver one legacy ORRERY Mail notification to the exact registered editor."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+
+
+BIN = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN / 'lib'))
+
+from herdr_agent_bindings import BindingError, configured_runtime_dir
+from herdr_runtime import HerdrError
+from legacy_herdr_targets import LegacyTargets
+from mail_notice_handoff import NotificationHandoff
+from pane_submission import HerdrEditor, submit_terminal
+
+
+def _ready(identity, name):
+    if identity is None:
+        return True
+    command = [sys.executable, str(BIN.parent / 'hooks' / 'gemini_interactive.py'),
+               'wake-ready', name, identity]
+    return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          timeout=2, check=False).returncode == 0
+
+
+def _reason(reason, code):
+    print(reason, file=sys.stderr)
+    return code
+
+
+def deliver(targets, name, text, notice, *, editor_factory=HerdrEditor):
+    if not notice.current():
+        return _reason('signal_changed', 3)
+    try:
+        pinned = targets.lookup(name)
+        if pinned is None:
+            if targets.proven_absent(name):
+                return _reason('session_not_found', 5)
+            return _reason('pane_changed', 3)
+    except (HerdrError, BindingError, OSError):
+        return _reason('session_lookup_failed', 8)
+    if pinned.mail_disabled:
+        return 6
+    wake_identity = pinned.gemini_wake_identity
+    if not _ready(wake_identity, name):
+        return _reason('gemini_not_ready', 7)
+
+    def admit():
+        return notice.current() and targets.same_owner(pinned) and _ready(wake_identity, name)
+
+    def claim(*, resuming):
+        return notice.claim(resuming=resuming, target_identity=pinned.identity)
+
+    editor = editor_factory(targets.client, pinned.target, admit=admit)
+    result = submit_terminal(editor, admit, text, on_wait=lambda reason: print(reason, file=sys.stderr),
+                             claim_handoff=claim)
+    return {'accepted': 0, 'refused': 3, 'unknown': 4}[result]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('name')
+    parser.add_argument('input', type=Path)
+    parser.add_argument('--notice', required=True, nargs=3, metavar=('SIGNAL', 'IDENTITY', 'KEY'))
+    args = parser.parse_args()
+    try:
+        with args.input.open(encoding='utf-8') as stream:
+            text = stream.read(262145)
+        if not text.strip() or len(text.encode('utf-8')) > 262144:
+            return _reason('input_file_unavailable', 2)
+        runtime = configured_runtime_dir()
+        notice = NotificationHandoff(*args.notice, runtime=runtime)
+        return deliver(LegacyTargets(runtime=runtime), args.name, text, notice)
+    except (HerdrError, BindingError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        # Do not print terminal contents, Mail text, subprocess arguments or credentials.
+        return _reason('terminal_unavailable', 2)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

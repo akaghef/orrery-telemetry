@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -32,6 +33,12 @@ def _write_command(directory: pathlib.Path, name: str, body: str) -> pathlib.Pat
     command.write_text(body, encoding="utf-8")
     command.chmod(0o755)
     return command
+
+
+def _link_herdr(directory: pathlib.Path) -> None:
+    executable = shutil.which("herdr")
+    assert executable, "the real Herdr runtime is required for installer tests"
+    (directory / "herdr").symlink_to(executable)
 
 
 def _minimal_path(tmp_path: pathlib.Path, *, os_name: str) -> pathlib.Path:
@@ -88,7 +95,7 @@ def test_preflight_aggregates_commands_os_and_install_target(tmp_path):
 
     assert result.returncode != 0
     assert "preflight failed with 3 problem(s)" in result.stderr
-    assert "Missing required tools: curl git tmux" in result.stderr
+    assert "Missing required tools: curl git herdr" in result.stderr
     assert "operating system 'FreeBSD' is unsupported" in result.stderr
     assert "exists but is not a directory" in result.stderr
     assert "Tier1 will show" not in result.stdout
@@ -97,7 +104,7 @@ def test_preflight_aggregates_commands_os_and_install_target(tmp_path):
 def test_preflight_reports_incompatible_python_with_install_hint(tmp_path):
     fake_bin = _minimal_path(tmp_path, os_name="Linux")
     _write_command(fake_bin, "git", "#!/bin/sh\nexit 0\n")
-    _write_command(fake_bin, "tmux", "#!/bin/sh\nexit 0\n")
+    _link_herdr(fake_bin)
     _write_command(fake_bin, "curl", "#!/bin/sh\nexit 0\n")
     _write_command(fake_bin, "xz", "#!/bin/sh\nexit 0\n")
     old_python = _write_command(
@@ -134,7 +141,7 @@ def test_preflight_os_escape_hatch_is_individual(tmp_path):
     assert result.returncode != 0
     assert "OS check skipped by AGENTSTACK_PREFLIGHT_SKIP_OS=1" in result.stdout
     assert "unsupported" not in result.stderr
-    assert "Missing required tools: curl git tmux" in result.stderr
+    assert "Missing required tools: curl git herdr" in result.stderr
 
 
 class _OccupiedPort(http.server.BaseHTTPRequestHandler):
@@ -153,7 +160,7 @@ def test_preflight_marks_occupied_port_as_existing_install_update(tmp_path):
     try:
         fake_bin = _minimal_path(tmp_path, os_name="Linux")
         _write_command(fake_bin, "git", "#!/bin/sh\nexit 0\n")
-        _write_command(fake_bin, "tmux", "#!/bin/sh\nexit 0\n")
+        _link_herdr(fake_bin)
         env = _base_env(tmp_path, fake_bin)
         env["PATH"] = f"{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"
         install_dir = pathlib.Path(env["AGENTSTACK_HOME"])
@@ -225,8 +232,9 @@ def _python_with_broken_loopback(
 
 def _env_with_working_deps(tmp_path: pathlib.Path) -> dict[str, str]:
     fake_bin = _minimal_path(tmp_path, os_name="Linux")
-    for name in ("curl", "git", "tmux"):
+    for name in ("curl", "git"):
         _write_command(fake_bin, name, "#!/bin/sh\nexit 0\n")
+    _link_herdr(fake_bin)
     return _base_env(tmp_path, fake_bin)
 
 
@@ -237,6 +245,27 @@ def test_preflight_reports_free_port_as_available(tmp_path):
 
     port = env["AGENTSTACK_MCP_URL"].rsplit(":", 1)[1].split("/", 1)[0]
     assert f"preflight: ORRERY Mail port {port} is available" in result.stdout
+
+
+def test_preflight_rejects_executable_without_the_herdr_api(tmp_path):
+    env = _env_with_working_deps(tmp_path)
+    fake_bin = pathlib.Path(env["PATH"])
+    (fake_bin / "herdr").unlink()
+    _write_command(fake_bin, "herdr", "#!/bin/sh\nprintf '%s\\n' 'herdr 99.0.0'\n")
+    result = _run(env, "--dry-run")
+    assert result.returncode != 0
+    assert "Herdr at " in result.stderr
+    assert "could not read the socket API schema" in result.stderr
+    assert not pathlib.Path(env["AGENTSTACK_HOME"]).exists()
+
+
+def test_preflight_rejects_relative_herdr_socket(tmp_path):
+    env = _env_with_working_deps(tmp_path)
+    env["AGENTSTACK_HERDR_SOCKET"] = "relative.sock"
+    result = _run(env, "--dry-run")
+    assert result.returncode != 0
+    assert "Invalid AGENTSTACK_HERDR_SOCKET (HERDR_SOCKET_UNSAFE)" in result.stderr
+    assert not pathlib.Path(env["AGENTSTACK_HOME"]).exists()
 
 
 def test_preflight_refuses_to_call_an_unprobeable_port_available(tmp_path):
@@ -300,7 +329,7 @@ def _env_for_a_complete_dry_run(tmp_path: pathlib.Path) -> dict[str, str]:
     env = _env_with_working_deps(tmp_path)
     fake_bin = pathlib.Path(env["PATH"])
     _write_command(fake_bin, "uv", "#!/bin/sh\nexit 0\n")
-    # The fixture stays ahead of everything, so uname/git/tmux/uv keep answering
+    # The fixture stays ahead of everything, so uname/git/herdr/uv keep answering
     # from tmp_path. The standard directories only supply the ordinary tools the
     # run reaches after preflight (find, bash, …), not the developer's PATH.
     env["PATH"] = os.pathsep.join(

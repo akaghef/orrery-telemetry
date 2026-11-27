@@ -71,6 +71,10 @@ PREREGISTER="$AGENTSTACK_HOME/bin/agentstack-preregister-child"
 installed() { bash "$AGENTSTACK_HOME/hooks/project-context.sh" installed-env-value "$1" "$AGENTSTACK_HOME/env.sh"; }
 PROJECT_KEY="${AGENTSTACK_PROJECT_KEY:-$(installed AGENTSTACK_PROJECT_KEY)}"
 MCP_URL="${AGENTSTACK_MCP_URL:-$(installed AGENTSTACK_MCP_URL)}"
+PYTHON_BIN="${AGENTSTACK_PYTHON:-$(installed AGENTSTACK_PYTHON)}"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
+export AGENTSTACK_HOME
+export AGENTSTACK_HERDR_SOCKET="${AGENTSTACK_HERDR_SOCKET:-$(installed AGENTSTACK_HERDR_SOCKET)}"
 [[ -n "$PROJECT_KEY" && -d "$PROJECT_KEY" ]] || die "no project directory (AGENTSTACK_PROJECT_KEY)"
 MCP_URL="${MCP_URL:-http://127.0.0.1:18765/mcp}"
 
@@ -100,17 +104,32 @@ fi
 CHILDREN=()  # "name|model|place|token_file"
 
 retire_child() {
-    local name="$1" token_file="$2" i
-    if tmux has-session -t "=$name" 2>/dev/null; then
-        tmux send-keys -t "$name" C-u 2>/dev/null || true
-        tmux send-keys -t "$name" "/exit" 2>/dev/null || true
-        sleep 1
-        tmux send-keys -t "$name" C-m 2>/dev/null || true
-        for i in $(seq 1 20); do tmux has-session -t "=$name" 2>/dev/null || break; sleep 1; done
-        tmux kill-session -t "=$name" 2>/dev/null || true
+    local name="$1" token_file="$2"
+    if ! "$PYTHON_BIN" - "$HOOKS_DIR/../bin/lib" "$name" "$PROJECT_KEY" <<'PY'
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+from legacy_herdr_targets import LegacyTargets
+
+name, project = sys.argv[2:]
+targets = LegacyTargets()
+terminal = targets.lookup(name)
+if terminal is not None:
+    if terminal.binding['project_key'] != project or not targets.still_current(terminal):
+        raise SystemExit('canary: refusing to close an unverified terminal')
+    targets.client.close(terminal.target)
+    deadline = time.monotonic() + 5
+    while not targets.proven_absent(name) and time.monotonic() < deadline:
+        time.sleep(0.1)
+if not targets.proven_absent(name):
+    raise SystemExit('canary: could not verify child termination')
+PY
+    then
+        return 1
     fi
     [[ -s "$token_file" ]] || return 0
-    python3 - "$token_file" "$name" "$PROJECT_KEY" "$MCP_URL" <<'PY' || echo "canary: could not retire $name" >&2
+    "$PYTHON_BIN" - "$token_file" "$name" "$PROJECT_KEY" "$MCP_URL" <<'PY'
 import json, sys, urllib.request
 token_file, name, project_key, url = sys.argv[1:5]
 token = open(token_file, encoding="utf-8").read().strip()
@@ -126,11 +145,18 @@ PY
 }
 
 cleanup() {
-    local entry name token_file
+    local entry name token_file failures=0
     for entry in "${CHILDREN[@]+"${CHILDREN[@]}"}"; do
         IFS='|' read -r name _ _ token_file _ <<< "$entry"
-        retire_child "$name" "$token_file"
+        if ! retire_child "$name" "$token_file"; then
+            echo "canary: could not confirm cleanup for $name" >&2
+            failures=$((failures + 1))
+        fi
     done
+    if [[ "$failures" -ne 0 ]]; then
+        echo "canary: retained private recovery material at $WORK" >&2
+        return 1
+    fi
     rm -rf "$WORK"
 }
 trap cleanup EXIT

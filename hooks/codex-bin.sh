@@ -291,7 +291,7 @@ codex_launch_path() {
     printf '%s\n' "$launch_path"
 }
 
-# Embed this one function in both tmux launch snippets and the probe shell.
+# Embed this one function in both terminal launch snippets and the probe shell.
 # No second PATH formula or dependency on an inherited shell function.
 codex_launch_path_setup() {
     declare -f codex_launch_path
@@ -349,7 +349,7 @@ codex_find_bin() {
 }
 
 
-# Read-only entrypoint: no registration, mailbox, tmux or application launch.
+# Read-only entrypoint: no registration, mailbox, terminal or application launch.
 # NUL framing keeps paths and version output separate without shell evaluation.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     [[ "${1:-}" == policy ]] || { echo "usage: codex-bin.sh policy" >&2; exit 2; }

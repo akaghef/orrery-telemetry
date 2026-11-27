@@ -13,7 +13,7 @@ launch under the same name cannot change what an earlier conversation resumes
 with. The lifecycle is:
 
 1. spawn_child.sh writes ``<agent>.claude-launch.pending-<launch_id>.json``
-   before starting tmux and passes ``AGENTSTACK_CLAUDE_LAUNCH_ID`` to the
+   before starting Herdr and passes ``AGENTSTACK_CLAUDE_LAUNCH_ID`` to the
    child. Nothing that already exists is modified; a failed launch only leaves
    a pending record that no session will ever claim.
 2. The child's first SessionStart (session-start-reminder.sh) finds the

@@ -1,9 +1,4 @@
-"""Thin adapter around the dashboard's existing tmux implementation.
-
-The legacy functions remain in ``dashboard.server``. Keeping all calls behind
-injection points lets the provider contract be tested without tmux and avoids
-changing existing dashboard behaviour during the first extraction step.
-"""
+"""Expose ORRERY-managed Herdr terminals through RuntimeProvider."""
 
 from __future__ import annotations
 
@@ -16,10 +11,10 @@ StateLoader = Callable[[], Mapping[str, Mapping[str, Any]]]
 ActionHandler = Callable[[str], Mapping[str, Any]]
 
 
-class TmuxRuntimeProvider(RuntimeProvider):
-    """Expose legacy tmux state and actions through ``RuntimeProvider``."""
+class HerdrRuntimeProvider(RuntimeProvider):
+    """Expose legacy Herdr state and actions through ``RuntimeProvider``."""
 
-    provider_name = "tmux"
+    provider_name = "herdr"
     capabilities = frozenset({"open", "wake", "kill"})
 
     def __init__(
@@ -30,7 +25,7 @@ class TmuxRuntimeProvider(RuntimeProvider):
         if state_loader is None or action_handlers is None:
             from dashboard import server
 
-            state_loader = state_loader or server.tmux_state
+            state_loader = state_loader or server.terminal_sessions
             action_handlers = action_handlers or {
                 "open": server.do_jump,
                 "wake": server.do_resume,
@@ -65,7 +60,7 @@ class TmuxRuntimeProvider(RuntimeProvider):
                 ok=False,
                 external_id=external_id,
                 action=action,
-                error=f"unsupported tmux action: {action}",
+                error=f"unsupported Herdr action: {action}",
             )
         try:
             raw = dict(handler(external_id))

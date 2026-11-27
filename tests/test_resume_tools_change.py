@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import threading
 import urllib.error
 import urllib.request
@@ -254,15 +255,14 @@ def test_permission_codex_resume_creates_a_session_before_trying_to_open_it(stop
     monkeypatch.setattr(server, "_codex_resume_child_home", lambda *a: (str(runtime), "orrery-only", False))
     monkeypatch.setattr(server, "_rebuild_codex_child_home", lambda *a: None)
     monkeypatch.setattr(server, "_codex_child_launch_flags", lambda *a, **k: "")
-    monkeypatch.setattr(server, "_open_terminal_tmux", lambda *a, **k: pytest.fail("must not attach to a replacement"))
+    monkeypatch.setattr(server, "_open_terminal", lambda *a, **k: pytest.fail("must not attach to a replacement"))
 
-    def duplicate(args, *, title, open_terminal):
-        assert args[:8] == ["tmux", "new-session", "-d", "-P", "-F",
-                            "#{session_id}|#{session_created}|#{pid}", "-s", NAME]
-        assert open_terminal is False
+    def duplicate(cwd, args, environment, *, title, open_terminal, include_identity, **options):
+        assert title == NAME and open_terminal is False and include_identity
+        assert "codex resume" in args[-1]
         return {"ok": False, "error": "duplicate session"}
 
-    monkeypatch.setattr(server, "_launch_resume_tmux", duplicate)
+    monkeypatch.setattr(server, "_launch_terminal_resume", duplicate)
     result = server.do_resume(NAME, expected_history_session_id=SID, open_terminal=True)
     assert not result["ok"] and "duplicate session" in result["error"]
 
@@ -685,19 +685,20 @@ def test_finish_crash_retries_durable_decision(stopped, monkeypatch, commit, poi
 
 
 @pytest.mark.parametrize("failure", ["permission", "timeout", "absent", "finished"])
-def test_tmux_probe_unknown_refuses_before_staging(stopped, monkeypatch, failure):
+def test_herdr_probe_unknown_refuses_before_staging(stopped, monkeypatch, failure):
     runtime, record, _, _ = stopped
     original = record.read_bytes()
-    monkeypatch.setattr(server, "_child_session_live", REAL_LIVE_PROBE)
     monkeypatch.setattr(child_resume, "live_lease", lambda *a, **k: False)
-    def run(*args, **kwargs):
-        if failure == "timeout":
-            raise subprocess.TimeoutExpired("tmux", 2)
-        return subprocess.CompletedProcess(args[0], 0 if failure == "finished" else 1,
-            stdout="", stderr="can't find session" if failure == "absent" else "Permission denied")
-    monkeypatch.setattr(server.subprocess, "run", run)
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, runtime.parent, server, run)
+
+    def observe(name):
+        if failure in {"permission", "timeout"}:
+            raise RuntimeError("Herdr observation unavailable")
+        return "live" if failure == "finished" else "absent"
+
+    def live(name, boot):
+        return child_resume.child_session_live(runtime, name, boot=boot, observe=observe)
+
+    monkeypatch.setattr(server, "_child_session_live", live)
     monkeypatch.setattr(server, "_has_session", lambda name: failure == "finished")
     monkeypatch.setattr(server, "lookup_agent", lambda name: {"category": "finished"})
     monkeypatch.setattr(server, "do_resume", lambda *a, **k: {"ok": True, "action": "resumed"})
@@ -707,9 +708,6 @@ def test_tmux_probe_unknown_refuses_before_staging(stopped, monkeypatch, failure
         assert "Cannot confirm" in result["error"]
         assert record.read_bytes() == original
         assert not child_resume._tools_journal(record.parent / f"{NAME}.json").exists()
-
-
-REAL_LIVE_PROBE = server._child_session_live
 
 
 def test_accepted_launch_cleanup_error_is_pending_success(stopped, monkeypatch):
@@ -771,8 +769,6 @@ def test_preflight_and_exit_verify_same_active_standalone(stopped, monkeypatch, 
     configure_fixture_browser(provider)
     state_file = runtime / "child-agents" / f"{NAME}.json"
     child_resume._atomic_json(state_file, {**state, "retired_at": None, "resume_expires_at": None})
-    live = {"session_id": "$17", "created": 25, "server_pid": "101"}
-    monkeypatch.setattr(server, "tmux_state", lambda: {NAME: live})
     monkeypatch.setattr(server, "_child_session_live", lambda *a: True)
     monkeypatch.setattr(server, "_card_codex_provenance", lambda *a: {"launch_origin": "child"})
     monkeypatch.setattr(server, "_codex_resume_child_home", lambda *a, **k: (str(runtime), "orrery-only", True))
@@ -781,39 +777,38 @@ def test_preflight_and_exit_verify_same_active_standalone(stopped, monkeypatch, 
     monkeypatch.setattr(server, "ABS_CLAUDE", sys.executable)
     monkeypatch.setattr(server, "HOOKS_DIR", str(ROOT / "hooks"))
     monkeypatch.setattr(server, "_claude_resume_proxy_runner", lambda: sys.executable)
-    monkeypatch.setattr(server, "_tmux_session_env", lambda *args: "old-launch-id")
+    monkeypatch.setattr(server, "_terminal_session_env", lambda *args: "old-launch-id")
     monkeypatch.setattr(server, "_mcp_tool_parameters", lambda tool: {"existing_agent_id"})
     monkeypatch.setattr(server, "_mcp_call", lambda *a, **k: pytest.fail("preflight must not change Mail"))
     monkeypatch.setattr(server, "do_resume", lambda *a, **k: pytest.fail("preflight must not launch"))
-    calls = []
     monkeypatch.setattr(server, "lookup_agent", lambda name, **kw: {
         "name": name, "category": "agent", "program": provider, "running": True, "attached": False})
     terminal = ExitTerminal(monkeypatch, server, NAME, editor=provider, created=25, pid=101)
-    monkeypatch.setattr(server, "_tmux_run", lambda args, **kw:
-        calls.append(args) or terminal.command(args, **kw))
+    terminal.state["codex_launch_id"] = "old-launch-id"
+    terminal.state["environment"]["AGENTSTACK_CODEX_LAUNCH_ID"] = "old-launch-id"
     permission = {"history_session_id": SID, **change}
     before = (state_file.read_bytes(), record.read_bytes())
     assert server.do_jump(NAME, check_only=True, permission=permission) == {"ok": True, "action": "validated"}
     assert (state_file.read_bytes(), record.read_bytes()) == before
-    assert calls == []
+    assert not terminal.probes
     stale = {"history_session_id": "11234567-1234-1234-1234-012345678901"}
     assert not server.do_jump(NAME, check_only=True, permission={**permission, **stale})["ok"]
     assert not server.do_exit(NAME, **stale)["ok"]
-    assert calls == []
+    assert not terminal.probes
     active_state = json.loads(state_file.read_text())
     child_resume._atomic_json(state_file, {**active_state, "agent_id": 999})
     assert not server.do_jump(NAME, check_only=True, permission=permission)["ok"]
     assert not server.do_exit(NAME, history_session_id=SID)["ok"]
-    assert calls == []
+    assert not terminal.probes
     child_resume._atomic_json(state_file, active_state)
     assert server.do_exit(NAME, history_session_id=SID)["ok"]
-    assert calls[0][:3] == ["display-message", "-t", "$17"]
-    assert terminal.mutations == [("paste", "/exit"), ("send-keys", "-t", "%41", "C-m")]
+    assert terminal.probes[0] == (NAME, terminal.target.terminal_id)
+    assert terminal.mutations == [("paste", "/exit"), ("key", "enter")]
     terminal.mutations.clear()
-    calls.clear()
+    terminal.probes.clear()
     terminal.created = 26
     assert not server.do_exit(NAME, history_session_id=SID)["ok"]
-    assert calls == [["display-message", "-t", "$17", "-p", "#{session_name}|#{session_created}|#{pid}|#{pane_id}"]]
+    assert terminal.probes == [(NAME, terminal.target.terminal_id)]
     assert not terminal.mutations
 
 
@@ -846,16 +841,14 @@ def test_guarded_exit_records_a_verified_live_claude_default(stopped, monkeypatc
     if provider != "claude":
         pytest.skip("Claude has a launch marker separate from its tools record")
     record.unlink()
-    live = {"session_id": "$41", "created": 17}
-    monkeypatch.setattr(server, "_tmux_session_env", lambda *a: "")
-    monkeypatch.setattr(server, "tmux_state", lambda: {NAME: live})
+    live = {"session_id": "term_41", "created": 17,
+            "environment": {"AGENTSTACK_CLAUDE_LAUNCH_ID": "missing-record"}}
+    monkeypatch.setattr(server, "_terminal_session_env", lambda *a: "")
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {NAME: live})
     monkeypatch.setattr(server, "_do_exit", lambda *args, **kwargs: {"ok": True})
-    monkeypatch.setattr(server, "_tmux_run", lambda args, **kwargs: subprocess.CompletedProcess(
-        args, 0, stdout="AGENTSTACK_CLAUDE_LAUNCH_ID=missing-record", stderr=""))
     assert not server.do_exit(NAME, history_session_id=SID)["ok"]
     assert not record.exists()
-    monkeypatch.setattr(server, "_tmux_run", lambda args, **kwargs: subprocess.CompletedProcess(
-        args, 0, stdout="-AGENTSTACK_CLAUDE_LAUNCH_ID", stderr=""))
+    live["environment"].clear()
     assert server.do_exit(NAME, history_session_id=SID)["ok"]
     saved = claude_chrome_policy.session_record(str(record.parent), NAME, SID)
     assert saved["base"] == "default" and saved["tools"] == {}
@@ -927,13 +920,13 @@ def test_expired_standalone_permissions_explain_the_block_on_read_and_write(stop
 
 def test_resident_permissions_block_cards_preflight_and_exit(stopped, monkeypatch):
     _runtime, _record, provider, _old = stopped
-    live = {"session_id": "$7", "created": 17, "pane_pid": 19}
+    live = {"session_id": "term_7", "created": 17, "pane_pid": 19}
     row = {"name": NAME, "program": provider, "category": "agent", "running": True}
     tree = ({19: "zsh", 21: "claude"}, {19: [21]})
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda *, fresh: tree)
     monkeypatch.setattr(server.agent_process, "argv", lambda pid: ["claude", "--channels", "fixture"] if pid == 21 else None)
     monkeypatch.setattr(server, "_child_session_live", lambda *_args: True)
-    monkeypatch.setattr(server, "tmux_state", lambda: {NAME: live})
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {NAME: live})
     monkeypatch.setattr(server, "_do_exit", lambda *a, **kw: pytest.fail("Resident must stay running"))
     if provider == "claude":
         reason = "Changing permissions would disconnect Claude Channels"
@@ -950,17 +943,21 @@ def test_resident_permissions_block_cards_preflight_and_exit(stopped, monkeypatc
 
 
 def test_permission_stopped_terminal_accepts_only_the_single_idle_shell(monkeypatch):
-    sessions = {NAME: {"session_id": "$41", "created": 17, "server_pid": 19}}
+    sessions = {NAME: {"session_id": "term_41", "created": 17, "identity_pid": 101,
+                       "process_start": "start", "cmd": "zsh"}}
+    target = SimpleNamespace(terminal_id="term_41", pid=101, process_start="start")
+    monkeypatch.setattr(server, "_terminal_target", lambda *args, **kwargs: target)
     monkeypatch.setattr(server, "lookup_agent", lambda *a, **kw: {"category": "finished", "running": False})
-    monkeypatch.setattr(server, "_tmux", lambda _: "101|zsh")
-    def ps(lines):
-        monkeypatch.setattr(server.subprocess, "run",
-            lambda args, **kwargs: subprocess.CompletedProcess(args, 0, stdout=lines))
-    ps("101 50 /bin/zsh\n")
-    assert server._permission_stopped_terminal(NAME, sessions) == "$41|17|19"
-    ps("101 50 /bin/zsh\n102 101 /usr/bin/sleep\n")
+
+    def ps(tree):
+        monkeypatch.setattr(server, "_process_tree_snapshot", lambda **kwargs: tree)
+
+    ps(({101: "zsh"}, {101: []}))
+    assert server._permission_stopped_terminal(NAME, sessions) == "term_41|17|101"
+    ps(({101: "zsh", 102: "sleep"}, {101: [102]}))
     assert server._permission_stopped_terminal(NAME, sessions) is None
-    monkeypatch.setattr(server, "_tmux", lambda _: "101|zsh\n314|zsh")
+    ps(({101: "zsh"}, {101: []}))
+    target.process_start = "different"
     assert server._permission_stopped_terminal(NAME, sessions) is None
 
 
@@ -972,22 +969,20 @@ def test_codex_permission_readiness_waits_for_own_binding_and_prompt(stopped, mo
     launch = {"launch_kind": "resume", "launch_origin": "child", "resume_session_id": SID, "expected_at": 30,
               **{key: state[key] for key in ("agent_id", "agent_name", "project_key", "program")}}
     child_resume._atomic_json(runtime / "7.json", launch)
-    times = iter([0, 0, 0, 0, 1, 1, 1])
-    monkeypatch.setattr(server.time, "monotonic", lambda: next(times))
     monkeypatch.setattr(server.time, "sleep", lambda _: None)
     screens = iter(["Use existing model", "› Ask Codex to do anything\n  gpt-5.5 high\n  ? for shortcuts"])
     calls = []
+    identity = "term_17|30|101"
+    monkeypatch.setattr(server, "_current_terminal_identity", lambda name: identity)
 
-    def tmux(args, **kwargs):
-        calls.append(args)
-        return subprocess.CompletedProcess(args, 0, next(screens) if args[0] == "capture-pane" else "", "")
+    def capture(name, *, terminal_id):
+        calls.append((name, terminal_id))
+        return next(screens)
 
-    monkeypatch.setattr(server, "_tmux_run", tmux)
-    assert server._await_codex_permission_resume(NAME, state, SID, "$17|30|101", timeout=2)
-    assert [args[0] for args in calls] == ["has-session", "capture-pane", "has-session", "capture-pane"]
-    assert all(args[-1] == "$17" for args in calls)
-    monkeypatch.setattr(server.time, "monotonic", lambda: 0)
-    assert not server._await_codex_permission_resume(NAME, state, SID, "$17|30|101", timeout=0)
+    monkeypatch.setattr(server, "_terminal_capture", capture)
+    assert server._await_codex_permission_resume(NAME, state, SID, identity, timeout=2)
+    assert calls == [(NAME, "term_17"), (NAME, "term_17")]
+    assert not server._await_codex_permission_resume(NAME, state, SID, identity, timeout=0)
 
 
 def test_unconfirmed_codex_resume_releases_only_the_new_session(stopped, monkeypatch):
@@ -996,21 +991,23 @@ def test_unconfirmed_codex_resume_releases_only_the_new_session(stopped, monkeyp
         pytest.skip("Codex has a separate readiness path")
     state_file = runtime / "child-agents" / f"{NAME}.json"
     child_resume._atomic_json(state_file, {**state, "resume_in_progress_at": "2026-11-24T00:00:00Z"})
-    monkeypatch.setattr(server, "_tmux", lambda args: f"{NAME}|$17|30|101")
+    identity = "term_17|30|101"
+    monkeypatch.setattr(server, "_current_terminal_identity", lambda name: identity)
     commands = []
-    monkeypatch.setattr(server, "_tmux_run", lambda args, **kw: commands.append(args))
+    monkeypatch.setattr(server.herdr_state, "client", lambda: SimpleNamespace(close_when_detached=commands.append))
+    monkeypatch.setattr(server, "_terminal_target", lambda name, herdr, *, terminal_id: terminal_id)
     restored = []
     monkeypatch.setattr(server, "_set_claude_mail_retired", lambda name, row, *, retired: restored.append(name))
-    result = server._unconfirmed_codex_permission_resume(NAME, state, "$17|30|101")
+    result = server._unconfirmed_codex_permission_resume(NAME, state, identity)
     assert result == {"ok": False, "error": "Could not confirm Codex resumed"}
-    assert commands == [["kill-session", "-t", "$17"]]
+    assert commands == ["term_17"]
     assert "resume_in_progress_at" not in json.loads(state_file.read_text())
     assert restored == [NAME]
 
-    monkeypatch.setattr(server, "_tmux", lambda args: f"{NAME}|$17|30|102")
+    monkeypatch.setattr(server, "_current_terminal_identity", lambda name: "term_17|30|102")
     monkeypatch.setattr(server, "_child_session_live", lambda *a: None)
     commands.clear()
-    result = server._unconfirmed_codex_permission_resume(NAME, state, "$17|30|101")
+    result = server._unconfirmed_codex_permission_resume(NAME, state, identity)
     assert result["resume_confirmation_pending"] is True
     assert commands == []
 
@@ -1036,8 +1033,5 @@ def test_http_forwards_history_sid_only_when_exit_is_guarded(monkeypatch):
         thread.join(timeout=5)
 
 
-def test_empty_tmux_server_can_confirm_stop(tmp_path):
-    def empty_tmux(args, **kwargs):
-        return subprocess.CompletedProcess(args, 1, "", "no sessions\n")
-
-    assert child_resume.child_session_live(tmp_path, NAME, boot=None, tmux_run=empty_tmux) is False
+def test_absent_herdr_binding_can_confirm_stop(tmp_path):
+    assert child_resume.child_session_live(tmp_path, NAME, boot=None, observe=lambda _: "absent") is False

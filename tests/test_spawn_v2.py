@@ -513,7 +513,7 @@ def test_codex_spawn_passes_model_effort_and_readback_name(monkeypatch, tmp_path
     monkeypatch.setattr(server, "_mcp_call", mcp)
     monkeypatch.setattr(server.time, "sleep", lambda _: None)
     monkeypatch.setattr(server.subprocess, "Popen", lambda args, **kwargs: (environments.append(kwargs["env"]), launched.append(args))[-1])
-    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(server, "_terminal_status", lambda name: "live")
     result = server.do_spawn({"parent": "Parent", "name": "Sunny-Curie", "task": "work", "dir": str(tmp_path), "provider": "codex", "model": model, "effort": "high", "async": asynchronous})
 
     assert result["ok"] is True
@@ -580,7 +580,7 @@ def test_auto_spawn_registers_an_explicit_hyphenated_name(monkeypatch, tmp_path)
     monkeypatch.setattr(server, "_mcp_call", mcp)
     monkeypatch.setattr(server.time, "sleep", lambda _: None)
     monkeypatch.setattr(server.subprocess, "Popen", lambda args, **kwargs: launched.append(args))
-    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(server, "_terminal_status", lambda name: "live")
 
     task = "work\r\n\n## Task summary\twith details"
     result = server.do_spawn({"parent": "Parent", "task": task, "dir": str(tmp_path)})
@@ -635,10 +635,7 @@ def test_standalone_spawn_skips_mail_injects_full_task_and_drops_parent_env(
     monkeypatch.setattr(server, "_spawn_name_status", lambda _: "available")
     monkeypatch.setattr(server, "_mcp_call", mcp)
     monkeypatch.setattr(server.subprocess, "Popen", popen)
-    monkeypatch.setattr(
-        server.subprocess, "run",
-        lambda *a, **k: type("R", (), {"returncode": 0})(),
-    )
+    monkeypatch.setattr(server, "_terminal_status", lambda name: "live")
     monkeypatch.setenv("PARENT_AGENT", "InheritedParent")
     task = "first line\n" + ("full standalone task " * 20)
 
@@ -873,7 +870,7 @@ def test_async_spawn_returns_pending_and_settles_in_the_background(monkeypatch, 
     monkeypatch.setattr(server, "_spawn_name_status", lambda _: "available")
     monkeypatch.setattr(server, "_mcp_call", mcp)
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **k: SlowProc())
-    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(server, "_terminal_status", lambda name: "live")
 
     started = _time.monotonic()
     result = server.do_spawn({"standalone": True, "name": "QuietCurie", "task": "work", "dir": str(tmp_path), "async": True})
@@ -888,7 +885,7 @@ def test_async_spawn_returns_pending_and_settles_in_the_background(monkeypatch, 
         _time.sleep(0.05)
     status = server.spawn_launch_status("QuietCurie")
     assert status["state"] == "ready", status
-    assert status["result"]["tmux_session"] == "QuietCurie"
+    assert status["result"]["terminal_session"] == "QuietCurie"
     assert server.spawn_launch_status("Nobody")["ok"] is False
 
 
@@ -908,7 +905,7 @@ def test_sync_spawn_is_unchanged_without_the_async_flag(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_spawn_name_status", lambda _: "available")
     monkeypatch.setattr(server, "_mcp_call", lambda m, a, timeout=15: {"ok": True, "data": {"id": 73, "name": "QuietCurie", "registration_token": "tok"} if m == "register_agent" else {}})
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **k: Proc())
-    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(server, "_terminal_status", lambda name: "absent")
     result = server.do_spawn({"standalone": True, "name": "QuietCurie", "task": "work", "dir": str(tmp_path)})
     assert result["ok"] is False
     assert "exited with status 3" in result["error"]
@@ -966,7 +963,7 @@ def _prepare_real_spawn(monkeypatch, tmp_path, script=_CLEANUP_LAUNCHER):
     monkeypatch.setattr(server, "_project_key", lambda: "/project")
     monkeypatch.setattr(server, "_spawn_name_status", lambda _: "available")
     monkeypatch.setattr(server, "_mcp_call", mcp)
-    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 1, "stderr": "can't find session: QuietCurie"})())
+    monkeypatch.setattr(server, "_terminal_status", lambda name: "absent")
     real_popen = server.subprocess.Popen
     pid_mark = tmp_path / "mark.pid"
 
@@ -1061,16 +1058,18 @@ def test_a_launcher_reason_line_becomes_the_error_the_cockpit_shows(monkeypatch,
     assert "ended before prompt injection was verified" in result["detail"]
 
 
-@pytest.mark.parametrize("refused,inventory,commands", [
-    ("has-session", "OtherAgent\n", ["has-session", "list-sessions"]),
-    ("capture-pane", "", ["has-session", "capture-pane", "list-sessions"]),
-    ("kill-session", "", ["has-session", "capture-pane", "kill-session", "list-sessions"]),
-    ("capture-pane", "QuietCurie\n", ["has-session", "capture-pane", "list-sessions"]),
-    ("capture-pane", None, ["has-session", "capture-pane", "list-sessions"]),
-], ids=["already-gone", "gone-before-capture", "gone-before-kill",
-        "still-present", "inventory-refused"])
-def test_async_codex_cleanup_publishes_verdict_when_tmux_refuses(
-        monkeypatch, tmp_path, refused, inventory, commands):
+@pytest.mark.parametrize("initial,capture,final_state,operations", [
+    ("absent", None, "absent", ["observe", "observe"]),
+    ("live", None, "absent", ["observe", "capture", "observe"]),
+    ("live", False, "absent", ["observe", "capture", "close", "observe"]),
+    ("live", None, "live", ["observe", "capture", "observe"]),
+    ("live", None, "unavailable", ["observe", "capture", "observe"]),
+], ids=["already-gone", "gone-before-capture", "gone-before-close",
+        "still-present", "inventory-unavailable"])
+def test_async_codex_cleanup_revalidates_native_terminal_absence(
+        monkeypatch, tmp_path, initial, capture, final_state, operations):
+    from types import SimpleNamespace
+
     launcher, runtime = _prepare_real_spawn(monkeypatch, tmp_path, script=_REASON_LAUNCHER)
     monkeypatch.setattr(server, "_SPAWN_READINESS_TIMEOUT_SECONDS", 20)
     spec = server.SpawnLaunchSpec(
@@ -1078,15 +1077,23 @@ def test_async_codex_cleanup_publishes_verdict_when_tmux_refuses(
         launcher_env=(("TEST_MARK", str(tmp_path / "mark")),),
     )
     calls = []
+    observations = iter((initial, final_state))
+    terminal = SimpleNamespace(terminal_id="term_fixture")
 
-    def tmux(args, **kwargs):
-        command = args[0]
-        calls.append(command)
-        if command == refused or (command == "list-sessions" and inventory is None):
-            # Guarded tmux TargetError derives from RuntimeError.
-            raise RuntimeError("TMUX_TARGET_UNAVAILABLE")
-        stdout = inventory if command == "list-sessions" else ""
-        return subprocess.CompletedProcess(args, 0, stdout, "")
+    def status(name):
+        assert name == "QuietCurie"
+        calls.append("observe")
+        return next(observations)
+
+    def updating(name, *, terminal_id):
+        assert (name, terminal_id) == ("QuietCurie", terminal.terminal_id)
+        calls.append("capture")
+        return capture
+
+    def close(target):
+        assert target is terminal
+        calls.append("close")
+        raise RuntimeError("Herdr terminal vanished before the close")
 
     final = threading.Event()
     verdicts = []
@@ -1096,7 +1103,10 @@ def test_async_codex_cleanup_publishes_verdict_when_tmux_refuses(
             verdicts.append(result)
             final.set()
 
-    monkeypatch.setattr(server, "_tmux_run", tmux)
+    monkeypatch.setattr(server, "_terminal_status", status)
+    monkeypatch.setattr(server, "_terminal_target", lambda *a, **kw: terminal)
+    monkeypatch.setattr(server, "_codex_self_update_on_screen", updating)
+    monkeypatch.setattr(server.herdr_state, "client", lambda: SimpleNamespace(close=close))
     monkeypatch.setattr(server, "_spawn_launch_record", record)
     pending = server.spawn_with_launch_spec(
         {"standalone": True, "name": "QuietCurie", "task": "work",
@@ -1106,10 +1116,10 @@ def test_async_codex_cleanup_publishes_verdict_when_tmux_refuses(
     result, = verdicts
     assert result["ok"] is False
     assert "spawn launcher exited with status 1" in result["error"]
-    cleanup_confirmed = inventory is not None and "QuietCurie" not in inventory.splitlines()
+    cleanup_confirmed = final_state == "absent"
     assert result.get("cleanup_incomplete", False) is not cleanup_confirmed
     assert bool(list((runtime / "spawn-tokens").iterdir())) is not cleanup_confirmed
-    assert calls == commands
+    assert calls == operations
 
 
 def test_without_a_reason_line_the_error_is_the_exit_status_as_before(monkeypatch, tmp_path):
@@ -1187,8 +1197,7 @@ def test_canonical_launcher_timeout_keeps_5s_grace_and_removes_credentials(monke
     monkeypatch.setattr(server, "_spawn_name_status", lambda _: "available")
     monkeypatch.setattr(server, "_mcp_call", lambda m, a, timeout=15: {"ok": True, "data": {"id": 73, "name": "QuietCurie", "registration_token": "tok"} if m == "register_agent" else {}})
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **k: StuckProc())
-    monkeypatch.setattr(server.subprocess, "run",
-                        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""))
+    monkeypatch.setattr(server, "_terminal_status", lambda name: "absent")
     monkeypatch.setattr(server.os, "killpg", lambda *a: events.append(("killpg", a)))
 
     for payload in ({"provider": "claude"}, {"provider": "codex", "model": server._codex_models()[0]}):
@@ -1465,7 +1474,7 @@ def test_async_pending_deadline_comes_from_the_spec_not_the_payload(monkeypatch,
     monkeypatch.setattr(server, "_spawn_name_status", lambda _: "available")
     monkeypatch.setattr(server, "_mcp_call", lambda m, a, timeout=15: {"ok": True, "data": {"id": 73, "name": "QuietCurie", "registration_token": "tok"} if m == "register_agent" else {}})
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **k: SlowProc())
-    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(server, "_terminal_status", lambda name: "live")
 
     spoofed = {"standalone": True, "name": "QuietCurie", "task": "work", "dir": str(tmp_path),
                "async": True, "verdict_deadline_seconds": 99999}
@@ -1574,14 +1583,14 @@ def test_rendered_watcher_waits_for_the_server_verdict_deadline():
     assert result.returncode == 0, result.stderr
     out = json.loads(result.stdout)
 
-    spawned = [["▸ SPAWNED", "> QuietCurie :: tmux session ready", False]]
+    spawned = [["▸ SPAWNED", "> QuietCurie :: Herdr terminal ready", False]]
     timed_out = [["✕ SPAWN", "> QuietCurie :: no verdict after 140s", True]]
     # A process-group launcher's worst-case verdict lands inside its deadline,
     # where the old fixed 140s watch had already given up.
     assert out["groupWorst"]["toasts"] == spawned
     assert out["wslWarning"]["toasts"] == [[
         "▸ SPAWNED · WSL NOT KEPT",
-        "> QuietCurie :: tmux session ready · powershell timed out · keep an Ubuntu window open", True,
+        "> QuietCurie :: Herdr terminal ready · powershell timed out · keep an Ubuntu window open", True,
     ]]
     assert out["groupWithoutDeadline"]["toasts"] == timed_out
     # New server budgets include the final shared cleanup; legacy replies keep 140s.

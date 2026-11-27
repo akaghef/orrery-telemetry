@@ -148,7 +148,7 @@ commit 前の例外は全件 rollback、commit 後の応答喪失は同 UUID/同
 
 ```sh
 fixture=$(mktemp -d)
-HOME="$fixture" TMUX_TMPDIR="$fixture" .venv/bin/python -m pytest -q -o addopts= packages/agentstack_mail/tests/test_global_server_s2c.py
+HOME="$fixture" .venv/bin/python -m pytest -q -o addopts= packages/agentstack_mail/tests/test_global_server_s2c.py
 ```
 
 | 確認 | 回帰試験 |

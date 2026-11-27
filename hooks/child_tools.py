@@ -1424,8 +1424,8 @@ def windows_session_warning(spec: dict, *, environ: dict | None = None,
     Measured 2026-10-01: a Windows process started from WSL runs in the
     Windows session of the WSL instance. WSL started over ssh is in session 0
     (no desktop): Windows-MCP's Screenshot fails with "screen grab failed".
-    Started from a tmux server inside an RDP session it runs in that session
-    and works. The probe runs from the launcher's process; a child in a tmux
+    Started from a Herdr server inside an RDP session it runs in that session
+    and works. The probe runs from the launcher's process; a child in a Herdr
     server that was started elsewhere can be in another session, so this is
     a warning, not a stop."""
     screen = spec["tools"].get("screen")
@@ -1439,14 +1439,14 @@ def windows_session_warning(spec: dict, *, environ: dict | None = None,
             stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return ("Warning: could not ask Windows which session this WSL runs in "
-                "(powershell.exe); if screenshots fail, start the tmux server "
+                "(powershell.exe); if screenshots fail, start the Herdr server "
                 "from inside an RDP or console session, not over ssh.")
     session = result.stdout.strip()
     if session == "0":
         return ("Warning: this WSL runs in Windows session 0, which has no desktop "
                 "(WSL was started over ssh or as a service). The screen server "
                 f"{screen['server']!r} will start but screenshots fail (\"screen "
-                "grab failed\"). Start the tmux server from inside an RDP or "
+                "grab failed\"). Start the Herdr server from inside an RDP or "
                 "console session and launch the child there.")
     return ""
 

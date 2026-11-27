@@ -329,7 +329,6 @@ def test_launchd_install_explicitly_kickstarts_before_checking_health(
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     for name, body in {
-        "tmux": "#!/bin/sh\nexit 0\n",
         "uname": "#!/bin/sh\necho Darwin\n",
         "uv": "#!/bin/sh\nexit 0\n",
     }.items():
@@ -667,7 +666,6 @@ def test_launchd_in_place_upgrade_replaces_its_own_listener_with_new_code(
     fake_bin.mkdir()
     new_pidfile = tmp_path / "new-launchd.pid"
     for name, body in {
-        "tmux": "#!/bin/sh\nexit 0\n",
         "uname": "#!/bin/sh\necho Darwin\n",
         "uv": "#!/bin/sh\nexit 0\n",
         "launchctl": """#!/bin/sh
@@ -877,7 +875,6 @@ def test_supervised_in_place_upgrade_stops_old_pid_and_runs_new_code(tmp_path):
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     for name, body in {
-        "tmux": "#!/bin/sh\nexit 0\n",
         "uname": "#!/bin/sh\necho Darwin\n",
         "uv": "#!/bin/sh\nexit 0\n",
         "launchctl": """#!/bin/sh
@@ -999,7 +996,6 @@ def test_doctor_rejects_loaded_but_not_running_launchd_job(tmp_path):
             "#!/bin/sh\n"
             "printf '%s\\n' '{' '    state = not running' '}'\n"
         ),
-        "tmux": "#!/bin/sh\nexit 1\n",
         "uv": "#!/bin/sh\nexit 0\n",
     }.items():
         command = fake_bin / name
@@ -1154,10 +1150,12 @@ def test_installer_skips_old_path_python_for_versioned_candidate(tmp_path):
     python39.write_text(_fake_python_39(), encoding="utf-8")
     python39.chmod(0o755)
     (fake_bin / "python3.11").symlink_to(sys.executable)
-    for name in ("tmux", "uv"):
-        command = fake_bin / name
-        command.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        command.chmod(0o755)
+    herdr = shutil.which("herdr")
+    assert herdr, "the installer requires the real Herdr test dependency"
+    (fake_bin / "herdr").symlink_to(herdr)
+    uv = fake_bin / "uv"
+    uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    uv.chmod(0o755)
 
     env = {
         key: value
@@ -1215,7 +1213,6 @@ def test_macos_launchd_bootstrap_failure_falls_back_and_finishes_install(tmp_pat
     fake_bin.mkdir()
     launchctl_log = tmp_path / "launchctl.log"
     commands = {
-        "tmux": "#!/bin/sh\nexit 0\n",
         "uname": "#!/bin/sh\necho Darwin\n",
         "uv": "#!/bin/sh\nexit 0\n",
         "launchctl": """#!/bin/sh
@@ -1376,21 +1373,6 @@ exit 0
 def test_mail_watcher_process_drives_health_and_agents_without_launchd(tmp_path):
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
-    tmux = fake_bin / "tmux"
-    tmux.write_text(
-        """#!/bin/sh
-case "$1" in
-  list-sessions)
-    printf 'mail-watcher\\0371700000000\\0371700000100\\n'
-    ;;
-  list-panes)
-    printf 'mail-watcher\\03711\\037bash\\037mail-watcher\\n'
-    ;;
-esac
-""",
-        encoding="utf-8",
-    )
-    tmux.chmod(0o755)
     launchctl = fake_bin / "launchctl"
     launchctl.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     launchctl.chmod(0o755)
@@ -1425,8 +1407,6 @@ esac
     test_home.mkdir()
     install_home = test_home / ".agentstack"
     env = os.environ.copy()
-    env.pop("TMUX", None)
-    env.pop("TMUX_TMPDIR", None)
     env.update({
         "HOME": str(test_home),
         "AGENTSTACK_HOME": str(install_home),
@@ -1718,7 +1698,6 @@ def test_installer_refuses_missing_runtime_contract_before_writing(tmp_path, mis
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     for name, body in {
-        "tmux": "#!/bin/sh\nexit 0\n",
         "uname": "#!/bin/sh\necho Linux\n",
         "uv": "#!/bin/sh\nexit 0\n",
     }.items():

@@ -8,7 +8,7 @@
 - [Hooks と運用 helper](hooks.md)
 - [ORRERY Mail extraction](agentstack-mail.md)
 - [決定的daemonの正規bindingと通知](daemon-agents.md)
-- [tmux consumer の共有境界](runtime-tmux.md)
+- [Herdr の端末実行と対象照合](runtime-herdr.md)
 - [ローカル HTTP の信頼境界](local-http-security.md)
 - [Embedded interaction notifications](embedded-tour-events.md)
 - [Native context and helper models](native-capabilities.md)
@@ -29,6 +29,7 @@
 - [project 廃止の契約と移行計画（PR1）](project-removal-plan.md)
 - [R2-Tb v3: 起動・終了 lifecycle と red fixture](r2-tb-lifecycle-plan-v3.md)
 - [保存元を維持する B1（未公開）](storage-origin-b1.md)
+- [旧 tmux 実行境界（移行前の参照）](runtime-tmux.md)
 
 ## 設計と来歴
 

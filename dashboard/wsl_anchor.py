@@ -11,18 +11,18 @@ the grace period, leaving WSL to stop when its remaining clients are done.
 The hold leaves Windows configuration and other distros untouched.
 
 Work:
-- a live agent process (claude / codex / antigravity) in a tmux session,
+- a live agent process (claude / codex / antigravity) in a Herdr session,
   including one waiting for approval or a reply: only its exit ends it;
 - a launch reservation under `<state>/reservations/`, made before a launch
   starts (dashboard NEW AGENT, agent-start) and removed when it settles, or
   expired after RESERVATION_SECONDS;
 - a visible dashboard page renews a lease under `<state>/leases/`. It drops
-  the lease when hidden or closed. A tmux recorder can stay attached without
+  the lease when hidden or closed. A Herdr recorder can stay attached without
   any viewer, so control-mode clients do not count.
 The dashboard, Mail, the watcher and the anchor itself are never work, or the
 distro would never stop.
 
-When the work cannot be observed (tmux or ps fails, a file cannot be read),
+When the work cannot be observed (Herdr or ps fails, a file cannot be read),
 the last confirmed hold stands and the header says the state is unknown:
 losing live work is worse than keeping WSL up a little longer.
 
@@ -530,7 +530,7 @@ class Controller:
                 reasons["pages"] = pages
             if known:
                 # An agent seen before counts until its death is confirmed,
-                # whatever tmux now says (a tmux that lost its server, a
+                # whatever Herdr now says (a Herdr that lost its server, a
                 # process moved out of its pane).
                 current = {int(entry[0]) for entry in pids}
                 kept = [entry for entry in self.last_pids

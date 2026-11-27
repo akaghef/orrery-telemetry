@@ -13,10 +13,13 @@ from __future__ import annotations
 import http.server
 import json
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
 import pytest
+
+from _herdr_fixture import bound_hook_terminal
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HOOK = REPO_ROOT / "hooks" / "session-start-reminder.sh"
@@ -91,6 +94,7 @@ def mail() -> object:
 def _run_child_session_start(
     tmp_path: Path, mcp_url: str, *, with_transcript: bool = True, source: str = "startup",
     extra_env: dict | None = None, ancestry: tuple[tuple[str, str], ...] | None = None,
+    resolve_from_terminal: bool = False,
 ):
     runtime = tmp_path / "runtime"
     runtime.mkdir(exist_ok=True)
@@ -98,9 +102,7 @@ def _run_child_session_start(
     (runtime / f"agent_token_{CHILD}").write_text("tok-child\n", encoding="utf-8")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    tmux = fake_bin / "tmux"
-    tmux.write_text(f"#!/bin/bash\necho {CHILD}\n", encoding="utf-8")
-    tmux.chmod(0o755)
+    (fake_bin / "python3").symlink_to(sys.executable)
     if ancestry is not None:
         ps = fake_bin / "ps"
         ps.write_text(
@@ -142,14 +144,19 @@ def _run_child_session_start(
         "AGENTSTACK_HOOKS_DIR": str(REPO_ROOT / "hooks"),
         "AGENTSTACK_REGISTER_LIB": str(REPO_ROOT / "bin" / "lib" / "agentstack-register.sh"),
         "CLAUDECODE": "1",
-        "TMUX_PANE": "%42",
     }
     env.update(extra_env or {})
     (tmp_path / "home").mkdir()
-    result = subprocess.run(
-        ["/bin/bash", str(HOOK)], input=json.dumps(payload),
-        capture_output=True, text=True, timeout=60, env=env,
-    )
+    argv = ["/bin/bash", str(HOOK)]
+    if resolve_from_terminal:
+        env.pop("AGENT_NAME")
+        with bound_hook_terminal(CHILD, cwd=project, env=env) as run:
+            result = run(argv, input=json.dumps(payload), timeout=60, env=env)
+    else:
+        result = subprocess.run(
+            argv, input=json.dumps(payload), capture_output=True, text=True, timeout=60, env=env,
+            cwd=project,
+        )
     assert result.returncode == 0, result.stderr
     return result, runtime, transcript
 
@@ -170,11 +177,12 @@ def test_shell_registration_without_a_handed_model_still_names_the_program(mail:
 
 @pytest.mark.parametrize("source", ["startup", "resume"])
 def test_shell_registration_writes_the_session_index(mail: str, tmp_path: Path, source: str) -> None:
-    result, runtime, transcript = _run_child_session_start(tmp_path, mail, source=source, ancestry=(
-        ("/bin/sh", ""), ("claude", ""), ("/bin/zsh", ""), ("tmux: server", ""),
-    ))
+    result, runtime, transcript = _run_child_session_start(
+        tmp_path, mail, source=source, resolve_from_terminal=True,
+    )
     assert "register_agent" in _Mail.calls, _Mail.calls
     assert "already registered" in result.stdout, result.stdout
+    assert "source: herdr" in result.stdout
     assert (runtime / f"agent_token_{CHILD}").read_bytes() == b"tok-child"
     record = json.loads((runtime / "session_index" / f"{AGENT_ID}.json").read_text(encoding="utf-8"))
     assert record["agent_name"] == CHILD
@@ -227,11 +235,11 @@ def test_claude_nested_in_agy_preserves_the_live_parent(mail: str, tmp_path: Pat
 
     pane = {"cmd": "agy", "title": "", "pane_pid": 123}
     tree = ({123: "agy"}, {})
-    _, category, running, _ = server._tmux_row_state(CHILD, pane, _Mail.profile, tree)
+    _, category, running, _ = server._terminal_row_state(CHILD, pane, _Mail.profile, tree)
     assert server._is_live_roster_row({"category": category, "running": running})
 
     monkeypatch.setattr(server, "_raw_graph", lambda: {"nodes": [_Mail.profile.copy()]})
-    monkeypatch.setattr(server, "tmux_state", lambda: {CHILD: pane})
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {CHILD: pane})
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: tree)
     for attr in ("_codex_app_runtimes", "_deliverables_index", "_annotations", "_name_substitutions", "_persistent_profiles"):
         monkeypatch.setattr(server, attr, dict)

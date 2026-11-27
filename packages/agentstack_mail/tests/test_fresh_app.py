@@ -168,7 +168,6 @@ def test_desktop_root_subagent_real_entries_bootstrap_fixed_owner_mail_and_guard
 
 
 def test_app_root_and_sub_use_common_child_entries_and_synthetic_handoff(tmp_path,monkeypatch):
-    import shlex
     from agentstack_mail.fresh_child import family,handoff
     from agentstack_mail.fresh_client import FreshBoundClient
     from test_fresh_launch import NATIVE,prepare
@@ -209,14 +208,14 @@ def test_app_root_and_sub_use_common_child_entries_and_synthetic_handoff(tmp_pat
                 accepted=await cli('hooks/spawn_child.sh','--child-client-name','external','--embed-task',
                     '--task-file',task,'--resources','note.py','--prepare-only',*selectors,work)
                 assert accepted.returncode==0,accepted.stderr
-                # Missing explicit prepared socket is a refusal, not default tmux.
+                # Missing explicit prepared socket is a refusal, not the legacy server.
                 no_socket=await cli('hooks/spawn_child.sh','--child-client-name','external','--embed-task',
                     '--task-file',task,'--resources','note.py',*selectors,work)
-                assert no_socket.returncode==2 and 'FRESH_CHILD_TMUX_PREPARE_REQUIRED' in no_socket.stderr
+                assert no_socket.returncode==2 and 'FRESH_CHILD_TERMINAL_PREPARE_REQUIRED' in no_socket.stderr
                 class Transport:
                     identity=(1,1);path=tmp_path/'synthetic.sock';calls=[]
-                    def command(self,*args):
-                        self.calls.append(args);return subprocess.CompletedProcess(args,0,'','')
+                    def launch(self,name,cwd,argv,*,env):
+                        self.calls.append((name,cwd,argv,env))
                 transport=Transport()
                 sent=await handoff(parent,ROOT,slot='external',cwd=work,task=task.read_text(),resources=['note.py'],transport=transport)
                 assert sent['accepted'] and not sent['native_ready'] and len(transport.calls)==1
@@ -225,8 +224,8 @@ def test_app_root_and_sub_use_common_child_entries_and_synthetic_handoff(tmp_pat
                     recipients=[{'target_agent_id':parent.context['mail_agent_id']}],subject='app-external-result',body_md='complete')))
                 source=NATIVE.replace('proxied = subprocess.run(proxy_cmd,','requests.insert(1, '+repr(message)+')\nproxied = subprocess.run(proxy_cmd,')
                 binary.write_text('#!'+sys.executable+'\nimport os\nos.environ.update('+repr(dict(TEST_PROVIDER='claude',TEST_TRACE=str(trace)))+')\n'+source)
-                argv=shlex.split(transport.calls[0][-1]);child_env=dict(env)
-                child_env.pop('TMUX',None);child_env.pop('TMUX_PANE',None)
+                _,_,argv,launch_env=transport.calls[0];child_env=dict(env,**launch_env)
+                child_env.pop('HERDR_PANE_ID',None)
                 native=await asyncio.to_thread(subprocess.run,argv,cwd=work,env=child_env,stdin=subprocess.DEVNULL,
                     text=True,capture_output=True,timeout=45)
                 assert native.returncode==0,native.stderr
@@ -236,24 +235,20 @@ def test_app_root_and_sub_use_common_child_entries_and_synthetic_handoff(tmp_pat
                 proofs.append(dict(parent_id=parent.context['mail_agent_id'],child_id=child.context['mail_agent_id'],
                     common_entries=True,synthetic_transport=True,native_callback=True))
             assert all(p.read_bytes()==v for p,v in saved.items())
-            (tmp_path/'app-child-proof.json').write_text(canonical(dict(routes=proofs,actual_tmux=False,real_app=False)))
+            (tmp_path/'app-child-proof.json').write_text(canonical(dict(routes=proofs,actual_herdr=False,real_app=False)))
     asyncio.run(run())
 
 
 @pytest.mark.parametrize('owner',['root','subagent'])
 def test_external_app_common_child_native_on_explicit_private_socket(tmp_path,monkeypatch,owner):
-    """ProOpus only: real tmux/ps, fake Claude, no inherited/default socket."""
+    """Real Herdr and Mail, with fixture Codex App and Claude Code."""
     from agentstack_mail.fresh_child import family,status
     from agentstack_mail.fresh_client import FreshBoundClient
     from test_fresh_launch import NATIVE,prepare
     async def run():
-        private=Path(tempfile.mkdtemp(prefix='o213-app-tmux-',dir='/private/tmp'));private.chmod(0o700)
-        socket=private/'tmux.sock';created=False;tmux=shutil.which('tmux');assert tmux
-        env=None
-        async def command(*args):
-            return await asyncio.to_thread(subprocess.run,[tmux,'-u','-S',str(socket),*args],
-                env=env,text=True,capture_output=True,timeout=15)
-        try:
+        from test_fresh_child import private_herdr
+        with private_herdr() as transport:
+            socket=transport.path
             async with desktop(tmp_path,monkeypatch,overrides={'AGENTSTACK_CODEX_APP_COLD_WAKE':'0',
                 'AGENTSTACK_CODEX_APP_CHILD_SOCKET':str(socket)}) as (runtime,people,template,app,home,env):
                 sid=str(uuid4());payload=event(home,sid);hook=APP/'plugin/scripts/run-hook.sh'
@@ -270,11 +265,8 @@ def test_external_app_common_child_native_on_explicit_private_socket(tmp_path,mo
                     recipients=[{'target_agent_id':parent.context['mail_agent_id']}],subject='app-external-result',body_md='complete')))
                 source=NATIVE.replace('proxied = subprocess.run(proxy_cmd,','requests.insert(1, '+repr(message)+')\nproxied = subprocess.run(proxy_cmd,')
                 binary.write_text('#!'+sys.executable+'\nimport os\nos.environ.update('+repr(dict(TEST_PROVIDER='claude',TEST_TRACE=str(trace)))+')\n'+source)
-                env=dict(env,AGENTSTACK_CLAUDE_BIN=str(binary));env.pop('TMUX',None);env.pop('TMUX_PANE',None)
-                assert not env.get('TMUX') and not env.get('TMUX_PANE')
-                started=await command('new-session','-d','-s','fixture-anchor','sleep 120')
-                assert started.returncode==0,started.stderr
-                created=True
+                env=dict(env,AGENTSTACK_CLAUDE_BIN=str(binary));env.pop('HERDR_PANE_ID',None)
+                assert not env.get('HERDR_PANE_ID')
                 async def cli(script,*args):
                     return await asyncio.to_thread(subprocess.run,['/bin/bash',str(ROOT/script),*map(str,args)],
                         env=env,cwd=ROOT,stdin=subprocess.DEVNULL,text=True,capture_output=True,timeout=45)
@@ -302,14 +294,10 @@ def test_external_app_common_child_native_on_explicit_private_socket(tmp_path,mo
                 assert any(m['subject']=='app-external-result' and m['sender_id']==child.context['mail_agent_id'] for m in inbox)
                 duplicate=await cli('hooks/spawn_child.sh',*args)
                 assert duplicate.returncode==0 and json.loads(duplicate.stdout)==observed
-                (tmp_path/'external-app-child-proof.json').write_text(canonical(dict(owner=owner,actual_private_tmux=True,
-                    inherited_tmux=False,common_entries=True,native_ready=True,parent_id=parent.context['mail_agent_id'],
-                    child_id=child.context['mail_agent_id'],exact_parent_mail=True,real_app=False,actual_provider=False)))
-        finally:
-            if created:
-                stopped=await command('kill-server');assert stopped.returncode==0,stopped.stderr
-            shutil.rmtree(private)
-            (tmp_path/'app-tmux-cleanup.json').write_text(canonical(dict(socket=str(socket),stopped=created)))
+                launch=child.path.parent/'launch';current=_read_private(launch/'current.json')['launch_id']
+                from agentstack_mail.fresh_delivery import ROUTE_FILE
+                route=_read_private(launch/'runs'/current/ROUTE_FILE)
+                assert route['socket_path']==str(socket)
     asyncio.run(run())
 
 

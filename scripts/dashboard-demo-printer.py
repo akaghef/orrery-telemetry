@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render one deterministic demo-agent terminal inside a real tmux pane."""
+"""Render a deterministic demo-agent screen inside an isolated Herdr terminal."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -24,38 +25,64 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-file", required=True, type=Path)
     parser.add_argument("--agent", required=True)
+    parser.add_argument("--fixture-process", type=Path)
+    parser.add_argument("--fixture-process-name", choices=("claude", "codex"))
     return parser
+
+
+def _paint(title: str, text: str) -> None:
+    lines = text.rstrip().splitlines()
+    try:
+        pane_rows = os.get_terminal_size(sys.stdout.fileno()).lines
+    except OSError:
+        pane_rows = 24
+    # Keep the current prompt near the bottom and erase history from prior frames.
+    lead = "\n" * max(0, pane_rows - len(lines) - 1)
+    sys.stdout.write(f"\033]2;{title}\a\033[3J\033[H\033[2J" + lead + "\n".join(lines) + "\n")
+    sys.stdout.flush()
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    signal.signal(signal.SIGTERM, _stop)
-    signal.signal(signal.SIGINT, _stop)
-    previous = object()
-    while not _STOP:
-        try:
-            raw = args.state_file.read_text(encoding="utf-8")
-            payload = json.loads(raw)
-            text = str(payload.get("capture") or "")
-        except (OSError, ValueError, TypeError):
-            text = f"AgentStack demo printer ready: {args.agent}\n"
-        if text != previous:
-            # 3J clears scrollback as well as the screen.  That matters because
-            # dashboard/server.py intentionally parses the last 45 lines of a
-            # pane: a prior work/question token must not leak into a new state.
-            lines = text.rstrip().splitlines()
-            try:
-                pane_rows = os.get_terminal_size(sys.stdout.fileno()).lines
-            except OSError:
-                pane_rows = 24
-            # AskUserQuestion is intentionally detected only in the last 12
-            # pane lines.  Bottom-align the printer so a real 24-row pane has
-            # the same parser semantics as a live Claude/Codex prompt.
-            lead = "\n" * max(0, pane_rows - len(lines) - 1)
-            sys.stdout.write("\033[3J\033[H\033[2J" + lead + "\n".join(lines) + "\n")
-            sys.stdout.flush()
-            previous = text
-        time.sleep(0.10)
+    if os.environ.get("CLAUDECODE") != "1":
+        raise RuntimeError("demo terminal safety environment is unavailable")
+    runtime = Path(os.environ["AGENTSTACK_RUNTIME_DIR"])
+    root = runtime.parent
+    sys.path.insert(0, str(root / "payload" / "bin" / "lib"))
+    from herdr_agent_bindings import AgentBindings
+    from herdr_runtime import HerdrClient
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, _stop)
+    bindings = AgentBindings(runtime, HerdrClient.from_env())
+    fixture = None
+    if args.fixture_process:
+        fixture = subprocess.Popen(
+            [args.fixture_process_name, "86400"], executable=args.fixture_process,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    previous_name = None
+    previous_screen = None
+    try:
+        while not _STOP:
+            state = json.loads(args.state_file.read_text(encoding="utf-8"))
+            title, text = state["title"], state["capture"]
+            screen = (title, text)
+            if screen != previous_screen:
+                _paint(title, text)
+                previous_screen = screen
+            # The ordinary staging prefix keeps idle printers outside the roster.
+            name = args.agent if state["active"] else f"pending-orrery-resume-demo-{args.agent}"
+            if name != previous_name:
+                bindings.bind_current(name, os.getpid(), previous=previous_name)
+                previous_name = name
+            if fixture is not None and fixture.poll() is not None:
+                raise RuntimeError("demo fixture process exited")
+            time.sleep(0.10)
+    finally:
+        if fixture is not None and fixture.poll() is None:
+            fixture.terminate()
+            fixture.wait(timeout=2)
     return 0
 
 

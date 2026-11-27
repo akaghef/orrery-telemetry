@@ -145,7 +145,7 @@ def test_profile_metadata_is_separate_and_invalid_or_legacy_rows_are_unknown(
     }
 
 
-def test_dashboard_row_keeps_tmux_surface_and_adds_profile_interaction(
+def test_dashboard_row_keeps_herdr_surface_and_adds_profile_interaction(
     tmp_path: Path, monkeypatch
 ):
     database = tmp_path / "mail.sqlite3"
@@ -185,7 +185,7 @@ def test_dashboard_row_keeps_tmux_surface_and_adds_profile_interaction(
     monkeypatch.setattr(server, "PROJECT_KEY", "/project")
     monkeypatch.setattr(server, "VAULT", "")
     monkeypatch.setattr(server, "PERSISTENT_PROFILES_DIR", str(profiles))
-    monkeypatch.setattr(server, "tmux_state", lambda: {})
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {})
     monkeypatch.setattr(server, "agentmail_state", lambda: ({}, {}))
     monkeypatch.setattr(server, "_codex_app_runtimes", lambda: {})
     monkeypatch.setattr(server, "_deliverables_index", lambda: {})
@@ -196,14 +196,14 @@ def test_dashboard_row_keeps_tmux_surface_and_adds_profile_interaction(
 
     rows = {row["name"]: row for row in server.build_agents()}
     persistent = rows["PersistentBot"]
-    assert persistent["surface"] == "tmux"
+    assert persistent["surface"] == "herdr"
     assert persistent["provider"] == "anthropic"
     assert persistent["profile_provider"] == "claude"
     assert persistent["parentless"] is True
     assert persistent["lifecycle"] == "persistent"
     assert persistent["interaction"] == "headless"
     legacy = rows["LegacyBot"]
-    assert legacy["surface"] == "tmux"
+    assert legacy["surface"] == "herdr"
     assert legacy["profile_provider"] == ""
     assert legacy["parentless"] is None
     assert legacy["lifecycle"] == "unknown"

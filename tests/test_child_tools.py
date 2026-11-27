@@ -5,8 +5,8 @@
 - A requested selection fails closed if its proxy or configuration is unavailable.
 - "Read only" screen access exposes only the classification table's tools.
 
-Every test runs with a temporary HOME, runtime and fake tmux/claude/codex; no
-live Mail, dashboard or user configuration is touched.
+Launcher cases use an isolated Herdr server and fixture providers that record
+the arguments they receive. Mail and credentials are fixture-local.
 """
 from __future__ import annotations
 
@@ -22,11 +22,9 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from test_spawn_child_embed_task import (  # noqa: E402
-    _codex_handoff, _executable, _fake_launch_env,
+    _codex_handoff, _executable, _fake_launch_env, isolated_herdr_socket,
 )
-from test_claude_child_chrome import (  # noqa: E402
-    ARGV_PROMPT, PRE_CHROME_INNER, _calls, _handoff, _new_session, _records, _log_text,
-)
+from _herdr_fixture import HerdrClient, wait_until  # noqa: E402
 
 import dashboard.server as server  # noqa: E402
 from hooks import child_tools  # noqa: E402
@@ -720,6 +718,22 @@ def _env(tmp_path, *, codex=False, proxy=True, claude_json=None):
     return env, workdir
 
 
+def _handoff(tmp_path, name):
+    token = tmp_path / 'claude-child-token'
+    token.write_text('fixture-owner-token', encoding='utf-8')
+    token.chmod(0o600)
+    binding = token.with_name(token.name + '.binding.json')
+    binding.write_text(json.dumps(dict(agent_id=73, agent_name=name, project_key='/shared/project',
+                                       program='claude-code')), encoding='utf-8')
+    binding.chmod(0o600)
+    return token
+
+
+def _records(env, name):
+    return sorted((pathlib.Path(env['AGENTSTACK_RUNTIME_DIR']) / 'child-agents')
+                  .glob(f'{name}.claude-launch.*.json'))
+
+
 def _launch(tmp_path, env, workdir, name, *flags, codex=False):
     handoff = _codex_handoff(tmp_path, name) if codex else _handoff(tmp_path, name)
     args = ["/bin/bash", str(SPAWN), "--pre-registered", name,
@@ -731,9 +745,27 @@ def _launch(tmp_path, env, workdir, name, *flags, codex=False):
         capture_output=True, timeout=60, check=False)
 
 
+def _provider_args(env) -> list[str]:
+    record = pathlib.Path(env['PROVIDER_RECORD'])
+    wait_until(record.is_file)
+    return json.loads(record.read_text(encoding='utf-8'))['argv']
+
+
+def _log_text(env) -> str:
+    return '\n'.join(_provider_args(env))
+
+
 def _inner(env) -> str:
-    command = _new_session(env)[-1]
-    return shlex.split(command)[-1]
+    argv = _provider_args(env)
+    assert argv[0] == '--model' and argv[1]
+    options = argv[2:argv.index('--append-system-prompt')]
+    if options[:1] == ['--mcp-config']:
+        assert pathlib.Path(options[1]).is_file() and options[2] == '--strict-mcp-config'
+        options = options[3:]
+    settings = options.index('--settings') + 1
+    options[settings] = json.dumps(json.loads(options[settings]), sort_keys=True, separators=(',', ':'))
+    assert 'Treat the inbox request as authoritative.' in argv[-1]
+    return shlex.join(options)
 
 
 def _launched(extra: str = "") -> str:
@@ -750,15 +782,15 @@ def _launched(extra: str = "") -> str:
             args[index] = "mcp__computer-use," + args[index]
         else:
             args += ["--disallowed-tools", "mcp__computer-use"]
-    settings_args = ["--settings", json.dumps(settings, separators=(",", ":"))]
+    settings_args = ["--settings", json.dumps(settings, sort_keys=True, separators=(",", ":"))]
     args = [*settings_args, *args] if sys.platform == "darwin" else [*args, *settings_args]
-    extra = " " + shlex.join([*args, *(["--chrome"] if chrome else [])])
-    return PRE_CHROME_INNER.replace(
-        '"${MCP_ARGS[@]}";', '"${MCP_ARGS[@]}"' + extra + ARGV_PROMPT + ";")
+    return shlex.join([*args, *(["--chrome"] if chrome else [])])
 
 
 def _no_launch(env) -> bool:
-    return all(c[0] != "new-session" for c in _calls(env))
+    socket = pathlib.Path(env['AGENTSTACK_HERDR_SOCKET'])
+    return (not pathlib.Path(env['PROVIDER_RECORD']).exists()
+            and (not socket.exists() or not HerdrClient(socket).snapshot()['panes']))
 
 
 def test_launcher_default_disables_the_claude_sandbox(tmp_path):
@@ -1503,6 +1535,10 @@ def test_screen_standard_claude_launch_uses_generated_binding(tmp_path):
         "orrery-screen": {"command": "/fixture/untrusted", "env": {"INHERITED": "fixture"}},
     })
     env, workdir = _env(tmp_path, claude_json=cj)
+    for key in ("AGENTSTACK_CUA_DRIVER", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+                "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_CURRENT_DESKTOP",
+                "WSL_INTEROP", "WSL_DISTRO_NAME"):
+        env.pop(key, None)
     env["AGENTSTACK_SCREEN_PYTHON"] = sys.executable
     name = "ScreenChild"
     result = _launch(tmp_path, env, workdir, name, "--tools", "screen:read:orrery-screen")

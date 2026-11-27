@@ -8,16 +8,16 @@
 # Exit codes:
 #   0  - continue
 #   10 - completion detected
-#   11 - tmux session disappeared; completion/error unknown
+#   11 - Herdr terminal disappeared; completion/error unknown
 #   20 - warning only
 #   30 - soft stop sent (Escape or C-c)
 #   40 - process group frozen with SIGSTOP
-#   50 - tmux session killed
+#   50 - Herdr terminal closed
 
 set -euo pipefail
 _ags_monitor_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin/lib" && pwd)"
 if [[ -f "$_ags_monitor_lib/global-client-loader.sh" ]]; then . "$_ags_monitor_lib/global-client-loader.sh"; fi
-if [[ -f "$_ags_monitor_lib/legacy-tmux-consumer.sh" ]]; then . "$_ags_monitor_lib/legacy-tmux-consumer.sh"; fi
+. "$_ags_monitor_lib/agentstack-launch.sh" || exit 2
 
 CHILD_NAME=""
 RISK_LEVEL=""
@@ -46,7 +46,7 @@ STATE_DIR="$RUNTIME_DIR/child-monitor"
 mkdir -p "$STATE_DIR"
 STATE_KEY=$(printf '%s' "$CHILD_NAME" | shasum -a 256 | awk '{print $1}')
 STATE_FILE="${STATE_DIR}/${STATE_KEY}.json"
-TMUX_TARGET="$CHILD_NAME"
+TERMINAL_TARGET="$CHILD_NAME"
 
 read_state() {
   if [[ -f "$STATE_FILE" ]]; then
@@ -105,23 +105,23 @@ has_dangerous_exec() {
 }
 
 send_escape_stop() {
-  tmux send-keys -t "$TMUX_TARGET" Escape 2>/dev/null || true
+  ags_bound_terminal input "$TERMINAL_TARGET" --keys esc
 }
 
 send_interrupt_stop() {
-  tmux send-keys -t "$TMUX_TARGET" C-c 2>/dev/null || true
+  ags_bound_terminal input "$TERMINAL_TARGET" --keys ctrl+c
 }
 
 freeze_process_group() {
-  python3 "$_ags_monitor_lib/runtime_tmux_consumer.py" stop-group "$TMUX_TARGET"
+  ags_herdr_bindings stop-group "$TERMINAL_TARGET"
 }
 
-if ! tmux has-session -t "$TMUX_TARGET" 2>/dev/null; then
+if ! ags_child_terminal_exists "$TERMINAL_TARGET" 2>/dev/null; then
   echo "[monitor] session '$CHILD_NAME' is missing; completion or error unknown / セッション '$CHILD_NAME' が見つかりません（完了または異常終了、要確認）" >&2
   exit 11
 fi
 
-PANE_TEXT=$(tmux capture-pane -t "$TMUX_TARGET" -p -S -40 2>/dev/null || true)
+PANE_TEXT=$(ags_bound_terminal read "$TERMINAL_TARGET" --source recent --lines 40) || exit 11
 PANE_HASH=$(echo "$PANE_TEXT" | md5 -q 2>/dev/null || echo "$PANE_TEXT" | md5sum | cut -d' ' -f1)
 NOW=$(date -u '+%Y-%m-%dT%H:%M:%S+00:00')
 
@@ -220,8 +220,8 @@ if [[ $STASIS_COUNT -ge $STASIS_THRESHOLD ]]; then
     write_state "$STATE"
     exit 40
   else
-    tmux kill-session -t "$TMUX_TARGET" 2>/dev/null || true
-    echo "[monitor] tmux session killed: $CHILD_NAME / tmux セッションを kill: $CHILD_NAME" >&2
+    ags_bound_terminal close "$TERMINAL_TARGET"
+    echo "[monitor] Herdr terminal closed: $CHILD_NAME / Herdr ターミナルを終了: $CHILD_NAME" >&2
     STATE=$(jq_set "$STATE" "last_stop_level" "killed")
     STATE=$(jq_set "$STATE" "last_seen_ts" "$NOW")
     write_state "$STATE"

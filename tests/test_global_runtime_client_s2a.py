@@ -32,8 +32,12 @@ def server(monkeypatch, request):
         next(service)
         yield state
     finally:
-        service.close()
-        prep.close()
+        from _herdr_global import stop_fixture_instance
+        try:
+            stop_fixture_instance(api,state)
+        finally:
+            service.close()
+            prep.close()
 
 
 def context(state, name="client", identity=True, window=True):

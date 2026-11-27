@@ -1,4 +1,4 @@
-"""通知計測器の負例と、未変更watcherから実TTYまでの隔離正例。"""
+"""通知計測器の負例と、実際の watcher から隔離した Herdr 端末までの正例。"""
 import importlib.util
 import json
 import os
@@ -9,7 +9,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from types import SimpleNamespace
 
@@ -509,14 +508,10 @@ def test_real_tty_no_echo_and_no_notice_before_closed_paste_and_cr():
             os.close(fd)
 
 
-def test_unchanged_watcher_delivers_into_real_tmux_tty_sink(tmp_path):
+def test_watcher_delivers_into_real_herdr_tty_sink(tmp_path):
     if os.name != 'posix':
         pytest.skip('POSIX TTY required')
-    tmux = shutil.which('tmux', path='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin')
-    if not tmux:
-        pytest.skip('tmux required for unchanged watcher integration')
-    # コードrepoのpayloadだけを、一時HOMEへ配置する。
-    sys.path.insert(0, str(ROOT / 'tests'))
+    from _herdr_fixture import running_herdr
     from _installed_client_payload import copy_client_library
     home = tmp_path / 'home'
     install = home / '.agentstack'
@@ -524,6 +519,7 @@ def test_unchanged_watcher_delivers_into_real_tmux_tty_sink(tmp_path):
     copy_client_library(install)
     watcher = install / 'hooks/watch_agent_mail_signals.sh'
     shutil.copyfile(ROOT / 'hooks/watch_agent_mail_signals.sh', watcher)
+    shutil.copy2(ROOT / 'bin/agentstack-herdr-notify', install / 'bin')
     runtime, signals = tmp_path / 'runtime', tmp_path / 'signals'
     command_bin = tmp_path / 'bin'
     command_bin.mkdir()
@@ -531,9 +527,10 @@ def test_unchanged_watcher_delivers_into_real_tmux_tty_sink(tmp_path):
     (command_bin / 'python3').chmod(0o700)
     (command_bin / 'fswatch').write_text('#!/bin/sh\nexec /bin/sleep 60\n')
     (command_bin / 'fswatch').chmod(0o700)
-    with tempfile.TemporaryDirectory(prefix='notice-tty-', dir='/private/tmp') as socket_root:
-        env = dict(HOME=str(home), PATH=str(command_bin)+':'+str(Path(tmux).parent)+':/usr/bin:/bin',
-            TMUX_TMPDIR=socket_root, TMPDIR=str(tmp_path), AGENTSTACK_HOME=str(install),
+    runtime.mkdir()
+    with running_herdr() as (_, client):
+        env = dict(HOME=str(home), PATH=str(command_bin)+':/usr/bin:/bin',
+            AGENTSTACK_HERDR_SOCKET=str(client.path), TMPDIR=str(tmp_path), AGENTSTACK_HOME=str(install),
             AGENTSTACK_RUNTIME_MODE='legacy', AGENTSTACK_RUNTIME_DIR=str(runtime),
             AGENTSTACK_SIGNALS_DIR=str(signals), AGENTSTACK_MAIL_HOME=str(tmp_path/'mail'),
             # 既定と異なる明示lockにし、実際の旧共有lockを参照させない。
@@ -544,19 +541,14 @@ def test_unchanged_watcher_delivers_into_real_tmux_tty_sink(tmp_path):
         read_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
         keep_fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
         pending, process = bytearray(), None
-        def terminal(*args):
-            return subprocess.run([tmux, '-f', '/dev/null', *args], env=env,
-                capture_output=True, text=True, timeout=10)
         try:
-            result = terminal('new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'ProbeReceiver',
-                              shlex.join(sink_arguments('--event-fifo', str(fifo))))
-            assert result.returncode == 0, result.stderr
-            pane_id = result.stdout.strip()
-            assert pane_id.startswith('%') and pane_id[1:].isdigit(), result.stdout
+            helper = install / 'bin/lib/herdr_agent_bindings.py'
+            command = [
+                '/bin/bash', '-c', '"$1" "$2" bind-current ProbeReceiver --owner-pid "$$" || exit; shift 2; exec "$@"',
+                'fixture', sys.executable, str(helper), *sink_arguments('--event-fifo', str(fifo)),
+            ]
+            target = client.launch('ProbeReceiver', runtime, command, env={**env, 'AGENTSTACK_PROJECT_KEY': 'probe'})
             assert receive_line(read_fd, pending)['event'] == 'sink_ready'
-            admission = subprocess.run([sys.executable, '-B', str(install/'bin/lib/runtime_tmux_consumer.py'),
-                'has-session', '-t', 'ProbeReceiver'],env=env,capture_output=True,text=True,timeout=10)
-            assert admission.returncode == 0, admission.stderr
             signal_file = signals / 'projects/probe/agents/ProbeReceiver/777.signal'
             signal_file.parent.mkdir(parents=True)
             signal_file.write_text(json.dumps(dict(message=dict(id=777, **{'from':'ProbeSender'},
@@ -574,9 +566,8 @@ def test_unchanged_watcher_delivers_into_real_tmux_tty_sink(tmp_path):
                 state = json.loads((runtime/'notify-state.json').read_text())
                 assert state['ProbeReceiver:777']['last_result'] == 'success'
                 assert not select.select([read_fd], [], [], .2)[0], 'duplicate receiver event'
-                screen = terminal('capture-pane', '-p', '-t', pane_id)
-                assert screen.returncode == 0, screen.stderr
-                assert 'measurement-ready' in screen.stdout and 'ORRERY Mail' not in screen.stdout
+                screen = client.read(target)
+                assert 'measurement-ready' in screen and 'ORRERY Mail' not in screen
                 assert process.poll() is None
         finally:
             if process is not None:
@@ -585,5 +576,4 @@ def test_unchanged_watcher_delivers_into_real_tmux_tty_sink(tmp_path):
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL); process.wait()
-            terminal('kill-server')  # 自分の一時socketだけ。
             os.close(read_fd); os.close(keep_fd)

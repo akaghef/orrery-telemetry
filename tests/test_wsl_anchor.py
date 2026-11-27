@@ -626,39 +626,28 @@ def test_interop_rechecks_the_order_when_the_cache_expires(interop_sockets, monk
 
 # --- what counts as work, in the dashboard --------------------------------------
 
-def _fake_tmux_run(outputs):
-    """Dashboard tmux transport stand-in, keyed by tmux subcommand."""
-    from types import SimpleNamespace
-
-    def run(argv, **kwargs):
-        result = outputs[argv[0]]
-        if isinstance(result, Exception):
-            raise result
-        return SimpleNamespace(**result)
-
-    return run
+def _terminal_inventory(rows):
+    return lambda *_: {name: {"pane_pid": pid} for name, pid in rows.items()}
 
 
 def test_work_counts_live_agent_processes_not_recorders(monkeypatch):
-    sep = server.SEP
-    panes = "\n".join([
-        f"RedCurie{sep}100",       # claude running (maybe waiting for approval)
-        f"BlueBohr{sep}200",       # codex running
-        f"GreyDirac{sep}300",      # agent exited: only a shell left (a recorder may be attached)
-        f"mail-watcher{sep}400",   # infra
-        f"warm-opus{sep}500",      # warm-up pool
-    ])
+    panes = {
+        "RedCurie": 100,       # claude running (maybe waiting for approval)
+        "BlueBohr": 200,       # codex running
+        "GreyDirac": 300,      # agent exited, but a shell is still present
+        "mail-watcher": 400,
+        "warm-opus": 500,
+    }
     names = {100: "bash", 101: "claude", 200: "bash", 201: "codex", 300: "bash",
              400: "bash", 401: "claude", 500: "bash", 501: "claude"}
     children = {100: [101], 200: [201], 400: [401], 500: [501]}
-    monkeypatch.setattr(server, "_tmux_run", _fake_tmux_run({"list-panes": {"returncode": 0, "stdout": panes, "stderr": ""}}))
+    monkeypatch.setattr(server.herdr_state, "observe", _terminal_inventory(panes))
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: (names, children))
     monkeypatch.setattr(wsl_anchor, "process_start_ticks", lambda pid: pid * 10)
     monkeypatch.setattr(server, "_wsl_anchor_module", lambda: wsl_anchor)
     reasons, pids, known = server._wsl_anchor_work()
     assert known and reasons == {"agents": 2}
     assert sorted(pids) == [[101, 1010], [201, 2010]]
-    assert "list-clients" not in server._wsl_anchor_work.__code__.co_consts
 
 
 def test_work_counts_the_claude_npm_entrypoint_but_not_other_node(tmp_path, monkeypatch):
@@ -675,9 +664,7 @@ def test_work_counts_the_claude_npm_entrypoint_but_not_other_node(tmp_path, monk
     monkeypatch.setattr(server, "Path", lambda path: proc if path == "/proc" else pathlib.Path(path))
     names = {100: "bash", 101: "node", 102: "node"}
     children = {100: [101]}
-    monkeypatch.setattr(server, "_tmux_run", _fake_tmux_run({"list-panes": {
-        "returncode": 0, "stdout": f"fixture{server.SEP}100", "stderr": "",
-    }}))
+    monkeypatch.setattr(server.herdr_state, "observe", _terminal_inventory({"fixture": 100}))
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: (names, children))
     monkeypatch.setattr(server, "_wsl_anchor_module", lambda: wsl_anchor)
     monkeypatch.setattr(wsl_anchor, "process_start_ticks", lambda pid: pid * 10)
@@ -687,31 +674,28 @@ def test_work_counts_the_claude_npm_entrypoint_but_not_other_node(tmp_path, monk
 
 
 def test_work_that_cannot_be_observed_is_unknown_not_empty(monkeypatch):
-    import subprocess as sp
+    from _herdr_fixture import HerdrError
 
     monkeypatch.setattr(server, "_wsl_anchor_module", lambda: wsl_anchor)
-    sep = server.SEP
-    # No tmux server: nothing can be running in it (known, empty).
-    for err in ("no server running on /tmp/tmux-1000/default\n",
-                "error connecting to /tmp/tmux-1000/default (No such file or directory)\n"):
-        monkeypatch.setattr(server, "_tmux_run", _fake_tmux_run({"list-panes": {
-            "returncode": 1, "stdout": "", "stderr": err}}))
-        assert server._wsl_anchor_work() == ({"agents": 0}, [], True)
-    # A socket that cannot be opened, or tmux missing right now: unknown.
-    monkeypatch.setattr(server, "_tmux_run", _fake_tmux_run({"list-panes": {
-        "returncode": 1, "stdout": "", "stderr": "error connecting to /tmp/tmux-1000/default (Permission denied)\n"}}))
-    assert server._wsl_anchor_work()[2] is False
-    monkeypatch.setattr(server, "_tmux_run", _fake_tmux_run({"list-panes": FileNotFoundError("tmux")}))
-    assert server._wsl_anchor_work()[2] is False
-    # tmux fails or hangs: unknown.
-    monkeypatch.setattr(server, "_tmux_run", _fake_tmux_run({"list-panes": {
-        "returncode": 1, "stdout": "", "stderr": "lost server"}}))
-    assert server._wsl_anchor_work()[2] is False
-    monkeypatch.setattr(server, "_tmux_run", _fake_tmux_run({"list-panes": sp.TimeoutExpired("tmux", 5)}))
-    assert server._wsl_anchor_work()[2] is False
-    # tmux answers but ps does not: unknown.
-    monkeypatch.setattr(server, "_tmux_run", _fake_tmux_run({"list-panes": {
-        "returncode": 0, "stdout": f"RedCurie{sep}100", "stderr": ""}}))
+
+    def raise_error(error):
+        def observe(*_):
+            raise error
+        monkeypatch.setattr(server.herdr_state, "observe", observe)
+
+    raise_error(HerdrError("HERDR_SERVER_NOT_RUNNING"))
+    assert server._wsl_anchor_work() == ({"agents": 0}, [], True)
+
+    for failure in (
+        PermissionError("socket denied"),
+        FileNotFoundError("herdr"),
+        HerdrError("HERDR_TRANSPORT_TIMEOUT"),
+        HerdrError("HERDR_PROTOCOL_MISMATCH"),
+    ):
+        raise_error(failure)
+        assert server._wsl_anchor_work()[2] is False
+
+    monkeypatch.setattr(server.herdr_state, "observe", _terminal_inventory({"RedCurie": 100}))
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: None)
     assert server._wsl_anchor_work()[2] is False
 
@@ -833,7 +817,7 @@ def test_a_real_async_launch_keeps_its_reservation_until_it_settles(tmp_path, mo
             mock.patch.object(server, "_bind_claude_child_cli_path", return_value="/fake/claude"), \
             mock.patch.object(server, "_mcp_call", side_effect=mcp), \
             mock.patch.object(server.subprocess, "Popen", return_value=Proc()), \
-            mock.patch.object(server, "_tmux_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), \
+            mock.patch.object(server, "_terminal_status", return_value="absent"), \
             mock.patch.object(server, "_spawn_launch_record", side_effect=record), \
             mock.patch.dict(server._SPAWN_LAUNCHES, {}, clear=True):
         result = server.do_spawn_held({"standalone": True, "name": "QuietCurie", "task": "work",
@@ -861,10 +845,10 @@ def test_page_lease_endpoint(tmp_path, monkeypatch):
 
 
 def test_shell_launchers_reserve_before_starting():
-    for name, marker in (("agent-start", 'SESSION="pending-$$"'), ("agent-start-codex", 'SESSION="codex-pending-$$"')):
+    for name, title in (("agent-start", 'Claude Code'), ("agent-start-codex", 'Codex')):
         text = (ROOT / "bin" / name).read_text(encoding="utf-8")
-        assert text.index("ags_wsl_reserve_launch agent-start") > text.index(marker)
-        assert text.index("ags_wsl_reserve_launch agent-start") < text.index("new-session")
+        assert text.index("ags_wsl_reserve_launch agent-start") > text.index(f'SESSION="{title}"')
+        assert text.index("ags_wsl_reserve_launch agent-start") < text.index('ags_herdr_start "$SESSION"')
 
 
 def _reserve_cli(state, *extra):

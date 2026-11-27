@@ -1,7 +1,7 @@
-"""Pane input protocol shared with ORRERY Telemetry's pane_submission.py.
+"""Guarded editor input shared by the Mail watcher and terminal controls.
 
-Use the live tmux socket's inode and pane ID, independently of the client,
-working directory, or provider. The lock can retain a digest of our pending
+Use the live terminal server's socket inode and terminal identity independently
+of the presenting client. The lock can retain a digest of a pending
 notice when the editor shows only its length, without storing its text.
 """
 from __future__ import annotations
@@ -15,13 +15,11 @@ import stat
 import subprocess
 import sys
 import time
-import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from unicodedata import category, east_asian_width
 
 
-METADATA = ('#{socket_path}\t#{pid}\t#{pane_id}\t#{pane_pid}\t#{cursor_y}\t#{pane_in_mode}'
-            '\t#{cursor_x}\t#{bracket_paste_flag}\t#{pane_current_command}')
 POLL = .06
 TIMEOUT = 5.0
 REDRAW_GRACE = 1.0
@@ -129,9 +127,17 @@ class Frame:
     wrapped_editor: bool = False
     paste_chars: int | None = None
     codex_queue_hint: bool = False
+    terminal_id: str | None = None
+    process_start: str | int | None = None
+    socket_epoch: tuple[int, int, int, int] | None = None
+    server_start: str | None = None
+    foreground_process_group_id: int | None = None
 
     @property
     def identity(self):
+        if self.terminal_id is not None:
+            return (self.socket, self.socket_epoch, self.server, self.server_start,
+                    self.terminal_id, self.process, self.process_start, self.foreground_process_group_id)
         return self.socket, self.server, self.pane, self.process
 
     @property
@@ -428,25 +434,12 @@ def _cursor_before_end(row, column):
     return column < width
 
 
-def frame(metadata, lines, pane):
-    fields = metadata.split('\t')
-    if (len(fields)!=9 or fields[2]!=pane or not re.fullmatch(r'%[0-9]+',pane)
-            or not all(fields[i].isdigit() for i in (1,3,4,5,6))
-            or fields[7] not in ('', '0', '1')):
-        return None
-    path=Path(fields[0])
-    if not path.is_absolute():
-        return None
-    server,process,cursor,mode,column=map(int,(fields[1],*fields[3:7]))
-    if not server or not process:
-        return None
-    base=(path,server,pane,process)
-    bracketed = fields[7] == '1' if fields[7] else None
-    command = fields[8].rsplit('/', 1)[-1].lower().lstrip('-').removesuffix('.exe')
+def frame_from_screen(base, lines, *, cursor, column, mode, bracketed, command):
+    command = command.rsplit('/', 1)[-1].lower().lstrip('-').removesuffix('.exe')
     unavailable = Frame(*base, None, False, bracketed=bracketed, foreground_command=command)
-    if mode or cursor>=len(lines):
+    if mode or not 0 <= cursor < len(lines) or column < 0:
         return unavailable
-    # tmux adds a link target to the styled capture, separate from its visible text.
+    # A styled capture may include hyperlink escape sequences.
     lines=[OSC8.sub('',line) for line in lines]
     plain=[SGR.sub('',line) for line in lines]
     slash_view = _slash_view(plain)
@@ -779,15 +772,19 @@ def try_lock(observed):
     if (not stat.S_ISSOCK(socket.st_mode) or socket.st_uid!=os.getuid()
             or not stat.S_ISDIR(directory.st_mode) or directory.st_uid!=os.getuid()
             or directory.st_mode&0o077):
-        raise OSError('unsafe tmux input lock location')
-    key=hashlib.sha256(f'{socket.st_dev}:{socket.st_ino}:{observed.server}:{observed.pane}'.encode()).hexdigest()
+        raise OSError('unsafe terminal input lock location')
+    epoch = (directory.st_dev, directory.st_ino, socket.st_dev, socket.st_ino)
+    if observed.socket_epoch is not None and epoch != observed.socket_epoch:
+        raise OSError('terminal input socket changed')
+    target = observed.terminal_id if observed.terminal_id is not None else observed.pane
+    key=hashlib.sha256(f'{socket.st_dev}:{socket.st_ino}:{observed.server}:{target}'.encode()).hexdigest()
     lock=path.parent/('.orrery-input-'+key)
     fd=os.open(lock,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
     try:
         info=os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or
                 info.st_nlink!=1 or info.st_mode&0o077):
-            raise OSError('unsafe tmux input lock')
+            raise OSError('unsafe terminal input lock')
         try:
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
@@ -799,20 +796,66 @@ def try_lock(observed):
         raise
 
 
-def metadata_command(pane):
-    return ['display-message','-p','-t',pane,METADATA]
+class EditorCapabilityUnavailable(RuntimeError):
+    """The terminal server cannot prove that the input operation is safe."""
 
 
-def screen_command(pane):
-    return ['capture-pane','-e','-p','-t',pane]
+class HerdrEditor:
+    """Apply the shared editor submission protocol to a pinned Herdr terminal."""
 
+    def __init__(self, client, target, *, admit, effect_context=nullcontext, deadline=None):
+        self.client = client
+        self.target = target
+        self.admit = admit
+        self.effect_context = effect_context
+        self._timing = {} if deadline is None else {'deadline': deadline}
+        self.last_observation = None
 
-def capture(command,pane):
-    result=command(*metadata_command(pane),';',*screen_command(pane))
-    if result.returncode:
-        return None
-    metadata,separator,screen=result.stdout.partition('\n')
-    return frame(metadata,screen.splitlines(),pane) if separator else None
+    @property
+    def last_lines(self):
+        return self.last_observation.lines if self.last_observation is not None else None
+
+    def capture(self):
+        self.last_observation = None
+        try:
+            observed = self.client.editor_snapshot(self.target, **self._timing)
+        except RuntimeError as exc:
+            if getattr(exc, 'remote_code', None) in {'unknown_method', 'invalid_request', 'method_not_found'}:
+                raise EditorCapabilityUnavailable from exc
+            raise
+        if observed is None:
+            return None
+        self.last_observation = observed
+        target = self.target
+        base = (self.client.path, target.server_pid, target.pane_id, target.pid)
+        frame = frame_from_screen(base, observed.lines, cursor=observed.cursor_y,
+                                  column=observed.cursor_x, mode=observed.copy_mode,
+                                  bracketed=observed.bracketed_paste, command=observed.foreground_command)
+        return replace(frame, terminal_id=target.terminal_id, process_start=target.process_start,
+                       socket_epoch=target.socket_identity, server_start=target.server_start,
+                       foreground_process_group_id=observed.foreground_process_group_id)
+
+    def prepare(self, text):
+        return not MULTILINE_CONTROLS.search(text)
+
+    def paste(self, text):
+        observation = self.last_observation
+        if observation is None:
+            return False
+        with self.effect_context():
+            return self.admit() and self.client.paste_if_bracketed(self.target, text, observation, **self._timing)
+
+    def press_key(self, key):
+        observation = self.last_observation
+        if observation is None:
+            return False
+        with self.effect_context():
+            return self.admit() and self.client.send_keys_guarded(
+                self.target, (key,), revision=observation.revision,
+                foreground_process_group_id=observation.foreground_process_group_id, **self._timing)
+
+    def discard(self):
+        pass
 
 
 def _notice_paste_digest(view, text):
@@ -849,8 +892,8 @@ def same_notice(view,text):
     return not remaining
 
 
-def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=None):
-    """Watcher path. Refused means a prompt was never pasted."""
+def submit_terminal(terminal, admit, text, *, deadline=None, on_wait=None, claim_handoff=None, operator=False):
+    """Submit a confirmed draft. Refused means a prompt was never pasted."""
     end=time.monotonic()+TIMEOUT if deadline is None else deadline
     fd=None
     pasted=False
@@ -861,7 +904,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
         return status
 
     def capture_input():
-        view = capture(command,pane)
+        view = terminal.capture()
         return confirm_wrapped_editor(view) if needs_wrapped_editor(view, text) else view
 
     def capture_draft(identity):
@@ -879,7 +922,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
         return view
 
     try:
-        current=capture(command,pane)
+        current=terminal.capture()
         if current is None:
             return defer('refused', 'input_not_found')
         fd=try_lock(current)
@@ -890,6 +933,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
         before=capture_draft(current.identity)
         if not before or before.identity!=current.identity:
             return defer('refused', 'pane_changed')
+        if before.bracketed is False:
+            return defer('refused', 'paste_unavailable')
         if before.draft is None:
             return defer('refused', 'input_not_found')
         if before.waiting:
@@ -905,17 +950,16 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
             return (bool(digest) and view.editor == before.editor and _matches_paste_summary(view, text)
                     and os.pread(fd, len(digest)+1, 0) == digest)
 
-        if resuming and not same_draft(before):
+        if resuming and (operator or not same_draft(before)):
             return defer('refused', 'editor_not_empty')
-        if not before.allows_paste(text):
+        if not before.allows_paste(text, operator=operator):
             return defer('refused', 'paste_unavailable')
         if resuming and claim_handoff is not None and not claim_handoff(resuming=True):
             return defer('refused', 'pane_changed')
-        name=None if resuming else 'orrery-submit-'+uuid.uuid4().hex
         pasted=resuming
         try:
-            if name is not None:
-                if command('load-buffer','-b',name,'-',input=text).returncode:
+            if not resuming:
+                if not terminal.prepare(text):
                     return defer('refused', 'load_buffer_failed')
                 if time.monotonic()>=end:
                     return defer('refused', 'submission_deadline')
@@ -924,7 +968,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                 current=capture_draft(before.identity)
                 if not current or current.identity!=before.identity:
                     return defer('refused', 'pane_changed')
-                if not current.empty or not current.allows_paste(text):
+                if not current.empty or not current.allows_paste(text, operator=operator):
                     return defer('refused', 'editor_changed')
                 if claim_handoff is not None and not claim_handoff(resuming=False):
                     return defer('unknown', 'prior_delivery_unconfirmed')
@@ -932,17 +976,17 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                     os.ftruncate(fd, 0)
                     os.pwrite(fd, digest, 0)
                 pasted=True  # A timeout after the command starts cannot prove absence.
-                if command('paste-buffer','-r','-p','-d','-b',name,'-t',pane).returncode:
+                if not terminal.paste(text):
                     return defer('unknown', 'paste_failed')
             previous=None
             problem=None
-            menu_wait = SlashMenuWait(text)
+            menu_wait = SlashMenuWait(text, operator=operator)
             def confirmed_draft(view):
                 return (not resuming or same_draft(view)) and menu_wait.ready(view)
             while time.monotonic()<end:
                 view=capture_input()
                 if not view or view.identity!=before.identity:return defer('unknown', 'pane_changed')
-                problem=completion_problem(view,text)
+                problem=completion_problem(view,text,operator=operator)
                 choice=(view.draft,view.selected_command) if confirmed_draft(view) or problem=='completion-mismatch' else None
                 if choice is not None and choice==previous:
                     if not admit():
@@ -954,11 +998,11 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                         return defer('unknown', 'pane_changed')
                     confirmed = confirmed_draft(view)
                     if (view.draft,view.selected_command)==choice:
-                        if mismatched_command(view,text):
+                        if mismatched_command(view,text,operator=operator):
                             return defer('unknown', 'completion_mismatch')
                         if confirmed and time.monotonic()<end:
-                            key = 'Tab' if view.codex_queue_hint else 'C-m'
-                            if command('send-keys','-t',pane,key).returncode:
+                            key = 'tab' if view.codex_queue_hint else 'enter'
+                            if not terminal.press_key(key):
                                 return defer('unknown', 'enter_failed')
                             entered_from = view
                             break
@@ -969,18 +1013,22 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                 return defer('unknown', reason)
             confirmation = SubmissionConfirmation(entered_from, text)
             while time.monotonic()<end:
-                view=capture(command,pane)
+                view=terminal.capture()
                 if not view or view.identity!=before.identity:return defer('unknown', 'pane_changed')
                 if confirmation.accepted(view):
+                    if not admit():
+                        return defer('unknown', 'pane_changed')
                     if digest:
                         os.ftruncate(fd, 0)
                     return 'accepted'
                 time.sleep(POLL)
             return defer('unknown', 'enter_not_confirmed')
         finally:
-            if name is not None:
-                try:command('delete-buffer','-b',name)
+            if not resuming:
+                try:terminal.discard()
                 except (OSError,RuntimeError,subprocess.TimeoutExpired):pass
+    except EditorCapabilityUnavailable:
+        return defer('unknown' if pasted else 'refused', 'herdr_editor_unavailable')
     except (OSError,RuntimeError,subprocess.TimeoutExpired):
         return defer('unknown' if pasted else 'refused', 'terminal_unavailable')
     finally:

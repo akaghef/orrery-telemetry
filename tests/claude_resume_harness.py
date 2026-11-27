@@ -1,21 +1,26 @@
 """A local Mail stand-in and a runner for the login-shell body do_resume builds.
 
-The tests execute the real command tmux would run, with a synthetic Claude CLI,
+The tests execute the generated login-shell command in a real Herdr PTY with a synthetic Claude CLI,
 so their assertions are about what it does, not about its text.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import http.server
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 
 import pytest
 
 from dashboard import server
 from _cleanup_mail import cleanup_mail_server
+from _herdr_fixture import ROOT, running_herdr, wait_until
+from _herdr_resume_pty import ResumePty
+from herdr_agent_bindings import AgentBindings
 
 
 class StandInMail(http.server.BaseHTTPRequestHandler):
@@ -80,33 +85,59 @@ def mail(monkeypatch):
         httpd.server_close()
 
 
-def run_resumed(launches, tmp_path, cli_body, env=None):
-    """Execute the produced login-shell body with a synthetic Claude CLI."""
+def bind_terminal(herdr, cwd, runtime, name, project):
+    target = herdr.launch(
+        "Existing test agent", cwd,
+        ["/bin/bash", "-c", '"$1" "$2" bind-current "$3" --owner-pid "$$" && exec /bin/sleep 60',
+         "existing", sys.executable, str(ROOT / "bin/lib/herdr_agent_bindings.py"), name],
+        {"AGENTSTACK_HERDR_SOCKET": str(herdr.path), "AGENTSTACK_RUNTIME_DIR": str(runtime),
+         "AGENTSTACK_PROJECT_KEY": project},
+    )
+    wait_until(lambda: AgentBindings(runtime, herdr).resolve(name))
+    return target
+
+
+def run_resumed(launches, tmp_path, cli_body, *, herdr=None, bind_current=True, cleanup_endpoint=None):
+    """Execute the produced login shell and collect the real provider exit status."""
     cli = Path(server.ABS_CLAUDE)
     cli.write_text("#!/bin/bash\n" + cli_body, encoding="utf-8")
     cli.chmod(0o700)
-    # The login shell puts ~/.local/bin first. A stand-in tmux there keeps the
-    # command away from any real tmux server; it lists FAKE_TMUX_PANES,
-    # or fails when FAKE_TMUX_FAIL is set.
-    bin_dir = tmp_path / "empty-home" / ".local" / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    fake_tmux = bin_dir / "tmux"
-    fake_tmux.write_text('#!/bin/bash\n[[ -n "${FAKE_TMUX_FAIL:-}" ]] && exit 1\n'
-                         '[[ "$1" == list-panes ]] && printf "%s" "${FAKE_TMUX_PANES:-}"\nexit 0\n',
-                         encoding="utf-8")
-    fake_tmux.chmod(0o700)
-    # A tmux server's global environment can carry another agent's model.
-    environment = {**os.environ, "CLAUDE_CHILD_MODEL": "ambient-child-model",
-                   "AGENTSTACK_CLAUDE_MODEL": "ambient-model"}
-    environment.pop("TMUX", None)
-    environment.pop("TMUX_PANE", None)
-    environment.update(env or {})
-    from _fake_tmux_transport import add_transport_evidence
-    pane=environment.get('TMUX_PANE')
-    add_transport_evidence(bin_dir,environment,inherited=bool(environment.get('TMUX')))
-    if pane is not None:environment['TMUX_PANE']=pane
-    return subprocess.run(["/bin/bash", "-c", launches[-1][-1]], cwd=tmp_path, env=environment,
-                          capture_output=True, text=True, timeout=60)
+    environment = {"HOME": os.environ["HOME"], "PATH": os.environ["PATH"],
+                   "CLAUDE_CHILD_MODEL": "ambient-child-model", "AGENTSTACK_CLAUDE_MODEL": "ambient-model",
+                   "AGENTSTACK_PYTHON": sys.executable}
+    Path(environment["HOME"]).mkdir(exist_ok=True)
+    arguments = iter(launches[-1])
+    for argument in arguments:
+        if argument != "-e":
+            argv = [argument, *arguments]
+            break
+        key, value = next(arguments).split("=", 1)
+        environment[key] = value
+    else:
+        raise AssertionError("expected generated login-shell argv")
+    stdout, stderr, completion = (tmp_path / name for name in ("resume.stdout", "resume.stderr", "resume.exit"))
+    wrapper = """
+stdout="$1"; stderr="$2"; mode="$3"; python="$4"; bindings="$5"; endpoint="$6"
+shift 6
+if [[ "$mode" == "yes" ]]; then
+  "$python" "$bindings" bind-current "$AGENT_NAME" --owner-pid "$$" || exit 1
+fi
+if [[ -n "$endpoint" ]]; then export AGENTSTACK_HERDR_SOCKET="$endpoint"; fi
+exec "$@" >"$stdout" 2>"$stderr"
+"""
+    with (running_herdr() if herdr is None else nullcontext((None, herdr))) as (_, client):
+        pty = ResumePty(client)
+        target = pty.launch(
+            tmp_path,
+            ["/bin/bash", "-c", wrapper, "resume", str(stdout), str(stderr),
+             "yes" if bind_current else "no", sys.executable, str(ROOT / "bin/lib/herdr_agent_bindings.py"),
+             str(cleanup_endpoint or ""), *argv],
+            environment, completion,
+        )
+        status = pty.exit_status(target, completion, timeout=60)
+        return subprocess.CompletedProcess(
+            argv, status, stdout.read_text() if stdout.exists() else "", stderr.read_text() if stderr.exists() else "",
+        )
 
 
 @pytest.fixture

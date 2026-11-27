@@ -193,12 +193,12 @@ def test_managed_two_entries_native_hooks_proxy_guard_and_parent_result(tmp_path
                 assert reserved.returncode==0,reserved.stderr
                 class Transport:
                     identity=(1,2);path=tmp_path/'not-a-socket'
-                    def command(self,*args):
-                        self.argv=args[-1];return subprocess.CompletedProcess([],0,'','')
+                    def launch(self,name,cwd,argv,*,env):
+                        self.argv=argv;self.env=env
                 transport=Transport()
                 await handoff(parent,root,slot='worker',cwd=work,task=task.read_text(),resources=['note.py'],transport=transport)
-                invoked=await asyncio.to_thread(subprocess.run,['/bin/bash','-c',transport.argv],cwd=work,
-                    env=environment(parent,AGENTSTACK_RUNTIME_MODE='fresh',AGENTSTACK_PYTHON=sys.executable),
+                invoked=await asyncio.to_thread(subprocess.run,transport.argv,cwd=work,
+                    env=environment(parent,**transport.env),
                     text=True,capture_output=True,timeout=90)
                 assert invoked.returncode==0,invoked.stdout+invoked.stderr
                 _,base,_=family(child);observed=status(child,base)
@@ -224,7 +224,7 @@ def test_managed_two_entries_native_hooks_proxy_guard_and_parent_result(tmp_path
                 manifest.write_bytes(original)
                 (tmp_path/'managed-proof.json').write_text(json.dumps(dict(program=program,real_entries=True,
                     real_generators=True,synthetic_native=True,actual_plugins=True,current_guard=True,parent_result=True,
-                    notifications_connected=False,actual_tmux=False)))
+                    notifications_connected=False,actual_herdr=False)))
             finally:cleanup()
     asyncio.run(run())
 
@@ -342,12 +342,12 @@ for common_hook in ('check-agent-registered.sh','release-file-reservation.sh'):
             monkeypatch.setenv('AGENTSTACK_'+provider.upper()+'_BIN',str(binary))
             class Transport:
                 identity=(1,2);path=tmp_path/'synthetic-socket'
-                def command(self,*args):
-                    self.argv=args[-1];return subprocess.CompletedProcess([],0,'','')
+                def launch(self,name,cwd,argv,*,env):
+                    self.argv=argv;self.env=env
             transport=Transport()
             await handoff(parent,ROOT,slot='worker',cwd=work,task=task.read_text(),resources=['note.py'],transport=transport)
-            result=await asyncio.to_thread(subprocess.run,['/bin/bash','-c',transport.argv],cwd=work,
-                env=environment(parent,AGENTSTACK_RUNTIME_MODE='fresh',AGENTSTACK_PYTHON=sys.executable),
+            result=await asyncio.to_thread(subprocess.run,transport.argv,cwd=work,
+                env=environment(parent,**transport.env),
                 capture_output=True,text=True,timeout=75)
             assert result.returncode==0,result.stdout+result.stderr
             _,base,_=family(child)

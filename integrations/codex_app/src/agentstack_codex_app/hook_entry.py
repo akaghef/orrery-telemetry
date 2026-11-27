@@ -301,7 +301,7 @@ def hook_output(
                     f"agent_id={agent_id} before other agentstack tools. The "
                     "returned process binding is the only authoritative identity "
                     "for the life of the task. Do not infer identity from "
-                    "AGENT_NAME, TMUX, TMUX_PANE, or pane titles. If bootstrap "
+                    "AGENT_NAME, HERDR_SOCKET_PATH, HERDR_PANE_ID, or pane titles. If bootstrap "
                     "fails, identity is unknown; stop coordination instead of "
                     "falling back."
                 ),

@@ -277,7 +277,7 @@ def codex_config_overrides(root, plan, config):
     return [*overrides, '-c', 'skills.config=' + value]
 
 
-def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=None):
+def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=None, from_launch=None):
     root = root_path(wrapper_root)
     cwd = Path(cwd).resolve(strict=True)
     if not cwd.is_dir() or provider not in {'claude', 'codex', 'dsh', 'hermes'}:raise B1Error('FRESH_LAUNCH_ARGUMENTS_INVALID')
@@ -293,12 +293,22 @@ def launch(client, wrapper_root, provider, cwd, *, session_id=None, persistent=N
     base = layout(client)
     with operation(base):
         current = base / 'current.json'
+        previous_run=None
         if current.exists() or current.is_symlink():
             previous = _read_private(current)
             previous_run = base / 'runs' / native_id(previous.get('launch_id'))
             _directory(previous_run)
             if read_run_end(client, previous_run) is None:
                 raise B1Error('FRESH_LAUNCH_OUTCOME_UNKNOWN', launch_id=previous_run.name)
+        if from_launch is not None:
+            if previous_run is None or previous_run.name!=native_id(from_launch) or not session_id:
+                raise B1Error('FRESH_TERMINAL_TARGET_CHANGED')
+            previous_receipt=_read_private(previous_run/'session.json')
+            pinned(client,previous_receipt)
+            if (previous_receipt.get('launch_id')!=previous_run.name or
+                    previous_receipt.get('native_session_id')!=session_id or
+                    previous_receipt.get('provider')!=provider):
+                raise B1Error('FRESH_NATIVE_SESSION_MISMATCH')
         home, binary, plan = provider_setup(client, root, provider, persistent=persistent)
         if session_id is not None:
             if managed:

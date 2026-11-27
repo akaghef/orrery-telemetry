@@ -1,4 +1,4 @@
-"""classify(): which tmux sessions count as a running agent."""
+"""classify(): which Herdr terminals count as a running agent."""
 
 from __future__ import annotations
 

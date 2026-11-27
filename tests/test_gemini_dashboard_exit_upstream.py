@@ -33,48 +33,34 @@ def test_antigravity_process_pid_uses_shared_program_matcher() -> None:
 
 def test_dashboard_exit_interrupts_only_delegated_antigravity_runtime(monkeypatch) -> None:
     killed: list[tuple[int, signal.Signals]] = []
-    sent: list[list[str]] = []
+    from _exit_terminal import ExitTerminal
 
-    monkeypatch.setattr(
-        server,
-        "lookup_agent",
-        lambda name, _rows=[
-            {
-                "name": "GrayKepler",
-                "category": "agent",
-                "attached": False,
-            }
-        ]: next((r for r in _rows if r['name'] == name), None),
-    )
-    monkeypatch.setattr(server, "_has_session", lambda _name: True)
+    terminal = ExitTerminal(monkeypatch, server, "GrayKepler", editor="agy")
+    terminal.state["environment"]["AGENTSTACK_RESERVED_IDENTITY"] = "1"
+    monkeypatch.setattr(server, "lookup_agent", lambda *_a, **_k: {"category": "agent", "attached": False})
     monkeypatch.setattr(server, "_agent_program", lambda _name: "antigravity")
-    monkeypatch.setattr(
-        server,
-        "_tmux_session_env",
-        lambda _name, key: "1" if key == "AGENTSTACK_RESERVED_IDENTITY" else "",
-    )
     monkeypatch.setattr(server, "_fresh_agent_process_pid", lambda *_args: 73010)
     _capture_exit_kills(monkeypatch, killed)
 
-    class _Done:
-        returncode = 0
-        stdout = ""
-        stderr = ""
+    provider = SimpleNamespace(pid=73010)
 
-    def fake_run(argv, **_kwargs):
-        if argv[:2] == ["tmux", "send-keys"]:
-            sent.append(argv)
-        return _Done()
+    original_target = terminal.target
 
-    monkeypatch.setattr(server.subprocess, "run", fake_run)
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, None, server, fake_run)
+    def target(terminal_id, *, expected_pid):
+        assert terminal_id == original_target.terminal_id
+        assert expected_pid == 73010
+        return provider
+
+    # Keep the ordinary lookup fixture pinned while exposing the native process
+    # revalidation calls made by the direct headless interrupt path.
+    monkeypatch.setattr(server.herdr_state, "client", lambda: SimpleNamespace(
+        target=target, refresh=lambda candidate: candidate))
 
     result = server.do_exit("GrayKepler")
 
     assert result["ok"] is True
     assert killed == [(73010, signal.SIGINT)]
-    assert not sent
+    assert terminal.mutations == []
     assert "interrupt-sent" in result["actions"]
     assert "provider-headless:antigravity" in result["actions"]
 
@@ -148,16 +134,16 @@ def test_interactive_exit_requires_an_empty_composer_and_verified_command(
     from _exit_terminal import ExitTerminal
     terminal = ExitTerminal(monkeypatch, server, "GrayHopper", editor="agy",
                             screen=screen, after_paste=after_paste)
-    monkeypatch.setattr(server, "lookup_agent", lambda _: {"category": "agent", "attached": False})
+    monkeypatch.setattr(server, "lookup_agent", lambda *args, **kwargs: {"category": "agent", "attached": False})
     monkeypatch.setattr(server, "_agent_program", lambda _: "antigravity")
-    monkeypatch.setattr(server, "_tmux_session_env", lambda *_: "")
+    monkeypatch.setattr(server, "_terminal_session_env", lambda *_: "")
 
     result = server.do_exit("GrayHopper")
 
     if error is None:
         assert result["ok"] is True
         assert "exit-sent" in result["actions"]
-        assert terminal.mutations == [("paste", "/exit"), ("send-keys", "-t", "%41", "C-m")]
+        assert terminal.mutations == [("paste", "/exit"), ("key", "enter")]
     else:
         assert result["ok"] is False
         assert error in result["error"]
@@ -194,11 +180,10 @@ def test_antigravity_history_fails_closed_without_cross_provider_lookup(monkeypa
 
 
 def test_jump_preserves_finished_antigravity_shell_instead_of_resuming(monkeypatch) -> None:
-    opened: list[list[str]] = []
+    opened: list[tuple[list[str], str]] = []
 
     monkeypatch.setattr(server, "_agent_program", lambda _name: "antigravity")
     monkeypatch.setattr(server, "_terminal_adapter", lambda: "terminal")
-    monkeypatch.setattr(server, "_focus_existing_terminal", lambda _name: False)
     monkeypatch.setattr(
         server,
         "lookup_agent",
@@ -210,28 +195,25 @@ def test_jump_preserves_finished_antigravity_shell_instead_of_resuming(monkeypat
 
     monkeypatch.setattr(server, "do_resume", forbidden_resume)
 
-    class _Done:
-        returncode = 0
-        stdout = ""
-        stderr = ""
+    from _exit_terminal import ExitTerminal
 
-    def fake_run(argv, **_kwargs):
-        if argv[:2] == ["tmux", "has-session"]:
-            return _Done()
-        if argv[:2] == ["tmux", "kill-session"]:
-            raise AssertionError("finished Antigravity shell must not be killed on jump")
-        raise AssertionError(f"unexpected command: {argv}")
+    terminal = ExitTerminal(monkeypatch, server, "GrayHopper", editor="agy")
 
     def fake_open(argv, title):
-        opened.append(argv)
+        opened.append((argv, title))
         return {"ok": True, "adapter": "terminal"}
 
-    monkeypatch.setattr(server.subprocess, "run", fake_run)
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, None, server, fake_run, sessions={"$1": "GrayHopper"})
-    monkeypatch.setattr(server, "_open_terminal_tmux", fake_open)
+    monkeypatch.setattr(server, "_open_terminal", fake_open)
 
     result = server.do_jump("GrayHopper")
 
     assert result["ok"] is True
-    assert opened == [["tmux", "attach", "-d", "-t", "=GrayHopper"]]
+    target = terminal.target
+    assert opened == [([sys.executable, str(server.Path(server.HOOKS_DIR).parent / "bin" / "agentstack-herdr"),
+                        "--socket", str(terminal.path), "attach", target.terminal_id,
+                        "--expected-pid", str(target.pid), "--expected-start", target.process_start,
+                        "--server-pid", str(target.server_pid), "--server-start", target.server_start,
+                        "--socket-identity", "1:2:3:4", "--pane-hint", target.pane_id,
+                        "--takeover", "--registry-directory", server.RUNTIME_DIR,
+                        "--registered-name", "GrayHopper", "--registered-project", server._project_key()], "GrayHopper")]
+    assert terminal.mutations == []

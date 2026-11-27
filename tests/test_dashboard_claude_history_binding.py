@@ -3,18 +3,15 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 import shlex
 import sqlite3
-import subprocess
-import time
 
 import pytest
 
 from dashboard import server
 from test_dashboard_history_binding_route import http  # noqa: F401 (fixture)
-from test_legacy_default_tmux_compatibility import native_default  # noqa: F401 (fixture)
+from _herdr_fixture import running_herdr, wait_until
 
 AGENT = "ExactClaude"
 SID = "125687ab-1111-4222-8333-123456789abc"
@@ -25,6 +22,7 @@ RECEIPT_TS = "2026-11-04T15:00:00"
 @pytest.fixture
 def binding(tmp_path, monkeypatch):
     project = str(tmp_path / "workspace")
+    Path(project).mkdir()
     db = tmp_path / "fixture.sqlite3"
     with sqlite3.connect(db) as con:
         con.executescript("""
@@ -199,7 +197,7 @@ def test_registration_provider_change_revokes_binding(binding):
 
 
 @pytest.mark.parametrize("created_delta,expected", [(-1, "bound"), (0, "bound"), (1, "stale")])
-def test_receipt_older_than_current_tmux_session_is_stale(binding, created_delta, expected):
+def test_receipt_older_than_current_herdr_terminal_is_stale(binding, created_delta, expected):
     created = datetime.fromisoformat(RECEIPT_TS).timestamp() + created_delta
     result = server._claude_history_binding(AGENT, session_created=created)
     assert result["history_binding"] == expected
@@ -210,12 +208,15 @@ def test_receipt_older_than_current_tmux_session_is_stale(binding, created_delta
         assert result["history_binding_reason_code"] == "receipt_predates_session"
 
 
-def test_conversation_resume_binds_reader_to_the_launched_tmux_session(binding, http, native_default, monkeypatch, tmp_path):
-    tmux, socket, _, _ = native_default
-    wrapper = tmp_path / "tmux"
-    wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(tmux)} -f /dev/null \"$@\"\n")
-    wrapper.chmod(0o700)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+@pytest.fixture
+def herdr_server(monkeypatch):
+    with running_herdr() as (_, client):
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(client.path))
+        yield client
+
+
+def test_conversation_resume_binds_reader_to_the_launched_herdr_terminal(binding, http, herdr_server, monkeypatch, tmp_path):
+    client = herdr_server
     monkeypatch.setenv("AGENTSTACK_CHILD_RESUME_HELPER", str(Path(server.HOOKS_DIR) / "child_resume.py"))
     runtime = binding["indices"].parent
     monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
@@ -237,21 +238,13 @@ def test_conversation_resume_binds_reader_to_the_launched_tmux_session(binding, 
     cli = tmp_path / "fixture-claude"
     argv = tmp_path / "argv"
     cli.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(argv))}\n"
-                   "printf '\\033]2;* Fixture\\007'\nexec /bin/sleep 30\n")
+                   "printf '\\033]2;* Fixture\\007'\nexec /bin/sleep 300\n")
     cli.chmod(0o700)
     monkeypatch.setattr(server, "ABS_CLAUDE", str(cli))
 
-    def command(*args):
-        return subprocess.run([tmux, "-S", str(socket), *args], capture_output=True, text=True, timeout=8)
-
-    def wait_for_claude():
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            state = server.tmux_state().get(AGENT, {})
-            if state.get("title") == "* Fixture":
-                return state
-            time.sleep(0.02)
-        pytest.fail("fixture Claude did not start")
+    def claude_state():
+        state = server.terminal_sessions().get(AGENT, {})
+        return state if state.get("title") == "* Fixture" else None
 
     def read_binding():
         status, body = http(f"/api/agents/{AGENT}/history-binding")
@@ -261,7 +254,7 @@ def test_conversation_resume_binds_reader_to_the_launched_tmux_session(binding, 
     result = server.do_resume(AGENT, open_terminal=False)
     assert result["ok"] and result["resume_mode"] == "conversation_only", result
     assert result["mail_reason"] == "retention_expired"
-    state = wait_for_claude()
+    state = wait_until(claude_state)
     assert argv.read_text().splitlines()[:2] == ["--resume", SID]
     assert state["mail_disabled"] == "1"
     assert server._claude_history_binding(AGENT, session_created=state["created"])["history_binding"] == "stale"
@@ -271,15 +264,21 @@ def test_conversation_resume_binds_reader_to_the_launched_tmux_session(binding, 
     assert '"content": "fixture"' in Path(row["transcript_path"]).read_text()
     assert binding["path"].read_bytes() == original
 
-    # Keep the server alive while replacing the same-named tmux session.
-    assert command("new-session", "-d", "-s", "FixtureKeep", "/bin/sleep 30").returncode == 0
-    assert command("kill-session", "-t", state["session_id"]).returncode == 0
-    assert command("new-session", "-d", "-s", AGENT, "-e", "AGENTSTACK_MAIL_DISABLED=1", str(cli)).returncode == 0
-    replacement = wait_for_claude()
+    # Replace the terminal while the Herdr server stays alive. The old receipt
+    # must remain stale even when copied into an exact new binding for this name.
+    client.close(server._terminal_target(AGENT, client))
+    wait_until(lambda: AGENT not in server.terminal_sessions())
+    result = server._launch_terminal_resume(
+        str(tmp_path), [str(cli)],
+        {"AGENTSTACK_PROJECT_KEY": binding["record"]["project_key"],
+         "AGENTSTACK_MAIL_DISABLED": "1",
+         "AGENTSTACK_MAIL_DISABLED_REASON": "retention_expired",
+         "AGENTSTACK_CLAUDE_CONVERSATION_RECEIPT": state["claude_conversation_receipt"]},
+        title=AGENT, open_terminal=False,
+    )
+    assert result["ok"], result
+    replacement = wait_until(claude_state)
     assert replacement["session_id"] != state["session_id"]
-    copied = command("set-option", "-t", replacement["session_id"],
-                     server.claude_history.CONVERSATION_RESUME_OPTION, state["claude_conversation_receipt"])
-    assert copied.returncode == 0, copied.stderr
     row = read_binding()
     assert row["history_binding"] == "stale" and row["transcript_path"] is None
 
@@ -290,7 +289,7 @@ def test_conversation_resume_receipt_does_not_refresh_another_binding(binding, c
     registration = server._claude_registration(AGENT)
     created = int(datetime.fromisoformat(RECEIPT_TS).timestamp()) + 1
     receipt = server.claude_history.conversation_resume_receipt(
-        registration, SID, str(binding["transcript"]), tmux_id="$1", created=created, tmux_pid=123)
+        registration, SID, str(binding["transcript"]), terminal_id="term_fixture", created=created, process_id=123)
     name = AGENT
     if changed == "agent":
         name = "OtherFixtureClaude"
@@ -303,7 +302,7 @@ def test_conversation_resume_receipt_does_not_refresh_another_binding(binding, c
         transcript.write_text(json.dumps({"type": "user", "sessionId": OTHER_SID}) + "\n")
         rewrite(binding, session_id=OTHER_SID, transcript_path=str(transcript))
     assert server._claude_registration(name)["project_key"] == project
-    result = server._claude_history_binding(name, session_created=created, conversation_resume=("$1", 123, receipt))
+    result = server._claude_history_binding(name, session_created=created, conversation_resume=("term_fixture", 123, receipt))
     assert result["history_binding"] == "stale" and result["transcript_path"] is None
 
 
@@ -342,11 +341,11 @@ def test_build_agents_exports_binding_for_claude(binding, monkeypatch, surface):
         "title": "", "activity": 123, "cmd": "claude", "attached": False,
         "created": datetime.fromisoformat(RECEIPT_TS).timestamp() + (1 if surface == "stale" else -1),
     }}
-    for name, value in (("tmux_state", sessions), ("agentmail_state", ({}, {})),
+    for name, value in (("terminal_sessions", sessions), ("agentmail_state", ({}, {})),
                         ("_codex_app_runtimes", {}), ("_deliverables_index", {}),
                         ("_persistent_profiles", {}), ("_name_substitutions", {})):
         monkeypatch.setattr(server, name, lambda value=value: value)
-    monkeypatch.setattr(server, "_tmux_row_state", lambda *a: ("claude-code", "agent", True, None))
+    monkeypatch.setattr(server, "_terminal_row_state", lambda *a: ("claude-code", "agent", True, None))
     monkeypatch.setattr(server, "_agent_runtime", lambda *a: {})
     monkeypatch.setattr(server, "_provider_stall_view", lambda *a: None)
     monkeypatch.setattr(server, "_resume_capability_for_row", lambda *a, **kw: "not_required")

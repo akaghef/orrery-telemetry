@@ -437,31 +437,43 @@ def test_unpinned_continuation_keeps_live_project_and_endpoint(tmp_path,installe
 
 
 @pytest.mark.parametrize('provider',['codex','gemini'])
-def test_legacy_launcher_passes_pinned_selection_to_new_tmux_pane(tmp_path,provider):
+def test_legacy_launcher_passes_pinned_selection_to_new_herdr_terminal(tmp_path,provider):
     import shutil
+    from _herdr_fixture import running_herdr, wait_until
+
     stack=tmp_path/'stack';(stack/'bin').mkdir(parents=True)
     shutil.copytree(ROOT/'bin/lib',stack/'bin/lib')
     shutil.copytree(ROOT/'hooks',stack/'hooks')
+    shutil.copy2(ROOT/'bin/agentstack-herdr',stack/'bin/agentstack-herdr')
     launcher=stack/'bin'/('agent-start-'+provider)
-    shutil.copyfile(ROOT/'bin'/launcher.name,launcher)
+    shutil.copy2(ROOT/'bin'/launcher.name,launcher)
     (stack/'bin'/('agentstack-'+provider+'-bootstrap')).write_text('return 0\n')
-    capture=tmp_path/'argv.json';fake=tmp_path/'fake-tmux'
-    fake.write_text('#!'+sys.executable+'\nimport json,os,sys\nopen(os.environ["CAPTURE"],"w").write(json.dumps(sys.argv[1:]))\n');fake.chmod(0o755)
-    library=stack/'bin/lib/agentstack-launch.sh'
-    library.write_text(library.read_text()+'\nags_resolve_tmux() { printf "%s" "$FAKE_TMUX"; }\n')
+    capture=tmp_path/'provider-environment.json'
+    executable=tmp_path/'fixture-provider'
+    selection=('AGENTSTACK_RUNTIME_MODE', 'AGENTSTACK_GLOBAL_SERVER_CONFIG', 'AGENTSTACK_CLIENT_CONFIG')
+    fields=(*selection,'HERDR_SOCKET_PATH','HERDR_PANE_ID')
+    executable.write_text(f'#!{sys.executable}\nimport json, os, time\nfrom pathlib import Path\n'
+                          f'path = Path({str(capture)!r})\n'
+                          'temp = path.with_suffix(".tmp")\n'
+                          f'temp.write_text(json.dumps({{key: os.environ.get(key) for key in {fields!r}}}))\n'
+                          'temp.rename(path)\ntime.sleep(60)\n')
+    executable.chmod(0o700)
     (stack/'env.sh').write_text('export AGENTSTACK_RUNTIME_MODE=global\n')
     env={**os.environ,'HOME':str(tmp_path),'AGENTSTACK_HOME':str(stack),'AGENTSTACK_RUNTIME_MODE':'legacy',
-         'AGENTSTACK_CODEX_BIN':'/usr/bin/true','AGENTSTACK_GEMINI_BIN':'/usr/bin/true',
+         'AGENTSTACK_CODEX_BIN':str(executable),'AGENTSTACK_GEMINI_BIN':str(executable),
          'AGENTSTACK_PROJECT_KEY':str(tmp_path),'AGENTSTACK_LABEL_PREFIX':'org.agentstack.test.r254-pane',
-         'FAKE_TMUX':str(fake),'CAPTURE':str(capture),'SHELL':'/usr/bin/true'}
-    for key in ('TMUX','TMUX_PANE','AGENTSTACK_CLIENT_CONFIG','AGENTSTACK_GLOBAL_SERVER_CONFIG'):env.pop(key,None)
-    result=subprocess.run(['/bin/bash',str(launcher),str(tmp_path)],env=env,capture_output=True,text=True,timeout=15)
-    assert result.returncode==0,result.stderr
-    args=json.loads(capture.read_text())
-    values=[args[i+1] for i,value in enumerate(args[:-1]) if value=='-e']
-    assert 'AGENTSTACK_RUNTIME_MODE=legacy' in values
-    assert 'AGENTSTACK_GLOBAL_SERVER_CONFIG=' in values
-    assert 'AGENTSTACK_CLIENT_CONFIG=' in values
+         'AGENTSTACK_PYTHON':sys.executable,'AGENTSTACK_RUNTIME_DIR':str(stack/'runtime'),'SHELL':'/bin/bash'}
+    for key in ('HERDR_SOCKET_PATH','HERDR_PANE_ID','AGENTSTACK_CLIENT_CONFIG',
+                'AGENTSTACK_GLOBAL_SERVER_CONFIG','AGENTSTACK_FRESH_CLIENT_CONTEXT'):
+        env.pop(key,None)
+    with running_herdr() as (_,client):
+        env['AGENTSTACK_HERDR_SOCKET']=str(client.path)
+        result=subprocess.run(['/bin/bash',str(launcher),str(tmp_path)],env=env,capture_output=True,text=True,timeout=20)
+        assert result.returncode==0,result.stderr
+        actual=json.loads(wait_until(lambda: capture.read_text() if capture.is_file() else None))
+        assert tuple(actual[key] for key in selection)==('legacy','','')
+        assert actual['HERDR_SOCKET_PATH']==str(client.path)
+        assert client.pane(actual['HERDR_PANE_ID'])['pane_id']==actual['HERDR_PANE_ID']
 
 
 @pytest.mark.parametrize('provider', ['codex', 'gemini'])

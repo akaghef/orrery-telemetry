@@ -60,16 +60,6 @@ def isolated_native_mcp_sources(tmp_path, monkeypatch):
     monkeypatch.delenv('AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY', raising=False)
 
 
-@pytest.fixture(autouse=True)
-def _close_synthetic_tmux_endpoints():
-    """Fixture sockets do not accumulate across a full serial worker."""
-    yield
-    import sys
-    module = sys.modules.get('_fake_tmux_transport')
-    if module is not None:
-        module._cleanup()
-
-
 @pytest.fixture(autouse=True, scope="session")
 def _no_inherited_agentstack_env():
     """Run the suite as CI does: with no AGENTSTACK_* in the environment.
@@ -115,15 +105,13 @@ def _dashboard_quotas_are_offline_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _checkout_dashboard_helpers(monkeypatch):
+def _checkout_dashboard_helpers(monkeypatch, tmp_path):
     """Workers must load this checkout's helpers, never an installed old copy."""
     from pathlib import Path
     from dashboard import server
     monkeypatch.setattr(server, "HOOKS_DIR", str(Path(__file__).resolve().parents[1] / "hooks"))
-    # A tmux consumer kept by an earlier test would carry that test's doubles.
-    server._reset_tmux_consumer_cache()
-    yield
-    server._reset_tmux_consumer_cache()
+    monkeypatch.setattr(server, "MAIL_WATCHER_PIDFILE", str(tmp_path / "watcher.pid"))
+    monkeypatch.setattr(server, "MAIL_WATCHER_HEARTBEAT", str(tmp_path / "watcher.heartbeat"))
 
 
 @pytest.fixture(autouse=True)

@@ -27,7 +27,7 @@ def _object(pairs):
 class Host:
     def __init__(self, backend):
         self.backend = backend
-        self.api = runpy.run_path(str(backend.root / 'bin/lib/runtime_tmux.py'))
+        self.api = runpy.run_path(str(backend.root / 'bin/lib/runtime_herdr.py'))
         self.path = self.api['fresh_host_path'](backend.client.path)
         self.epoch = secrets.token_hex(32)
         self.loop = None
@@ -149,7 +149,7 @@ class Host:
         if set(request) - allowed:
             raise B1Error('FRESH_TARGET_QUERY_INVALID')
         context, proof = self.backend.client._load()
-        pin = dict(contract='orrery-fresh-host-v1', mail_instance_id=context['mail_instance_id'],
+        pin = dict(contract='orrery-fresh-host-v2', mail_instance_id=context['mail_instance_id'],
                    operator_id=context['mail_agent_id'], generation=context['credential_generation'],
                    context_digest=self.backend.client.context_digest, epoch=self.epoch,
                    wrapper_root=str(self.backend.root))

@@ -25,7 +25,7 @@ def _tree(child_name: str | None):
 def _patch_agent_inputs(monkeypatch, process_tree, title="notes-vault"):
     monkeypatch.setattr(
         server,
-        "tmux_state",
+        "terminal_sessions",
         lambda: {
             "QuietHooke": {
                 "name": "QuietHooke",

@@ -7,6 +7,7 @@ sessions retain their existing failure diagnostics.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 import json
 import pathlib
 import stat
@@ -17,6 +18,8 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from service_teardown import TEST_LABEL_PREFIX  # noqa: E402
+from _herdr_fixture import running_herdr, wait_until
+from herdr_agent_bindings import AgentBindings
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -103,7 +106,111 @@ UNKNOWN_CHOICE = """\
   Enter to confirm
 """
 LOADING = "Starting Claude Code…\n  loading plugins\n"
-PAD = "\n" * 30  # capture-pane pads to the window height
+# Tests advance the scripted provider on the next actual visible-screen read.
+# The provider publishes an OSC title after the screen bytes, so the reader
+# waits for Herdr to observe that frame without inserting fixture text in it.
+_PROVIDER = r"""
+import json
+import os
+from pathlib import Path
+import select
+import sys
+import tty
+
+root = Path(ROOT)
+if sys.argv[1:] == ["--version"]:
+    print("2.1.300 (Claude Code)")
+    raise SystemExit(0)
+screens = json.loads((root / "screens.json").read_text())
+requested = root / "polls"
+die_after = int((root / "die-after").read_text())
+tty.setraw(0)
+frame = 0
+while True:
+    step = int(requested.read_text()) if requested.exists() else 1
+    if die_after and step >= die_after:
+        raise SystemExit(0)
+    if step != frame:
+        frame = step
+        if frame <= len(screens):
+            screen = screens[frame - 1].replace("\n", "\r\n")
+            os.write(1, ("\x1b[2J\x1b[H" + screen + f"\x1b]2;readiness-frame-{frame}\x07").encode())
+    if select.select([0], [], [], 0.01)[0]:
+        data = os.read(0, 65536)
+        if not data:
+            break
+        name = {b"\r": "enter", b"\x1b[B": "down"}.get(data, data.hex())
+        with (root / "keys.jsonl").open("a") as keys:
+            keys.write(json.dumps([frame, name]) + "\n")
+"""
+
+_CAPTURE_DRIVER = r"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+
+fixture = Path(ROOT)
+argv = sys.argv[1:]
+
+def errors(kind, value, frames):
+    with (fixture / "driver-errors").open("a") as stream:
+        traceback.print_exception(kind, value, frames, file=stream)
+    sys.__excepthook__(kind, value, frames)
+
+sys.excepthook = errors
+if (len(argv) > 2 and Path(argv[0]).name == "herdr_agent_bindings.py" and argv[1] == "read"
+        and "--source" in argv and argv[argv.index("--source") + 1] == "visible"):
+    polls = fixture / "polls"
+    step = int(polls.read_text()) + 1 if polls.exists() else 1
+    pending = polls.with_suffix(".tmp")
+    pending.write_text(str(step))
+    pending.replace(polls)
+    die_after = int((fixture / "die-after").read_text())
+    frames = len(json.loads((fixture / "screens.json").read_text()))
+    if step <= frames or die_after:
+        sys.path.insert(0, str(Path(argv[0]).parent))
+        from herdr_runtime import HerdrClient
+        from herdr_agent_bindings import AgentBindings, configured_runtime_dir
+        client = HerdrClient.from_env()
+        registry = AgentBindings(configured_runtime_dir(), client)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            row = registry.resolve(argv[2])
+            if row is None and die_after and step >= die_after:
+                break
+            if row is not None:
+                panes = client.snapshot(deadline=deadline)["panes"]
+                if any(pane["terminal_id"] == row["target"]["terminal_id"]
+                       and pane.get("terminal_title") == f"readiness-frame-{step}" for pane in panes):
+                    break
+            time.sleep(0.01)
+        else:
+            raise RuntimeError(f"Herdr did not observe scripted frame {step}")
+elif len(argv) > 2 and Path(argv[0]).name == "agentstack-herdr" and argv[1] == "input":
+    keys = fixture / "keys.jsonl"
+    previous = len(keys.read_bytes()) if keys.exists() else 0
+    result = subprocess.run([sys.executable, *argv])
+    if result.returncode == 0:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if keys.exists() and len(keys.read_bytes()) > previous:
+                break
+            time.sleep(0.01)
+        else:
+            raise RuntimeError("Native input did not reach the provider's PTY")
+    raise SystemExit(result.returncode)
+os.execv(sys.executable, [sys.executable, *argv])
+"""
+
+
+@dataclass
+class TerminalObservation:
+    keys: list[tuple[int, str]]
+    alive: bool
 
 
 def _executable(path: pathlib.Path, text: str) -> None:
@@ -112,46 +219,23 @@ def _executable(path: pathlib.Path, text: str) -> None:
 
 
 def _launch(tmp_path, screens, *, die_after=0):
-    """Run a pre-registered Claude launch against a fake tmux.
-
-    ``screens`` are shown on successive polls (capture-pane without -S); the
-    last one repeats. ``die_after`` > 0 ends the session after that many polls.
-    """
+    """Launch a pre-registered Claude fixture on a real Herdr terminal."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    shots = tmp_path / "screens"
-    shots.mkdir()
-    for i, text in enumerate(screens, 1):
-        (shots / str(i)).write_text(text + PAD, encoding="utf-8")
+    (tmp_path / "screens.json").write_text(json.dumps(screens), encoding="utf-8")
+    (tmp_path / "die-after").write_text(str(die_after), encoding="utf-8")
     runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
     workdir = tmp_path / "work"
     workdir.mkdir()
-    log = tmp_path / "tmux.log"
-    _executable(
-        bindir / "tmux",
-        "#!/bin/bash\n"
-        "printf '%s\\n' \"$*\" >> \"$FAKE_TMUX_LOG\"\n"
-        "count_file=\"$FAKE_DIR/polls\"\n"
-        "case \"$1\" in\n"
-        "  new-session) : > \"$FAKE_DIR/alive\" ;;\n"
-        "  capture-pane)\n"
-        "    n=$(cat \"$count_file\" 2>/dev/null || echo 0)\n"
-        "    if [[ \" $* \" != *' -S '* ]]; then n=$((n + 1)); echo $n > \"$count_file\"; fi\n"
-        "    if [[ \"$FAKE_DIE_AFTER\" -gt 0 && $n -ge \"$FAKE_DIE_AFTER\" ]]; then rm -f \"$FAKE_DIR/alive\"; fi\n"
-        "    [[ -f \"$FAKE_DIR/alive\" ]] || exit 1  # a dead session has nothing to capture\n"
-        "    last=$(ls \"$FAKE_DIR/screens\" | sort -n | tail -1)\n"
-        "    i=$(( n < 1 ? 1 : (n > last ? last : n) ))\n"
-        "    cat \"$FAKE_DIR/screens/$i\" ;;\n"
-        "  has-session) [[ -f \"$FAKE_DIR/alive\" ]] ;;\n"
-        "  send-keys)\n"
-        "    n=$(cat \"$count_file\" 2>/dev/null || echo 0)\n"
-        "    printf 'screen=%s %s\\n' \"$n\" \"${*:2}\" >> \"$FAKE_DIR/keys\" ;;\n"
-        "  kill-session) rm -f \"$FAKE_DIR/alive\" ;;\n"
-        "  display-message) printf 'ParentAgent\\n' ;;\n"
-        "esac\n",
-    )
+    shebang = f"#!{sys.executable}\n"
+    fixture_root = f"ROOT = {str(tmp_path)!r}\n"
+    _executable(bindir / "claude", shebang + fixture_root + _PROVIDER)
+    _executable(bindir / "readiness-python", shebang + fixture_root + _CAPTURE_DRIVER)
+    # The launcher counts its real 2s polling intervals. The fixture skips
+    # their wall-clock sleep and synchronizes screen production with each read.
     _executable(bindir / "sleep", "#!/bin/bash\nexit 0\n")
-    _executable(bindir / "claude", "#!/bin/bash\nexit 0\n")
+
     handoff = tmp_path / "child-token"
     handoff.write_text("child-owner-token", encoding="utf-8")
     handoff.chmod(0o600)
@@ -160,47 +244,50 @@ def _launch(tmp_path, screens, *, die_after=0):
                                    "project_key": "/shared/project", "program": "claude-code"}), encoding="utf-8")
     binding.chmod(0o600)
 
-    env = os.environ.copy()
-    env.update({
-        "PATH": f"{bindir}:{env['PATH']}",
-        "HOME": str(tmp_path / "home"),
-        "PARENT_AGENT": "ParentAgent",
-        "PROJECT_KEY": "/shared/project",
-        "AGENTSTACK_PROJECT_KEY": "/shared/project",
-        "AGENTSTACK_RUNTIME_DIR": str(runtime),
-        "AGENTSTACK_HOOKS_DIR": str(ROOT / "hooks"),
-        "AGENTSTACK_HOME": str(tmp_path / "agentstack"),
-        "AGENTSTACK_LABEL_PREFIX": TEST_LABEL_PREFIX,
-        "AGENTSTACK_REGISTER_LIB": str(ROOT / "bin" / "lib" / "agentstack-register.sh"),
-        "AGENTSTACK_MCP_PROXY": str(tmp_path / "missing-proxy"),
-        "AGENTSTACK_TERMINAL": "none",
-        "FAKE_TMUX_LOG": str(log),
-        "FAKE_DIR": str(tmp_path),
-        "FAKE_DIE_AFTER": str(die_after),
-    })
-    env.pop("AGENTSTACK_SPAWN_INCIDENT_LOG", None)
-    from _fake_tmux_transport import add_transport_evidence
-    add_transport_evidence(bindir, env)
-    pathlib.Path(env["HOME"]).mkdir()
-    result = subprocess.run(
-        ["/bin/bash", str(SPAWN), "--pre-registered", "Probe-Curie",
-         "--child-token-file", str(handoff), "task", str(workdir)],
-        cwd=ROOT, env=env, text=True, capture_output=True, timeout=60, check=False,
-    )
-    calls = log.read_text(encoding="utf-8").splitlines()
-    polls = int((tmp_path / "polls").read_text()) if (tmp_path / "polls").exists() else 0
+    home = tmp_path / "home"
+    home.mkdir()
+    with running_herdr(headless_geometry=(120, 100)) as (_, client):
+        env = {**os.environ,
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "HOME": str(home),
+            "PARENT_AGENT": "ParentAgent",
+            "PROJECT_KEY": "/shared/project",
+            "AGENTSTACK_PROJECT_KEY": "/shared/project",
+            "AGENTSTACK_RUNTIME_DIR": str(runtime),
+            "AGENTSTACK_HERDR_SOCKET": str(client.path),
+            "AGENTSTACK_HOOKS_DIR": str(ROOT / "hooks"),
+            "AGENTSTACK_HOME": str(tmp_path / "agentstack"),
+            "AGENTSTACK_LABEL_PREFIX": TEST_LABEL_PREFIX,
+            "AGENTSTACK_REGISTER_LIB": str(ROOT / "bin/lib/agentstack-register.sh"),
+            "AGENTSTACK_CLAUDE_BIN": str(bindir / "claude"),
+            "AGENTSTACK_PYTHON": str(bindir / "readiness-python"),
+            "AGENTSTACK_MCP_PROXY": str(tmp_path / "missing-proxy"),
+            "AGENTSTACK_MCP_URL": "http://127.0.0.1:9/mcp",
+            "AGENTSTACK_TERMINAL": "none",
+        }
+        env.pop("AGENTSTACK_SPAWN_INCIDENT_LOG", None)
+        result = subprocess.run(
+            ["/bin/bash", str(SPAWN), "--pre-registered", "Probe-Curie",
+             "--child-token-file", str(handoff), "task", str(workdir)],
+            cwd=ROOT, env=env, text=True, capture_output=True, timeout=60, check=False,
+        )
+        driver_errors = tmp_path / "driver-errors"
+        if driver_errors.is_file():
+            pytest.fail(driver_errors.read_text(encoding="utf-8"))
+        registry = AgentBindings(runtime, client)
+        if result.returncode != 0:
+            wait_until(lambda: registry.status("Probe-Curie") != "live")
+        alive = registry.status("Probe-Curie") == "live"
+    keys = tmp_path / "keys.jsonl"
+    events = [tuple(json.loads(line)) for line in keys.read_text().splitlines()] if keys.exists() else []
+    polls_file = tmp_path / "polls"
+    polls = int(polls_file.read_text()) if polls_file.exists() else 0
     incidents = runtime / "spawn_incidents.log"
-    return result, calls, polls, incidents.read_text(encoding="utf-8") if incidents.exists() else ""
-
-
-def _keys_with_screens(tmp_path):
-    """Keys by logical session; the raw file retains the guarded pane ID."""
-    keys = tmp_path / "keys"
-    return [line.replace('-t %1', '-t Probe-Curie') for line in keys.read_text(encoding="utf-8").splitlines()] if keys.exists() else []
+    return result, TerminalObservation(events, alive), polls, incidents.read_text() if incidents.exists() else ""
 
 
 def _keys(calls):
-    return [c for c in calls if c.startswith("send-keys")]
+    return calls.keys
 
 
 def test_chrome_question_leaves_the_child_alive_without_any_key(tmp_path):
@@ -208,7 +295,7 @@ def test_chrome_question_leaves_the_child_alive_without_any_key(tmp_path):
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "Probe-Curie"
     assert _keys(calls) == []
-    assert not any(c.startswith(("kill-session", "load-buffer", "paste-buffer")) for c in calls)
+    assert calls.alive
     assert polls == 1
     assert "Waiting for your Claude in Chrome choice" in result.stderr
     assert "No key was sent" in result.stderr
@@ -232,7 +319,7 @@ def test_first_run_setup_stops_at_once_with_a_reason_and_no_key(tmp_path, screen
     assert reasons == [
         "[spawn_child] reason: " + FIRST_RUN_REASON
     ]
-    assert any(c.startswith("kill-session") for c in calls)
+    assert not calls.alive
 
 
 def test_incomplete_chrome_question_still_leaves_a_reason_line(tmp_path):
@@ -279,7 +366,7 @@ def test_chrome_question_replacing_the_trust_dialog_gets_no_key(tmp_path):
     captured again the Chrome question was up: no key may be sent."""
     result, calls, polls, incidents = _launch(tmp_path, [TRUST_OLD, CHROME_PROMPT])
     assert result.returncode == 0, result.stderr
-    assert _keys_with_screens(tmp_path) == []
+    assert _keys(calls) == []
     assert "trust dialog is no longer on screen; not pressing a key" in result.stderr
     assert "Waiting for your Claude in Chrome choice" in result.stderr
     assert not incidents
@@ -292,7 +379,7 @@ def test_trust_keys_land_only_on_trust_screens(tmp_path, trust):
     screen = TRUST_OLD if trust == "old" else TRUST_NEW_SELECTED
     result, calls, polls, incidents = _launch(tmp_path, [screen, screen, CHROME_PROMPT])
     assert result.returncode == 0, result.stderr
-    assert _keys_with_screens(tmp_path) == ["screen=2 -t Probe-Curie C-m"]
+    assert _keys(calls) == [(2, "enter")]
     assert "Waiting for your Claude in Chrome choice" in result.stderr
 
 
@@ -302,7 +389,7 @@ def test_new_trust_dialog_that_turns_into_the_question_after_down_gets_no_enter(
     result, calls, polls, incidents = _launch(
         tmp_path, [TRUST_NEW_UNSELECTED, TRUST_NEW_UNSELECTED, CHROME_PROMPT])
     assert result.returncode == 0, result.stderr
-    assert _keys_with_screens(tmp_path) == ["screen=2 -t Probe-Curie Down"]
+    assert _keys(calls) == [(2, "down")]
     assert "Yes row is not selected; not pressing Enter" in result.stderr
 
 
@@ -317,7 +404,7 @@ def test_a_leftover_trust_line_does_not_make_an_unknown_choice_a_trust_dialog(tm
               "  Enter to confirm\n")
     result, calls, polls, incidents = _launch(tmp_path, [screen])
     assert result.returncode != 0
-    assert _keys_with_screens(tmp_path) == []
+    assert _keys(calls) == []
     assert "choice screen ORRERY does not recognise for 10s" in result.stderr
     assert "trust dialog persisted" not in result.stderr
 
@@ -340,7 +427,7 @@ STALE_OLD_TRUST = "Previous: Do you trust the files in this folder?\n" + OTHER_C
 def test_only_the_active_choice_decides_and_a_trust_remnant_gets_no_key(tmp_path, screens):
     result, calls, polls, incidents = _launch(tmp_path, screens)
     assert result.returncode != 0
-    assert _keys_with_screens(tmp_path) == []
+    assert _keys(calls) == []
     assert "choice screen ORRERY does not recognise for 10s" in result.stderr
     assert "|   \u276f Allow" in incidents
 
@@ -358,15 +445,15 @@ def test_the_selected_row_is_read_from_the_active_dialog_only(tmp_path):
     # it (3) shows "Yes" selected in the active dialog.
     result, calls, polls, incidents = _launch(tmp_path, [CURRENT_NO, CURRENT_NO, CURRENT_YES, READY])
     assert result.returncode == 0, result.stderr
-    assert _keys_with_screens(tmp_path)[:2] == [
-        "screen=2 -t Probe-Curie Down", "screen=3 -t Probe-Curie C-m"]
+    assert _keys(calls)[:2] == [
+        (2, "down"), (3, "enter")]
 
 
 def test_no_enter_while_the_active_dialog_still_has_no_selected(tmp_path):
     result, calls, polls, incidents = _launch(tmp_path, [CURRENT_NO])
     assert result.returncode != 0
-    keys = _keys_with_screens(tmp_path)
-    assert keys and all(k.endswith(" Down") for k in keys), keys
+    keys = _keys(calls)
+    assert keys and all(key == "down" for _frame, key in keys), keys
     assert "Yes row is not selected; not pressing Enter" in result.stderr
     assert "selecting 'Yes, I trust this folder'" not in result.stderr
 
@@ -378,7 +465,7 @@ def test_a_trust_dialog_with_a_confirm_footer_is_still_accepted(tmp_path):
              "  Enter to confirm \u00b7 Esc to exit\n")
     result, calls, polls, incidents = _launch(tmp_path, [trust, trust, READY])
     assert result.returncode == 0, result.stderr
-    assert _keys_with_screens(tmp_path)[0] == "screen=2 -t Probe-Curie C-m"
+    assert _keys(calls)[0] == (2, "enter")
 
 
 def test_chrome_question_is_recognised_by_its_options_alone(tmp_path):
@@ -418,8 +505,7 @@ def test_choice_screen_wins_over_ready_cues_left_on_screen(tmp_path, ready_cue):
     is a choice screen: no task is pasted and nothing is confirmed."""
     result, calls, polls, incidents = _launch(tmp_path, [UNKNOWN_CHOICE + ready_cue])
     assert result.returncode != 0
-    assert _keys_with_screens(tmp_path) == []
-    assert not any(c.startswith(("paste-buffer", "load-buffer")) for c in calls)
+    assert _keys(calls) == []
     assert "choice screen ORRERY does not recognise for 10s" in result.stderr
 
 
@@ -560,7 +646,7 @@ def test_a_question_after_the_child_answered_its_prompt_does_not_remove_it(tmp_p
     result, calls, polls, incidents = _launch(tmp_path, [answered + notice])
     assert result.returncode == 0, result.stderr
     assert _keys(calls) == []
-    assert not any(c.startswith("kill-session") for c in calls)
+    assert calls.alive
     assert "unrecognised choice screen" not in incidents
     assert "has answered its first prompt and is now showing a question for you" in result.stderr
 

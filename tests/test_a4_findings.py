@@ -29,7 +29,7 @@ def test_observed_codex_placeholder_is_an_empty_composer(text):
 def test_unknown_placeholder_and_observed_claude_suggestions_remain_pending_input(provider, glyph, suffix):
     value = TERMINAL['compact_readiness'](glyph + ' ' + suffix, provider)
     assert value['input_empty'] is False
-    assert TERMINAL['compact_refusal'](value) == 'TMUX_TARGET_INPUT_NOT_EMPTY'
+    assert TERMINAL['compact_refusal'](value) == 'HERDR_TARGET_INPUT_NOT_EMPTY'
 
 
 def test_observed_claude_empty_composer_with_status_footer():

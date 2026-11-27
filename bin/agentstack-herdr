@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Shell entry point to ORRERY's local Herdr transport."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+from herdr_runtime import HerdrClient, HerdrError
+
+
+INPUT_LIMIT = 262144
+
+
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False, allow_nan=False))
+
+
+def add_target_options(parser):
+    parser.add_argument("terminal_id")
+    parser.add_argument("--pane-hint")
+    add_identity_options(parser)
+
+
+def add_identity_options(parser):
+    parser.add_argument("--expected-pid", type=int)
+    parser.add_argument("--expected-start")
+    parser.add_argument("--server-pid", type=int)
+    parser.add_argument("--server-start")
+    parser.add_argument("--socket-identity", help="parent device:inode:socket device:inode")
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socket", type=Path)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("status", "ensure", "stop-server", "snapshot"):
+        sub.add_parser(name)
+    launch = sub.add_parser("launch")
+    launch.add_argument("--name", required=True)
+    launch.add_argument("--cwd", required=True)
+    launch.add_argument("--env-stdin", action="store_true")
+    launch.add_argument("--env", action="append", default=[])
+    launch.add_argument("argv", nargs=argparse.REMAINDER)
+    add_identity_options(sub.add_parser("current"))
+    for name in ("resolve", "read", "input", "attach", "close"):
+        action = sub.add_parser(name)
+        add_target_options(action)
+        if name == "read":
+            action.add_argument("--source", choices=("visible", "recent", "recent-unwrapped", "detection"),
+                                default="visible")
+            action.add_argument("--lines", type=int)
+            action.add_argument("--ansi", action="store_true")
+        elif name == "input":
+            action.add_argument("--keys", nargs="+", default=[])
+            action.add_argument("--text-stdin", action="store_true")
+        elif name == "attach":
+            action.add_argument("--takeover", action="store_true")
+            action.add_argument("--registry-directory", type=Path)
+            action.add_argument("--registered-name")
+            action.add_argument("--registered-project")
+    return parser.parse_args()
+
+
+def verify_identity(opts, target):
+    if opts.server_pid is not None and opts.server_pid != target.server_pid:
+        raise HerdrError("HERDR_SERVER_CHANGED")
+    if opts.server_start is not None and opts.server_start != target.server_start:
+        raise HerdrError("HERDR_SERVER_CHANGED")
+    if opts.socket_identity is not None:
+        actual = ":".join(map(str, target.socket_identity))
+        if opts.socket_identity != actual:
+            raise HerdrError("HERDR_SERVER_CHANGED")
+    return target
+
+
+def verify_registry_binding(opts, client, target):
+    fields = opts.registry_directory, opts.registered_name, opts.registered_project
+    if all(field is None for field in fields):
+        return
+    if not all(fields) or not opts.registry_directory.is_absolute():
+        raise HerdrError("HERDR_REGISTRY_TARGET_INVALID")
+
+    from herdr_agent_bindings import AgentBindings, BindingError
+
+    try:
+        registry = AgentBindings(opts.registry_directory, client)
+        binding = registry.resolve(opts.registered_name)
+        if binding is None:
+            binding = registry.retained_terminal(opts.registered_name)
+    except (BindingError, OSError, ValueError) as exc:
+        raise HerdrError("HERDR_REGISTRY_TARGET_UNAVAILABLE") from exc
+    if not binding or binding["project_key"] != opts.registered_project:
+        raise HerdrError("HERDR_REGISTRY_TARGET_CHANGED")
+    # Native placement may change within the same Herdr server. Compare the
+    # stable address and the owner process, keeping the original pane hint.
+    old = binding["target"]
+    current = target.as_dict()
+    for key in ("terminal_id", "shell_pid", "shell_start", "pid", "process_start",
+                "server_pid", "server_start", "socket_identity"):
+        if old[key] != current[key]:
+            raise HerdrError("HERDR_REGISTRY_TARGET_CHANGED")
+
+
+def stdin_text():
+    data = sys.stdin.buffer.read(INPUT_LIMIT + 1)
+    if len(data) > INPUT_LIMIT:
+        raise HerdrError("HERDR_REQUEST_TOO_LARGE")
+    return data.decode("utf-8")
+
+
+def launch_env(opts):
+    environment = json.loads(stdin_text()) if opts.env_stdin else {}
+    if not isinstance(environment, dict):
+        raise HerdrError("HERDR_LAUNCH_INVALID")
+    for item in opts.env:
+        name, separator, value = item.partition("=")
+        if not separator:
+            raise HerdrError("HERDR_LAUNCH_INVALID")
+        environment[name] = value
+    return environment
+
+
+def main():
+    opts = arguments()
+    try:
+        client = HerdrClient(opts.socket)
+        if opts.command == "status":
+            emit(client.status())
+        elif opts.command == "ensure":
+            emit(client.ensure_server())
+        elif opts.command == "stop-server":
+            client.stop_server()
+        elif opts.command == "snapshot":
+            emit(client.snapshot())
+        elif opts.command == "launch":
+            argv = opts.argv[1:] if opts.argv[:1] == ["--"] else opts.argv
+            emit(client.launch(opts.name, opts.cwd, argv, launch_env(opts)).as_dict())
+        elif opts.command == "current":
+            target = client.current(expected_pid=opts.expected_pid, expected_start=opts.expected_start)
+            emit(verify_identity(opts, target).as_dict())
+        else:
+            target = client.target(opts.terminal_id, pane_hint=opts.pane_hint,
+                                   expected_pid=opts.expected_pid, expected_start=opts.expected_start)
+            verify_identity(opts, target)
+            if opts.command == "resolve":
+                emit(target.as_dict())
+            elif opts.command == "read":
+                sys.stdout.write(client.read(target, source=opts.source, lines=opts.lines, ansi=opts.ansi))
+            elif opts.command == "input":
+                client.send_input(target, text=stdin_text() if opts.text_stdin else None, keys=opts.keys)
+            elif opts.command == "close":
+                client.close(target)
+            elif opts.command == "attach":
+                argv = client.attach_argv(target, takeover=opts.takeover)
+                verify_registry_binding(opts, client, target)
+                os.execve(argv[0], argv, client.attach_env())
+        return 0
+    except HerdrError as exc:
+        if opts.command == "status" and exc.code == "HERDR_SERVER_NOT_RUNNING":
+            emit({"status": "not-running"})
+            return 3
+        print(exc.code, file=sys.stderr)
+    except (OSError, ValueError, TypeError):
+        print("HERDR_OPERATION_FAILED", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

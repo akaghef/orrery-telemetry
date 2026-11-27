@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from _installed_client_payload import copy_client_library
+from _herdr_resume_pty import resume_pty
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from service_teardown import TEST_LABEL_PREFIX  # noqa: E402
@@ -28,6 +29,7 @@ import dashboard.server as server
 from claude_resume_harness import cleanup_mail
 from hooks import child_resume
 from test_spawn_child_parent_lineage import _codex_child, _spawn
+from test_spawn_child_embed_task import isolated_herdr_socket
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -179,7 +181,8 @@ def _seed_child_identity(
     return child_home, token_file, before
 
 
-def _invoke_resume_entry(monkeypatch, tmp_path, project, runtime, *, registration_project=None):
+def _invoke_resume_entry(monkeypatch, tmp_path, project, runtime, *, registration_project=None,
+                         launch_environments=None):
     rollout = tmp_path / "rollout-session.jsonl"
     rollout.write_text(
         json.dumps({
@@ -223,11 +226,13 @@ def _invoke_resume_entry(monkeypatch, tmp_path, project, runtime, *, registratio
     monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
     monkeypatch.setattr(server, "_codex_transcript_path", lambda _name: str(rollout))
     monkeypatch.setattr(server, "_codex_registration", lambda _name: registration)
-    monkeypatch.setattr(
-        server,
-        "_launch_resume_tmux",
-        lambda args, **kwargs: launched.append(args) or {"ok": True, "adapter": "fixture"},
-    )
+    def launch(cwd, args, environment, **kwargs):
+        launched.append(args)
+        if launch_environments is not None:
+            launch_environments.append(dict(environment))
+        return {"ok": True, "adapter": "fixture"}
+
+    monkeypatch.setattr(server, "_launch_terminal_resume", launch)
     return server._do_resume_codex(AGENT), launched
 
 
@@ -257,7 +262,7 @@ def test_resume_reads_shared_sandbox_without_changing_standalone(policy_env, mon
 
 
 @pytest.mark.parametrize("standalone", [True, False, None], ids=["standalone", "parented", "legacy"])
-def test_resume_uses_the_recorded_codex_launch_policy(policy_env, monkeypatch, standalone):
+def test_resume_uses_the_recorded_codex_launch_policy(policy_env, monkeypatch, standalone, isolated_herdr_socket):
     tmp_path, project = policy_env
     runtime = tmp_path / "runtime"
     registration_project = None
@@ -370,8 +375,8 @@ def test_resume_sources_the_installed_product_bootstrap(policy_env, monkeypatch)
     )
     monkeypatch.setattr(
         server,
-        "_open_terminal_tmux",
-        lambda args, **kwargs: launched.append(args) or {"ok": True, "adapter": "fixture"},
+        "_launch_terminal_resume",
+        lambda cwd, args, environment, **kwargs: launched.append(args) or {"ok": True, "adapter": "fixture"},
     )
 
     result = server._do_resume_codex("BoundCodex")
@@ -379,7 +384,7 @@ def test_resume_sources_the_installed_product_bootstrap(policy_env, monkeypatch)
     assert result["ok"] is True
     assert len(launched) == 1
     inner = launched[0][-1]
-    # Claude in Chrome defaults must not reach a Codex child (tmux server env).
+    # Claude in Chrome defaults must not reach a Codex child (Herdr server environment).
     assert inner.startswith(
         "unset AGENTSTACK_CLAUDE_CHILD_CHROME AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE; ")
     assert f"source {shlex.quote(str(bootstrap))}" in inner
@@ -451,8 +456,8 @@ def test_standalone_resume_uses_current_home_without_child_lifecycle(
     )
     monkeypatch.setattr(
         server,
-        "_open_terminal_tmux",
-        lambda args, **kwargs: launched.append(args) or {"ok": True, "adapter": "fixture"},
+        "_launch_terminal_resume",
+        lambda cwd, args, environment, **kwargs: launched.append(args) or {"ok": True, "adapter": "fixture"},
     )
 
     with rollout.open("a", encoding="utf-8") as stream:
@@ -474,7 +479,7 @@ def test_standalone_resume_uses_current_home_without_child_lifecycle(
     assert rollout.read_bytes() == original
 
 
-def test_deck_resume_exec_receives_the_fresh_launch_pair(policy_env, monkeypatch, cleanup_mail):
+def test_deck_resume_exec_receives_the_fresh_launch_pair(policy_env, monkeypatch, cleanup_mail, resume_pty):
     tmp_path, project = policy_env
     zsh = shutil.which("zsh")
     if not zsh:
@@ -583,34 +588,6 @@ def test_deck_resume_exec_receives_the_fresh_launch_pair(policy_env, monkeypatch
         encoding="utf-8",
     )
 
-    fake_tmux = fake_bin / "tmux"
-    fake_tmux.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -eu\n"
-        "if [[ \"${1:-}\" == new-session ]]; then\n"
-        "  shift\n"
-        "  session= cwd=\n"
-        "  while [[ $# -gt 0 ]]; do\n"
-        "    case \"$1\" in\n"
-            "      -A) shift ;;\n"
-            "      -s) session=$2; shift 2 ;;\n"
-            "      -c) cwd=$2; shift 2 ;;\n"
-            "      -e) export \"$2\"; shift 2 ;;\n"
-            "      *) break ;;\n"
-        "    esac\n"
-        "  done\n"
-        "  export TMUX=/tmp/fake-tmux TMUX_PANE=%0 FAKE_TMUX_SESSION=$session\n"
-        "  cd \"$cwd\"\n"
-        "  exec \"$@\"\n"
-        "fi\n"
-        "case \"${1:-}\" in\n"
-        "  display-message) printf '%s\\n' \"$FAKE_TMUX_SESSION\" ;;\n"
-        "  has-session) exit 1 ;;\n"
-        "  rename-session) exit 1 ;;\n"
-        "  *) exit 1 ;;\n"
-        "esac\n",
-        encoding="utf-8",
-    )
     fake_codex = fake_bin / "codex"
     fake_codex.write_text(
         "#!/usr/bin/env bash\n"
@@ -636,7 +613,6 @@ def test_deck_resume_exec_receives_the_fresh_launch_pair(policy_env, monkeypatch
         "done\n",
         encoding="utf-8",
     )
-    fake_tmux.chmod(0o755)
     fake_codex.chmod(0o755)
 
     monkeypatch.setenv("HOME", str(home))
@@ -755,32 +731,18 @@ def test_deck_resume_exec_receives_the_fresh_launch_pair(policy_env, monkeypatch
 
     processes = []
 
-    def fake_terminal(tmux_args, **_kwargs):
-        process = subprocess.Popen(
-            [str(fake_tmux), *tmux_args[1:]],
-            env=os.environ.copy(),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        processes.append(process)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not capture.exists():
-            if process.poll() is not None:
-                stdout, stderr = process.communicate()
-                return {
-                    "ok": False,
-                    "adapter": "fixture",
-                    "error": stderr or stdout,
-                }
-            time.sleep(0.01)
+    def native_terminal(cwd, argv, environment, **_kwargs):
+        completion = tmp_path / f"terminal-{len(processes)}.exit"
+        target = resume_pty.launch(cwd, argv, environment, completion)
+        processes.append((target, completion))
+        resume_pty.wait_for(lambda: capture.is_file() or completion.is_file())
         return {
             "ok": capture.exists(),
             "adapter": "fixture",
-            "error": "fake Codex did not start",
+            "error": resume_pty.recent_output(target),
         }
 
-    monkeypatch.setattr(server, "_open_terminal_tmux", fake_terminal)
+    monkeypatch.setattr(server, "_launch_terminal_resume", native_terminal)
 
     try:
         result = server._do_resume_codex("BoundCodex")
@@ -824,8 +786,7 @@ def test_deck_resume_exec_receives_the_fresh_launch_pair(policy_env, monkeypatch
         # prompt is submitted. The fake keeps the REPL open until then.
         submit.write_text("first prompt\n", encoding="utf-8")
         release.write_text("continue\n", encoding="utf-8")
-        stdout, stderr = processes[0].communicate(timeout=10)
-        assert processes[0].returncode == 0, {"stdout": stdout, "stderr": stderr}
+        assert resume_pty.exit_status(*processes[0]) == 0
         assert server._codex_history_binding("BoundCodex")["history_binding"] == "bound"
         assert default_config.read_bytes() == default_config_before
         assert not codex_home.exists()
@@ -872,8 +833,7 @@ def test_deck_resume_exec_receives_the_fresh_launch_pair(policy_env, monkeypatch
             runtime / "session_index" / "73.json"
         ).read_bytes()
         release.write_text("continue\n", encoding="utf-8")
-        stdout, stderr = processes[1].communicate(timeout=10)
-        assert processes[1].returncode == 0, {"stdout": stdout, "stderr": stderr}
+        assert resume_pty.exit_status(*processes[1]) == 0
         assert (runtime / "session_index" / "73.json").read_bytes() == first_receipt_bytes
         assert server._codex_history_binding("BoundCodex")["history_binding"] == "bound"
         assert not codex_home.exists()
@@ -905,8 +865,7 @@ def test_deck_resume_exec_receives_the_fresh_launch_pair(policy_env, monkeypatch
         assert server._codex_history_binding("BoundCodex")["history_binding"] == "bound"
         submit.write_text("third prompt\n", encoding="utf-8")
         release.write_text("continue\n", encoding="utf-8")
-        stdout, stderr = processes[2].communicate(timeout=10)
-        assert processes[2].returncode == 0, {"stdout": stdout, "stderr": stderr}
+        assert resume_pty.exit_status(*processes[2]) == 0
         third_receipt = json.loads(
             (runtime / "session_index" / "73.json").read_text(encoding="utf-8")
         )
@@ -920,17 +879,6 @@ def test_deck_resume_exec_receives_the_fresh_launch_pair(policy_env, monkeypatch
         # spinning in its first-submit wait loop.
         submit.write_text("prompt\n", encoding="utf-8")
         release.write_text("continue\n", encoding="utf-8")
-        for process in processes:
-            if process.poll() is None:
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
 
 
 def test_resume_child_home_rejects_orphan_without_state(policy_env, monkeypatch):
@@ -1044,7 +992,7 @@ def test_resume_entry_discards_old_symlinked_child_config_before_terminal(
     assert not config_path.is_symlink()
 
 
-def test_resume_tmux_receives_runtime_and_retention_environment(
+def test_resume_herdr_receives_runtime_and_retention_environment(
     policy_env, monkeypatch
 ):
     tmp_path, project = policy_env
@@ -1052,12 +1000,15 @@ def test_resume_tmux_receives_runtime_and_retention_environment(
     _seed_child_identity(runtime, project)
     monkeypatch.setenv("AGENTSTACK_CHILD_RESUME_RETENTION_DAYS", "17")
 
-    result, launched = _invoke_resume_entry(monkeypatch, tmp_path, project, runtime)
+    environments = []
+    result, launched = _invoke_resume_entry(
+        monkeypatch, tmp_path, project, runtime, launch_environments=environments,
+    )
 
     assert result["ok"] is True
-    assert len(launched) == 1
-    assert f"AGENTSTACK_RUNTIME_DIR={runtime}" in launched[0]
-    assert "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=17" in launched[0]
+    assert len(launched) == len(environments) == 1
+    assert environments[0]["AGENTSTACK_RUNTIME_DIR"] == str(runtime)
+    assert environments[0]["AGENTSTACK_CHILD_RESUME_RETENTION_DAYS"] == "17"
 
 
 def test_resume_valid_state_without_home_regenerates_private_home(
@@ -1104,8 +1055,8 @@ def test_resume_valid_state_without_home_regenerates_private_home(
     monkeypatch.setattr(server, "_codex_registration", lambda _name: registration)
     monkeypatch.setattr(
         server,
-        "_open_terminal_tmux",
-        lambda args, **kwargs: launched.append(args) or {"ok": True, "adapter": "fixture"},
+        "_launch_terminal_resume",
+        lambda cwd, args, environment, **kwargs: launched.append(args) or {"ok": True, "adapter": "fixture"},
     )
 
     result = server._do_resume_codex(AGENT)
@@ -1178,7 +1129,7 @@ def test_installed_bootstrap_creates_a_fresh_resume_generation(policy_env):
             "AGENTSTACK_CODEX_RESUME_SESSION_ID": SESSION_ID,
             "AGENTSTACK_CODEX_CHILD_MCP_PROFILE": "orrery-only",
             "AGENT_NAME": "BoundCodex",
-            "TMUX": "",
+            "HERDR_PANE_ID": "",
         },
         text=True,
         capture_output=True,
@@ -1242,7 +1193,7 @@ def test_top_level_bootstrap_records_standalone_origin(policy_env):
             "AGENTSTACK_RUNTIME_DIR": str(runtime),
             "AGENTSTACK_HOOKS_DIR": str(hooks),
             "AGENTSTACK_PYTHON": sys.executable,
-            "TMUX": "",
+            "HERDR_PANE_ID": "",
         },
         text=True,
         capture_output=True,
@@ -1278,7 +1229,7 @@ def test_top_level_bootstrap_records_standalone_origin(policy_env):
         "AGENTSTACK_CODEX_RESUME_SESSION_ID": SESSION_ID,
         "AGENTSTACK_CODEX_LAUNCH_ORIGIN": "standalone",
         "AGENT_NAME": "TopLevelCodex",
-        "TMUX": "",
+        "HERDR_PANE_ID": "",
     }
     resumed = subprocess.run(
         ["bash", "-c", command],
@@ -1344,7 +1295,7 @@ def test_reserved_resume_stops_before_exec_when_binding_preconditions_fail(
         ),
         "AGENTSTACK_CODEX_CHILD_MCP_PROFILE": "inherit",
         "AGENT_NAME": "BoundCodex",
-        "TMUX": "",
+        "HERDR_PANE_ID": "",
     }
 
     result = subprocess.run(

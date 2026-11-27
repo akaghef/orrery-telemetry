@@ -38,11 +38,11 @@ def test_config_only_coordinator_completes_two_agents_and_skips_bad_route(server
     visited=[]
     delivery_class=api['delivery_contract']()['RuntimeDelivery']
     def confirm(delivery, mid):
-        attempt=delivery.prepare(mid,'tmux')
+        attempt=delivery.prepare(mid,'herdr')
         if attempt['state']=='handoff':
             delivery.callback(mid,attempt['attempt_id'],confirmed=True)
             visited.append((delivery.client.identity['agent_id'],mid))
-    monkeypatch.setattr(delivery_class,'deliver_tmux',confirm)
+    monkeypatch.setattr(delivery_class,'deliver_terminal',confirm)
     # No context, no owner credential for coordinator construction.
     monkeypatch.delenv('AGENTSTACK_CLIENT_CONFIG',raising=False)
     api['delivery_contract']()['watch_service'](server['config_path'],api,once=True)
@@ -177,7 +177,8 @@ def test_legacy_gemini_child_keeps_inherited_mode_when_default_changes(tmp_path)
     shutil.copy2(ROOT/'hooks/spawn_gemini_child.sh',root/'hooks/spawn_gemini_child.sh')
     for helper in ('project-context.sh', 'installed-env.py'):
         shutil.copy2(ROOT / 'hooks' / helper, root / 'hooks' / helper)
-    shutil.copy2(ROOT/'bin/lib/global-client-loader.sh',root/'bin/lib/global-client-loader.sh')
+    for helper in ('global-client-loader.sh', 'agentstack-launch.sh'):
+        shutil.copy2(ROOT / 'bin/lib' / helper, root / 'bin/lib' / helper)
     # Installed env.sh contains export data only. Observe the final mode in
     # the calling shell rather than adding executable logic to that file.
     (root/'env.sh').write_text('export AGENTSTACK_RUNTIME_MODE=global\n')

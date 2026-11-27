@@ -6,8 +6,6 @@ the final dispatcher and unrelated process/lifecycle effects are synthetic.
 from contextlib import nullcontext
 from pathlib import Path
 import runpy
-import shlex
-import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -62,13 +60,16 @@ def test_generated_launch_arguments_reach_real_main_unchanged(
         assert dispatched == [expected]
 
     if boundary == 'execute-launch':
-        def launch_command(*args):
-            assert args[:6] == ('new-session', '-d', '-s', 'ArgumentFixture', '-c', str(tmp_path))
-            command = shlex.split(args[6])
-            assert command[0] == 'exec'
-            round_trip(command[1:])
-            return subprocess.CompletedProcess(args, 0, '', '')
-        monkeypatch.setattr(delivery, 'launch_command', launch_command)
+        client.config['agentstack_home']=str(tmp_path)
+        client.binding={'expected_server_instance_id':'argument-fixture'}
+        socket=tmp_path/'herdr.sock'
+        native=api['runtime_herdr_api']()
+        monkeypatch.setitem(native,'global_socket',lambda *args,**kwargs:socket)
+        def launch(name,cwd,argv,*,env):
+            assert name=='ArgumentFixture' and cwd==str(tmp_path)
+            round_trip(argv)
+        transport=SimpleNamespace(launch=launch,snapshot=lambda:{'workspaces':[]})
+        monkeypatch.setattr(delivery, 'terminal_transport', lambda **kwargs:transport)
         delivery.create_wrapper(row, session_id)
     else:
         monkeypatch.setattr(delivery, 'launch', lambda: row)

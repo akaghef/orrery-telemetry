@@ -49,10 +49,10 @@ srv = _load_server()
 
 
 def test_equals_target_is_quoted():
-    # The tmux exact-match target must be quoted so zsh does not EQUALS-expand it.
-    out = srv._shell_join(["env", "-u", "TMUX", "tmux", "attach", "-d", "-t", "=cx-001"])
-    assert "'=cx-001'" in out, out          # quoted form present
-    assert " =cx-001" not in out, out       # bare token must not survive
+    # A shell argument starting with '=' must survive zsh EQUALS expansion.
+    out = srv._shell_join(["herdr", "workspace", "create", "--label", "=project"])
+    assert "'=project'" in out, out
+    assert " =project" not in out, out
 
 
 def test_tilde_target_is_quoted():
@@ -62,7 +62,7 @@ def test_tilde_target_is_quoted():
 
 def test_normal_args_unchanged():
     # Ordinary args must not be needlessly quoted (keeps commands readable).
-    assert srv._shell_join(["tmux", "attach", "-t", "cx-001"]) == "tmux attach -t cx-001"
+    assert srv._shell_join(["herdr", "terminal", "attach", "terminal-1"]) == "herdr terminal attach terminal-1"
 
 
 def test_embedded_equals_not_quoted():

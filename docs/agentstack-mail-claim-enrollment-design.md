@@ -168,7 +168,7 @@ Secret の安全性は response field の省略ではなく、end-to-end の pro
 | Messages, profiles, archives, Git, dashboard, and notifications | state、receipt、version、correlation に安全な fingerprint のみを保存する | mail に送られた credential は、後で削除しても既に disclose されている。Git history は durable である |
 | Process argv and process listings | literal な credential を argv に置かない。保護された file descriptor、stdin、local proxy を通してバイトを渡す | path や identity name は可視のままかもしれないが、authority として受け付けてはならない |
 | Shell history and terminal transcript | `export TOKEN=...`、literal な `curl` の argument、secret を print する command substitution、echo された prompt を要求しない | wrapper が tracing を有効にしていると stdin もキャプチャされ得る。script は boundary 周りで secret の echo/xtrace を無効にする必要がある |
-| Environment | inherited または tmux-global な environment に再利用可能な credential を置かない。互換性のために environment variable が必要なら、1 process に scope し、child launch 前に scrub する | crash report と environment dump が値を複製し得る |
+| Environment | 継承する environment や端末サーバー全体で共有する environment に再利用可能な credential を置かない。互換性のために environment variable が必要なら、1 process に scope し、child launch 前に scrub する | crash report と environment dump が値を複製し得る |
 | Secret files and handoff files | 親 directory は `0700`、file は `0600`。no-follow と regular-file の check。exclusive create。fsync と atomic install。one-shot な source は durable な成功の後にのみ削除する。commit や sync は絶対にしない | 現在の child state JSON は token を複製しており、copy と cleanup の義務を増やしている |
 | Database and backups | 選定した verifier を意図的に保存する。export、fixture、query telemetry、diagnostics から raw credential を省く | 現在の plaintext indexed column と backup は、別途 migration するまで sensitive なままである |
 
@@ -183,7 +183,7 @@ path を含め、予期しない出現があれば fail すべきである。
 null-token の `Agent` row は identity label と mutable な operational
 metadata を含むが、owner secret は含まない。したがって row 単独では、どの
 caller がそれを所有しているかを証明できない。project key、name、task
-description、program/model、timestamp、inbox の内容、tmux session name、
+description、program/model、timestamp、inbox の内容、Herdr の workspace label、terminal ID、
 pane title、hostname、`AGENT_NAME` は identifier または ambient な事実で
 あって、ownership の proof ではない。
 
@@ -485,7 +485,7 @@ open な選択ではなく前提条件のままである。
   project/name/row の binding、誤った identity、誤った project、
   expiry、cancellation、replay、forged/newly created な binding、
   revoked な administrator、利用不能な verifier を test する。
-- name のみ、project key のみ、`AGENT_NAME` のみ、tmux/window ID のみ、
+- name のみ、project key のみ、`AGENT_NAME` のみ、Herdr の terminal ID や pane ID のみ、
   task metadata のみ、historical な message のみ、filesystem path のみ、
   inbox knowledge のみで claim を試みる。選定された policy が、事実
   そのものではなく別途 authenticate された control plane を明示的に

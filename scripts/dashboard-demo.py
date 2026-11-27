@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Create a deterministic, isolated dashboard environment for documentation.
 
-The demo never reads the user's AgentStack install, ORRERY Mail database, or
-tmux server.  It copies only git-tracked dashboard payload files, creates a
-small fictional SQLite database, and places a deterministic tmux shim first on
-PATH.  The HTTP server is wrapped in read-only mode so a misplaced click cannot
-spawn, retire, annotate, or attach to a real agent.
+The demo starts a dedicated Herdr server and deterministic printers alongside
+a fictional SQLite database. The coupled dashboard runs in read-only mode with
+its own home, ORRERY Mail data, bindings, and Herdr socket.
 """
 
 from __future__ import annotations
@@ -19,6 +17,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -29,7 +28,15 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "bin" / "lib"))
+from herdr_agent_bindings import AgentBindings, BindingError
+from herdr_runtime import HerdrClient, HerdrError
+
 SOURCE_DASHBOARD = REPO_ROOT / "dashboard"
+PRINTER_SOURCE = Path(__file__).resolve().with_name("dashboard-demo-printer.py")
+DEMO_SOCKET_ROOT = Path("/tmp").resolve()
+DEMO_SOCKET_PREFIX = "orrery-demo-"
+
 MARKER_NAME = ".agentstack-dashboard-demo.json"
 MARKER_KIND = "agentstack-dashboard-docs-demo"
 FIXTURE_SEED = "aurora-terrarium-v1"
@@ -286,24 +293,24 @@ ANNOTATIONS = {
     "Clear-Somerville": {"role": "Dusk reviewer", "emoji": "🌙", "group": "Visitor Orbit"},
 }
 
-TMUX_SESSIONS = {
+DEMO_TERMINALS = {
     "Bright-Curie": {
         "cmd": "claude",
         "title": "✻ Coordinating the Aurora Terrarium launch",
         "capture": """Aurora Terrarium demo coordination\n\n✻ Crunched for 1m 36s\n| Opus 4.7 | ctx: 24% used | (1M context)\n""",
     },
     "Swift-Noether": {
-        "cmd": "zsh",
+        "cmd": "codex",
         "title": "• Simulating color-coded telemetry cards",
         "capture": """Telemetry card preview uses fictional readings only.\n\n• Working (18s • esc to interrupt)\ngpt-5.6-sol xhigh · Context 81% left · /demo/aurora-terrarium\n""",
     },
     "Calm-Turing": {
-        "cmd": "zsh",
-        "title": "zsh",
+        "cmd": "",
+        "title": "Finished",
         "capture": "Visitor journey draft finished.\n",
     },
     "Bold-Hopper": {
-        "cmd": "zsh",
+        "cmd": "codex",
         "title": "• Arranging fictional canopy climate tiles",
         "capture": """Canopy climate layout uses invented readings only.\n\n• Working (42s • esc to interrupt)\ngpt-5.6-terra high · Context 62% left · /demo/aurora-terrarium\n""",
     },
@@ -313,22 +320,22 @@ TMUX_SESSIONS = {
         "capture": """Fictional irrigation cue pass\n\n✻ Crunched for 52s\n| Sonnet 5 | ctx: 47% used | (200K context)\n""",
     },
     "Keen-Faraday": {
-        "cmd": "zsh",
+        "cmd": "codex",
         "title": "• Sequencing invented firefly lights",
         "capture": """Night-garden glow sequence uses fictional levels.\n\n• Working (1m 08s • esc to interrupt)\ngpt-5.6-sol xhigh · Context 43% left · /demo/aurora-terrarium\n""",
     },
     "Gentle-Lamarr": {
-        "cmd": "zsh",
-        "title": "zsh",
+        "cmd": "",
+        "title": "Finished",
         "capture": "Fictional airlock soundscape finished.\n",
     },
     "Vivid-Feynman": {
-        "cmd": "zsh",
+        "cmd": "codex",
         "title": "• Mapping invented nutrient routes",
         "capture": """Nutrient-flow map is entirely fictional.\n\n• Working (2m 14s • esc to interrupt)\ngpt-5.6-terra medium · Context 28% left · /demo/aurora-terrarium\n""",
     },
     "Steady-Bose": {
-        "cmd": "zsh",
+        "cmd": "codex",
         "title": "• Balancing fictional firefly alcoves",
         "capture": """Glow balance uses invented lumen units.\n\n• Working (26s • esc to interrupt)\ngpt-5.6-sol high · Context 91% left · /demo/aurora-terrarium\n""",
     },
@@ -393,6 +400,7 @@ def _write_marker(root: Path, port: int) -> dict[str, Any]:
         "port": port,
         "control_token": os.urandom(24).hex(),
         "server_pid": None,
+        "terminal_backend": "herdr",
     }
     path = _marker_path(root)
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -419,12 +427,19 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def _stop_owned_process(root: Path, marker: dict[str, Any]) -> None:
+def _stop_owned_process(
+    root: Path, marker: dict[str, Any], *, process: subprocess.Popen | None = None,
+) -> None:
     try:
         pid = int(marker.get("server_pid") or 0)
     except (TypeError, ValueError):
         return
-    if not _pid_alive(pid):
+    def is_alive() -> bool:
+        if process is not None and process.pid == pid:
+            return process.poll() is None
+        return _pid_alive(pid)
+
+    if not is_alive():
         return
     port = _validate_port(int(marker.get("port") or 0))
     token = str(marker.get("control_token") or "")
@@ -452,16 +467,16 @@ def _stop_owned_process(root: Path, marker: dict[str, Any]) -> None:
     except urllib.error.URLError as exc:
         raise RuntimeError("demo shutdown request failed") from exc
     deadline = time.monotonic() + 8
-    while time.monotonic() < deadline and _pid_alive(pid):
+    while time.monotonic() < deadline and is_alive():
         time.sleep(0.1)
-    if _pid_alive(pid):
+    if is_alive():
         # The authenticated ownership endpoint above proved this is our
         # process.  A signal is now safe even when `ps` is sandbox-blocked.
         os.kill(pid, signal.SIGTERM)
         deadline = time.monotonic() + 3
-        while time.monotonic() < deadline and _pid_alive(pid):
+        while time.monotonic() < deadline and is_alive():
             time.sleep(0.1)
-    if _pid_alive(pid):
+    if is_alive():
         raise RuntimeError(f"demo runner pid {pid} did not stop")
 
 
@@ -497,12 +512,14 @@ def _reset(root: Path) -> None:
         return
     marker = _read_marker(root)
     _stop_owned_process(root, marker)
+    _stop_terminal_server(marker)
     _remove_owned_entries(root)
 
 
 def _copy_tracked_payload(root: Path) -> None:
     result = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "ls-files", "-z", "--", "dashboard", "bin/lib", "hooks/native_connections.py"],
+        ["git", "-C", str(REPO_ROOT), "ls-files", "-z", "--cached", "--others",
+         "--exclude-standard", "--", "dashboard", "bin/lib", "hooks"],
         capture_output=True,
         check=True,
     )
@@ -512,6 +529,8 @@ def _copy_tracked_payload(root: Path) -> None:
             continue
         rel = Path(os.fsdecode(raw))
         source = REPO_ROOT / rel
+        if source.is_symlink() or not source.is_file():
+            continue
         target = payload / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
@@ -842,79 +861,130 @@ def _create_deliverables(root: Path) -> None:
         )
 
 
-def _create_command_shims(root: Path, now: datetime) -> None:
+def _create_command_shims(root: Path) -> None:
     bin_dir = root / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    sessions = {
-        name: {
-            **data,
-            "created": int((now - timedelta(minutes=40 - index * 3)).timestamp()),
-            "activity": int((now - timedelta(seconds=15 + index * 80)).timestamp()),
-        }
-        for index, (name, data) in enumerate(TMUX_SESSIONS.items())
-    }
-    # The demo server deliberately gets a minimal PATH.  Resolve the current
-    # interpreter now so every runtime capture does not fall back to the much
-    # slower system Python and risk the API's 3-second verification timeout.
-    tmux_script = f"""#!{sys.executable}
-import json
-import os
-import sys
-
-SESSIONS = json.loads({json.dumps(json.dumps(sessions, ensure_ascii=False))})
-SEP = chr(31)
-args = sys.argv[1:]
-socket_path = None
-if args[:1] == ['-S']:
-    socket_path = args[1]
-    args = args[2:]
-command = args[0] if args else ""
-names = list(SESSIONS)
-target = args[args.index('-t') + 1] if '-t' in args else ''
-if target.startswith(('$', '%')) and target[1:].isdigit():
-    index = int(target[1:]) - 1
-    target = names[index] if 0 <= index < len(names) else ''
-target = target.lstrip('=')
-if command == 'display-message':
-    if args[-1] == '#{{socket_path}}\\t#{{pid}}':
-        print(str(socket_path) + '\\t' + str(os.getppid()))
-    elif target in SESSIONS:
-        index = names.index(target) + 1
-        print('$' + str(index) + '\\t' + target + '\\t%' + str(index) + '\\t11')
-    else:
-        raise SystemExit(1)
-    raise SystemExit(0)
-if command == 'list-panes' and '#{{session_id}}' in args[-1]:
-    if target not in SESSIONS:
-        raise SystemExit(1)
-    index = names.index(target) + 1
-    print('$' + str(index) + '\\t' + target + '\\t%' + str(index) + '\\t11')
-    raise SystemExit(0)
-if command == "list-sessions":
-    for name, data in SESSIONS.items():
-        print(SEP.join((name, str(data["created"]), str(data["activity"]))))
-elif command == "list-panes":
-    for name, data in SESSIONS.items():
-        print(SEP.join((name, "11", data["cmd"], data["title"])))
-elif command == "list-clients":
-    print(SEP.join(("Bright-Curie", "/dev/ttys-demo")))
-elif command == "capture-pane":
-    data = SESSIONS.get(target)
-    if data is None:
-        raise SystemExit(1)
-    print(data["capture"], end="")
-elif command == "has-session":
-    raise SystemExit(0 if target in SESSIONS else 1)
-else:
-    raise SystemExit(1)
-"""
-    tmux = bin_dir / "tmux"
-    tmux.write_text(tmux_script, encoding="utf-8")
-    tmux.chmod(0o755)
     for command in ("launchctl", "pkill", "ttyd"):
         shim = bin_dir / command
         shim.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         shim.chmod(0o755)
+
+
+def _start_terminal_server(root: Path, marker: dict[str, Any]) -> HerdrClient:
+    directory = Path(tempfile.mkdtemp(prefix=DEMO_SOCKET_PREFIX, dir=DEMO_SOCKET_ROOT))
+    client = HerdrClient(directory / "demo.sock")
+    try:
+        binary = client.binary
+        environment = _server_env(root, marker["port"], marker["control_token"])
+        environment.update(
+            AGENTSTACK_HERDR_BIN=binary,
+            AGENTSTACK_HERDR_SOCKET=str(client.path),
+            SHELL="/bin/sh",
+        )
+        start = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "bin" / "agentstack-herdr"), "--socket",
+             str(client.path), "ensure"],
+            env=environment, capture_output=True, text=True, check=False,
+        )
+        if start.returncode != 0:
+            raise RuntimeError(f"demo Herdr startup failed: {start.stderr.strip()}")
+        status = json.loads(start.stdout)
+    except Exception:
+        # ensure_server stops and reaps a server when its startup fails.
+        shutil.rmtree(directory)
+        raise
+    marker["herdr"] = {
+        "socket": str(client.path), "binary": binary,
+        "status": {**status, "socket_identity": list(status["socket_identity"])},
+    }
+    try:
+        _update_marker(root, marker)
+    except OSError:
+        _stop_terminal_server(marker)
+        raise
+    printer = root / "runtime" / "dashboard-demo-printer.py"
+    shutil.copy2(PRINTER_SOURCE, printer)
+    # Darwin ps reports the argv[0] label of the system sleep executable.
+    # Linux ps reports the executable basename, so it needs a fixture-local copy.
+    if sys.platform.startswith("linux"):
+        for program in ("claude", "codex"):
+            fixture = directory / program
+            shutil.copyfile("/bin/sleep", fixture)
+            fixture.chmod(0o700)
+    return client
+
+
+def _demo_client(marker: dict[str, Any]) -> HerdrClient:
+    terminal = marker["herdr"]
+    path = Path(terminal["socket"])
+    if (path.parent.parent != DEMO_SOCKET_ROOT or path.name != "demo.sock"
+            or not path.parent.name.startswith(DEMO_SOCKET_PREFIX)):
+        raise RuntimeError("invalid demo Herdr endpoint marker")
+    client = HerdrClient(path)
+    status = client.status()
+    if {**status, "socket_identity": list(status["socket_identity"])} != terminal["status"]:
+        raise RuntimeError("demo Herdr server ownership changed")
+    return client
+
+
+def _stop_terminal_server(marker: dict[str, Any]) -> None:
+    terminal = marker.get("herdr")
+    if terminal is None:
+        if marker.get("profile") and marker.get("terminal_backend") != "herdr":
+            raise RuntimeError("this reel was created by the previous terminal backend")
+        return
+    try:
+        client = _demo_client(marker)
+    except HerdrError as exc:
+        if exc.code == "HERDR_SERVER_NOT_RUNNING" and not _pid_alive(terminal["status"]["server_pid"]):
+            return
+        raise
+    client.stop_server()
+    shutil.rmtree(client.path.parent)
+
+
+def _write_printer_state(path: Path, *, active: bool, title: str, capture: str) -> None:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"active": active, "title": title, "capture": capture}), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _launch_printer(
+    root: Path, client: HerdrClient, name: str, state: Path, *, provider: str, label: str | None = None,
+) -> None:
+    printer = root / "runtime" / "dashboard-demo-printer.py"
+    argv = [sys.executable, "-u", str(printer), "--state-file", str(state), "--agent", name]
+    if provider:
+        executable = Path("/bin/sleep") if sys.platform == "darwin" else client.path.parent / provider
+        argv.extend(("--fixture-process", str(executable), "--fixture-process-name", provider))
+    client.launch(
+        label or name, str(root / "project"), argv,
+        {"HOME": str(root / "home"), "AGENTSTACK_PROJECT_KEY": str(root / "project"),
+         "AGENTSTACK_RUNTIME_DIR": str(root / "runtime"), "AGENTSTACK_HERDR_SOCKET": str(client.path),
+         "CLAUDECODE": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+
+
+def _wait_printers(root: Path, client: HerdrClient, active: set[str], *, total: int | None = None) -> None:
+    registry = AgentBindings(root / "runtime", client)
+    expected = len(active) if total is None else total
+    deadline = time.monotonic() + 10
+    names = set()
+    unknown = None
+    while time.monotonic() < deadline:
+        try:
+            rows = registry.list(project_key=str(root / "project"), snapshot=client.snapshot())
+        except BindingError as error:
+            unknown = error
+        else:
+            unknown = None
+            names = {row["name"] for row in rows if not row["name"].startswith("pending-orrery-resume-")}
+            if len(rows) == expected and names == active:
+                return
+        time.sleep(0.1)
+    if unknown is not None:
+        raise RuntimeError(f"demo Herdr printers remain unverified ({unknown})") from unknown
+    raise RuntimeError(f"demo Herdr printers did not establish their expected bindings ({sorted(names)})")
 
 
 def _create_read_only_server(root: Path) -> Path:
@@ -925,31 +995,12 @@ import json
 import os
 import sys
 import threading
-import runpy
-import socket
-import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
 dashboard = Path(__file__).resolve().parent / "dashboard"
 sys.path.insert(0, str(dashboard))
 import server
-
-# This read-only documentation process has fictional panes, not native tmux.
-# Supply its existing fixture observations to the shared consumer; never use
-# the user's default server or relax the production admission implementation.
-api = runpy.run_path(str(dashboard.parent / 'bin/lib/runtime_tmux.py'))
-temporary = tempfile.TemporaryDirectory(prefix='demo-tmux-', dir='/private/tmp' if Path('/private/tmp').is_dir() else None)
-socket_path = Path(temporary.name).resolve() / 's'
-fixture_socket = socket.socket(socket.AF_UNIX)
-fixture_socket.bind(str(socket_path))
-socket_path.chmod(0o600)
-transport = api['Transport'](socket_path, binary=str(Path(os.environ['HOME']).parent / 'bin/tmux'))
-transport.server_pid = os.getpid()
-consumer = api['LegacyConsumer'](Path(os.environ['HOME']), transport=transport,
-    api={'process_start': lambda pid, **kw: 'documentation-fixture' if pid == 11 else None},
-    proof_reader=lambda *a, **kw: [])
-server._legacy_tmux_consumer = lambda: consumer
 
 class ReadOnlyDemoHandler(server.Handler):
     def do_GET(self):
@@ -979,8 +1030,6 @@ def main():
         srv.serve_forever()
     finally:
         srv.server_close()
-        fixture_socket.close()
-        temporary.cleanup()
 
 if __name__ == "__main__":
     main()
@@ -992,15 +1041,13 @@ if __name__ == "__main__":
 
 
 def _server_env(root: Path, port: int, control_token: str) -> dict[str, str]:
-    env = os.environ.copy()
-    for key in ('AGENTSTACK_CLIENT_CONFIG', 'AGENTSTACK_GLOBAL_SERVER_CONFIG'):
-        env.pop(key, None)
+    allowed = {"LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "TERM", "TMPDIR", "TZ", "USER"}
+    env = {key: value for key, value in os.environ.items() if key in allowed}
     env.update(
         {
             "HOME": str(root / "home"),
             "PATH": os.pathsep.join((str(root / "bin"), "/usr/bin", "/bin", "/usr/sbin", "/sbin")),
             "PYTHONDONTWRITEBYTECODE": "1",
-            "TMUX": "",
             "AGENTSTACK_RUNTIME_MODE": "legacy",
             "AGENTSTACK_PORT": str(port),
             "AGENTSTACK_BIND_HOST": "127.0.0.1",
@@ -1024,6 +1071,11 @@ def _server_env(root: Path, port: int, control_token: str) -> dict[str, str]:
             "AGENTSTACK_DEMO_CONTROL_TOKEN": control_token,
         }
     )
+    if _marker_path(root).is_file():
+        terminal = _read_marker(root).get("herdr")
+        if terminal:
+            env["AGENTSTACK_HERDR_SOCKET"] = terminal["socket"]
+            env["AGENTSTACK_HERDR_BIN"] = terminal["binary"]
     return env
 
 
@@ -1206,13 +1258,20 @@ def up(root: Path, port: int) -> dict[str, Any]:
     (root / "home").mkdir()
     marker = _write_marker(root, port)
     now = datetime.now(timezone.utc)
+    process = None
     try:
         _copy_tracked_payload(root)
         _create_database(root, now)
         _create_runtime(root)
         _create_transcripts(root, now)
         _create_deliverables(root)
-        _create_command_shims(root, now)
+        _create_command_shims(root)
+        client = _start_terminal_server(root, marker)
+        for name, fixture in DEMO_TERMINALS.items():
+            state = root / "runtime" / f"printer-{name}.json"
+            _write_printer_state(state, active=True, title=fixture["title"], capture=fixture["capture"])
+            _launch_printer(root, client, name, state, provider=fixture["cmd"])
+        _wait_printers(root, client, set(DEMO_TERMINALS))
         wrapper = _create_read_only_server(root)
         launcher_log = (root / "runtime" / "launcher.log").open("ab")
         try:
@@ -1247,7 +1306,8 @@ def up(root: Path, port: int) -> dict[str, Any]:
     except Exception:
         try:
             current = _read_marker(root)
-            _stop_owned_process(root, current)
+            _stop_owned_process(root, current, process=process)
+            _stop_terminal_server(current)
         except Exception:
             pass
         raise
@@ -1268,6 +1328,7 @@ def down(root: Path) -> dict[str, Any]:
         return {"ok": True, "removed": False, "install_dir": str(root)}
     marker = _read_marker(root)
     _stop_owned_process(root, marker)
+    _stop_terminal_server(marker)
     _remove_owned_entries(root)
     return {"ok": True, "removed": True, "install_dir": str(root)}
 

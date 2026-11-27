@@ -162,12 +162,12 @@ def test_fresh_never_resolves_legacy_metadata(binding, monkeypatch):
 
 def test_agents_row_exposes_hermes_binding(binding, monkeypatch):
     name = NAME
-    monkeypatch.setattr(server, 'tmux_state', lambda: {name: dict(name=name, created=100,
-        session_id='$1', activity=200, attached=False, client_tty=None, cmd='hermes', pane_pid=10, title='')})
+    monkeypatch.setattr(server, 'terminal_sessions', lambda: {name: dict(name=name, created=100,
+        session_id='term_first', activity=200, attached=False, client_tty=None, cmd='hermes', pane_pid=10, title='')})
     mail = dict(model='fixture', model_raw='fixture', program='hermes', task='', last_active=150)
     monkeypatch.setattr(server, 'agentmail_state', lambda: ({name: mail}, {}))
     monkeypatch.setattr(server, '_process_tree_snapshot', lambda: ({}, {}))
-    monkeypatch.setattr(server, '_tmux_row_state', lambda *args: ('hermes', 'agent', True, None))
+    monkeypatch.setattr(server, '_terminal_row_state', lambda *args: ('hermes', 'agent', True, None))
     for function in ('_codex_app_runtimes', '_deliverables_index', '_name_substitutions',
                      '_annotations', '_persistent_profiles', '_native_context_runtime'):
         monkeypatch.setattr(server, function, lambda *a: {})

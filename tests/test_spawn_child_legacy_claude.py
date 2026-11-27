@@ -29,7 +29,9 @@ from test_spawn_child_embed_task import (  # noqa: E402
     SPAWN,
     _executable,
     _fake_launch_env,
+    isolated_herdr_socket,
 )
+from _herdr_fixture import HerdrClient, wait_until  # noqa: E402
 
 
 NAME = "AshPlanck"
@@ -154,8 +156,15 @@ def _spawn(env: dict, workdir: pathlib.Path, tmp_path: pathlib.Path) -> subproce
 
 
 def _launched(env: dict) -> bool:
-    log = pathlib.Path(env["FAKE_TMUX_LOG"])
-    return log.exists() and "new-session" in log.read_text(encoding="utf-8")
+    socket = pathlib.Path(env["AGENTSTACK_HERDR_SOCKET"])
+    return pathlib.Path(env["PROVIDER_RECORD"]).exists() or (
+        socket.exists() and bool(HerdrClient(socket).snapshot()["panes"]))
+
+
+def provider_arguments(env: dict) -> list[str]:
+    record = pathlib.Path(env["PROVIDER_RECORD"])
+    wait_until(record.is_file)
+    return json.loads(record.read_text(encoding="utf-8"))["argv"]
 
 
 def test_a_legacy_claude_child_is_verified_and_relaunched_under_its_own_name(tmp_path, mail_factory):
@@ -169,7 +178,7 @@ def test_a_legacy_claude_child_is_verified_and_relaunched_under_its_own_name(tmp
     # registration" and advised preregistering, i.e. a second name.
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == NAME
-    assert _launched(env)
+    assert "legacy child task" in provider_arguments(env)[-1]
     # The owner was confirmed with the saved credential, the same way the
     # dashboard's resume does it; nothing registered a new identity.
     registers = [arguments for name, arguments in mail.calls if name == "register_agent"]
@@ -229,12 +238,20 @@ def test_an_unverified_legacy_child_is_left_untouched_and_not_sent_to_preregiste
 def test_a_failed_start_restores_the_legacy_state_exactly(tmp_path, mail_factory):
     mail = mail_factory()
     env, workdir, state, token = _legacy_child(tmp_path, mail)
-    _executable(tmp_path / "bin" / "tmux", '#!/bin/bash\n[[ "$1" != new-session ]] || exit 1\nexit 0\n')
+    failed_provider = tmp_path / 'provider-started'
+    _executable(pathlib.Path(env["AGENTSTACK_CLAUDE_BIN"]), f"""#!{sys.executable}
+from pathlib import Path
+import sys
+if '--model' in sys.argv:
+    Path({str(failed_provider)!r}).touch()
+raise SystemExit(17)
+""")
     before = {path: (path.read_bytes(), path.stat().st_mode) for path in (state, token)}
 
     result = _spawn(env, workdir, tmp_path)
 
     assert result.returncode != 0
+    assert failed_provider.is_file()
     for path, saved in before.items():
         assert (path.read_bytes(), path.stat().st_mode) == saved
     assert not list(state.parent.glob(".*.registration-pending.json"))

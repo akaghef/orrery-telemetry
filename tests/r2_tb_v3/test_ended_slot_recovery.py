@@ -19,7 +19,7 @@ def test_old_ended_pid_reuse_never_blocks_or_authorizes_cleanup(server,monkeypat
     own=c.call('file_reservation_paths',{'paths':[str(c.isolation/'own.py')]})['granted'][0]['id']
     other=foreign.call('file_reservation_paths',{'paths':[str(c.isolation/'other.py')]})['granted'][0]['id']
     scope=type(c).record_live.__globals__
-    monkeypatch.delenv('TMUX_PANE',raising=False)
+    monkeypatch.delenv('HERDR_PANE_ID',raising=False)
     monkeypatch.setitem(scope,'process_start',lambda *a,**kw:'original-birth')
     c.record_live({'session_id':'a-closed','provider_pid':456})
     old=c.runtime_dir/'live-sessions/a-closed.json'

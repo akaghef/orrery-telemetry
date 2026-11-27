@@ -1,6 +1,4 @@
 """Native compact observations through the existing capture and relay projection."""
-from types import SimpleNamespace
-
 import pytest
 
 from dashboard import server
@@ -33,24 +31,24 @@ FINISHED = {
 @pytest.mark.parametrize('program,screen,elapsed', ACTIVE)
 def test_runtime_and_mobile_use_one_capture_and_clear_on_finish(monkeypatch, tmp_path, program, screen, elapsed):
     name = 'FixtureAgent'
-    session = dict(created=100, session_id='$1', activity=200, attached=False,
+    session = dict(created=100, session_id='term_first', activity=200, attached=False,
                    cmd='node', title='fixture')
-    capture = SimpleNamespace(stdout=screen, returncode=0)
+    screens = [screen]
     calls, running = [], [True]
 
-    def tmux(args, **kwargs):
-        calls.append(args)
-        assert args[0] == 'capture-pane'
-        return capture
+    def capture(agent, *, terminal_id, source, lines):
+        calls.append(agent)
+        assert (agent, terminal_id, source, lines) == (name, 'term_first', 'recent-unwrapped', 45)
+        return screens[0]
 
     monkeypatch.setattr(server, 'RUNTIME_DIR', str(tmp_path))
     monkeypatch.setattr(server, '_rt_cache', {})
     monkeypatch.setattr(server, '_NATIVE_CONTEXT_CACHE', {})
     monkeypatch.setattr(server, '_provider_captures', {})
-    monkeypatch.setattr(server, 'tmux_state', lambda: {name: session})
+    monkeypatch.setattr(server, 'terminal_sessions', lambda: {name: session})
     monkeypatch.setattr(server, 'agentmail_state', lambda: ({}, {}))
-    monkeypatch.setattr(server, '_tmux_row_state', lambda *a: (program, 'agent', running[0], None))
-    monkeypatch.setattr(server, '_tmux_run', tmux)
+    monkeypatch.setattr(server, '_terminal_row_state', lambda *a: (program, 'agent', running[0], None))
+    monkeypatch.setattr(server, '_terminal_capture', capture)
     for function in ('_codex_app_runtimes', '_deliverables_index', '_name_substitutions',
                      '_annotations', '_persistent_profiles', '_card_screen_launches',
                      '_history_binding_fields', '_agent_card_fields', '_claude_row_mail_fields'):
@@ -73,7 +71,7 @@ def test_runtime_and_mobile_use_one_capture_and_clear_on_finish(monkeypatch, tmp
     running[0] = True
     clock = server.time.monotonic()
     monkeypatch.setattr(server.time, 'monotonic', lambda: clock + server._RT_TTL + 1)
-    capture.stdout = screen + '\n' + FINISHED[program]
+    screens[0] = screen + '\n' + FINISHED[program]
     assert 'reader_phase' not in server.build_agents()[0]
     assert len(calls) == 2
 

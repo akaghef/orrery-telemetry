@@ -1,4 +1,4 @@
-"""Automatic child observation must not disable tmux or manual Deck opening."""
+"""Automatic child observation must keep Herdr and manual Deck opening independent."""
 from __future__ import annotations
 
 import os
@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_spawn_child_embed_task import _codex_handoff, _fake_launch_env
+from test_spawn_child_embed_task import _codex_handoff, _fake_launch_env, isolated_herdr_socket
 from test_codex_resume_flags import policy_env, _seed_child_identity, _invoke_resume_entry
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -67,6 +67,8 @@ def test_automatic_open_is_default_on_and_focus_is_independent(
     log = tmp_path / "open.log"
     _fake_terminals(tmp_path / "bin", env, log)
     script = "\n".join([
+        f"RUNTIME_DIR={shlex.quote(str(tmp_path / 'runtime'))}",
+        f"_ags_global_loader={shlex.quote(str(ROOT / 'bin/lib/global-client-loader.sh'))}",
         _assignment(SPAWN, "TERMINAL_SETTING"),
         _assignment(SPAWN, "AUTO_OPEN_CHILD"),
         "uname() { printf 'Darwin\\n'; }", "mac_app_exists() { return 0; }",
@@ -90,10 +92,10 @@ def test_automatic_open_is_default_on_and_focus_is_independent(
 @pytest.mark.parametrize("codex", [False, True], ids=["claude", "codex"])
 @pytest.mark.parametrize("setting", [None, "0", "1"])
 def test_spawn_keeps_detached_session_and_propagates_observer_policy(
-    tmp_path, codex, setting,
+    tmp_path, codex, setting, isolated_herdr_socket,
 ):
     env, workdir = _fake_launch_env(tmp_path, codex=codex)
-    env.update(AGENTSTACK_TERMINAL="ghostty", AGENTSTACK_PYTHON=sys.executable, FAKE_CODEX_START_RUNNING="1")
+    env.update(AGENTSTACK_TERMINAL="ghostty", AGENTSTACK_PYTHON=sys.executable)
     env.pop("AGENTSTACK_AUTO_OPEN_CHILD", None)
     if setting is not None:
         env["AGENTSTACK_AUTO_OPEN_CHILD"] = setting
@@ -117,10 +119,13 @@ def test_spawn_keeps_detached_session_and_propagates_observer_policy(
                             text=True, capture_output=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert child in result.stdout
-    assert Path(env["FAKE_TMUX_ALIVE"]).exists()
-    calls = Path(env["FAKE_TMUX_LOG"]).read_text().replace("\x1c", " ")
-    assert f"new-session -d -s {child}" in calls
-    assert f"AGENTSTACK_AUTO_OPEN_CHILD={setting or '1'}" in calls
+    provider = json.loads(Path(env["PROVIDER_RECORD"]).read_text())
+    assert provider["observer_policy"] == (setting or "1")
+    status = subprocess.run(
+        [sys.executable, str(ROOT / "bin/lib/herdr_agent_bindings.py"), "status", child],
+        env=env, text=True, capture_output=True, timeout=10, check=True,
+    )
+    assert status.stdout.strip() == "live"
     if setting != "0":
         deadline = time.monotonic() + 3
         while not log.exists() and time.monotonic() < deadline:
@@ -141,15 +146,21 @@ def test_manual_deck_terminal_open_ignores_automatic_policy(monkeypatch, setting
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(server.subprocess, "run", run)
-    class Admitted:
-        home=ROOT
-        transport=SimpleNamespace(identity=('fixture',1),path=Path('/fixture/socket'),server_pid=7)
-        def admitted_argv(self,args):return ['tmux',*args]
-    monkeypatch.setattr(server, '_legacy_tmux_consumer', lambda:Admitted())
-    result = server._open_terminal_tmux(["tmux", "attach", "-t", "=QuietCurie"], "QuietCurie")
+    herdr = SimpleNamespace(path=Path("/fixture/herdr.sock"))
+    target = SimpleNamespace(terminal_id="term_quiet_fixture", pane_id="w1:p4",
+                             pid=11, process_start="owner start", server_pid=7,
+                             server_start="server start", socket_identity=(1, 2, 3, 4))
+    monkeypatch.setattr(server.herdr_state, "client", lambda: herdr)
+    monkeypatch.setattr(server, "_terminal_target", lambda name, client, **kwargs: target)
+    monkeypatch.setattr(server, "HOOKS_DIR", str(ROOT / "hooks"))
+    result = server._attach_terminal("QuietCurie")
     assert result == {"ok": True, "adapter": "ghostty"}
-    assert commands[0][-4:] == [str(ROOT / "bin/lib/runtime_tmux_consumer.py"), "attach", "-t", "=QuietCurie"]
-    assert 'TMUX=/fixture/socket,7,0' in commands[0]
+    command = commands[0]
+    assert str(ROOT / "bin/agentstack-herdr") in command
+    assert command[command.index("--socket") + 1] == "/fixture/herdr.sock"
+    assert command[command.index("attach") + 1] == target.terminal_id
+    assert command[command.index("--expected-pid") + 1] == str(target.pid)
+
 
 
 @pytest.mark.parametrize("explicit,saved,expected", [
@@ -260,6 +271,10 @@ def test_resumed_agent_keeps_observer_policy_for_its_children(
     monkeypatch.delenv("AGENTSTACK_AUTO_OPEN_CHILD", raising=False)
     if setting is not None:
         monkeypatch.setenv("AGENTSTACK_AUTO_OPEN_CHILD", setting)
-    result, launched = _invoke_resume_entry(monkeypatch, tmp_path, project, runtime)
+    environments = []
+    result, launched = _invoke_resume_entry(
+        monkeypatch, tmp_path, project, runtime, launch_environments=environments,
+    )
     assert result["ok"] is True, result
-    assert f"AGENTSTACK_AUTO_OPEN_CHILD={setting or '1'}" in launched[0]
+    assert len(launched) == len(environments) == 1
+    assert environments[0]["AGENTSTACK_AUTO_OPEN_CHILD"] == (setting or "1")

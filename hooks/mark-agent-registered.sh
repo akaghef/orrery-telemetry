@@ -164,7 +164,7 @@ if [ -f "$HOOKS_DIR/record-session-index.py" ]; then
     # registers a child fires this same PostToolUse, and binding the child's
     # name to the parent's session would let the parent act as the child. The
     # caller is resolved the same way the guards resolve identity, so a session
-    # identified only by tmux is not mistaken for an anonymous self-registration.
+    # identified only by its Herdr binding is not mistaken for an anonymous self-registration.
     REGISTER_PROJECT_KEY=$(printf '%s' "$INPUT" | python3 -c '
 import json, sys
 try:
@@ -229,28 +229,10 @@ if [ -n "$AGENT_NAME_VAL" ] && [ -n "$SESSION_ID" ]; then
     fi
 fi
 
-# Auto-rename the tmux session to the agent name.
-# set-ghostty-title.sh internally guards against renaming sessions that are not
-# pending-*, so re-runs on idempotent re-registration are safe no-ops.
-#
-# GUARD: When a parent agent calls register_agent for a CHILD (via /delegate),
-# this hook fires in the PARENT's session. Without this guard, set-ghostty-title.sh
-# would write the child's name into the parent's pane metadata, hijacking the
-# parent's agent identity and breaking file_reservation hooks for the parent.
-# Only call set-ghostty-title.sh when the registered name belongs to THIS session.
-if [ -n "$AGENT_NAME_VAL" ]; then
-    CURRENT_SESSION=$(tmux display-message -p '#S' 2>/dev/null || echo "")
-    if [[ "$CURRENT_SESSION" == pending-* ]] || \
-       [[ "$CURRENT_SESSION" == "$AGENT_NAME_VAL" ]] || \
-       [[ "${AGENT_NAME:-}" == "$AGENT_NAME_VAL" ]]; then
-        bash "$HOOKS_DIR/set-ghostty-title.sh" "$AGENT_NAME_VAL" >/dev/null 2>&1 &
-    fi
-else
-    # Make the failure observable instead of silently leaving the session
-    # named pending-*. If this log ever grows, name extraction regressed.
-    mkdir -p "$RUNTIME_DIR"
-    printf '%s mark-agent-registered: could not resolve agent name; session not renamed (session_id=%s)\n' \
-        "$(date '+%Y-%m-%dT%H:%M:%S')" "$SESSION_ID" >> "$RUNTIME_DIR/rename-failures.log"
+# The session index has already confirmed self-registration, so a parent
+# registering a child cannot publish the child's identity for its own pane.
+if [[ -n "$AGENT_NAME_VAL" && -n "${HERDR_PANE_ID:-}" ]]; then
+    AGENTSTACK_PROJECT_KEY="${REGISTER_PROJECT_KEY:-${AGENTSTACK_PROJECT_KEY:-}}" \
+        /bin/bash "$HOOKS_DIR/set-ghostty-title.sh" "$AGENT_NAME_VAL" --registered
 fi
-
 exit 0

@@ -1,4 +1,4 @@
-"""Trusted local child preparation and the existing tmux/native launch handoff.
+"""Trusted local child preparation and the Herdr launch handoff.
 
 This module is a host CLI, never a model proxy tool. Owner credentials stay in
 the existing bindings. Child records contain references, IDs and task bytes.
@@ -10,8 +10,6 @@ import asyncio
 import os
 from pathlib import Path
 import re
-import runpy
-import shlex
 import sys
 from uuid import uuid4
 
@@ -187,20 +185,24 @@ async def handoff(parent, root, *, slot=None, name=None, cwd, task, resources, t
         if paths:await child.call('reserve_files', dict(paths=paths, ttl_seconds=ttl, exclusive=True), request_id=saved['request_id'])
         if prepare_only:return dict(prepared=True, running=False, native_ready=False, name=ready['name'])
         if (base / 'handoff.json').exists():return status(child, base)
-        tmux = runpy.run_path(str(root / 'bin/lib/runtime_tmux.py'))
-        if transport is None:transport = tmux['legacy_transport']()
-        if transport.identity is None:raise B1Error('FRESH_CHILD_TMUX_PREPARE_REQUIRED')
+        if transport is None:
+            endpoint=os.environ.get('HERDR_SOCKET_PATH') or os.environ.get('AGENTSTACK_FRESH_DASHBOARD_SOCKET')
+            if not endpoint:raise B1Error('FRESH_CHILD_TERMINAL_PREPARE_REQUIRED')
+            from .fresh_delivery import terminal_client
+            try:
+                transport=terminal_client(root,endpoint)
+            except (OSError,RuntimeError):raise B1Error('FRESH_CHILD_TERMINAL_PREPARE_REQUIRED') from None
         pane_name = 'orrery-' + child.context['client_id']
-        command = shlex.join(['/usr/bin/env', 'AGENTSTACK_RUNTIME_MODE=fresh',
-            'AGENTSTACK_FRESH_CLIENT_CONTEXT=' + str(child.path), 'AGENTSTACK_PYTHON=' + sys.executable,
-            'AGENTSTACK_' + provider.upper() + '_BIN=' + binary,
-            sys.executable, '-m', 'agentstack_mail.fresh_client', 'child-run', '--spawn-id', saved['spawn_id']])
-        # Commit the attempt before the externally visible tmux operation. An
+        command = [sys.executable, '-m', 'agentstack_mail.fresh_client', 'child-run', '--spawn-id', saved['spawn_id']]
+        environment = {'AGENTSTACK_RUNTIME_MODE':'fresh', 'AGENTSTACK_FRESH_CLIENT_CONTEXT':str(child.path),
+            'AGENTSTACK_PYTHON':sys.executable, 'AGENTSTACK_' + provider.upper() + '_BIN':binary,
+            'HERDR_SOCKET_PATH':str(transport.path)}
+        # Commit the attempt before the externally visible terminal operation. An
         # uncertain result is preserved and never automatically launches twice.
         _write_private(base / 'handoff.json', dict(spawn_id=saved['spawn_id'], socket_path=str(transport.path),
                                                 session=pane_name))
-        result = transport.command('new-session', '-d', '-s', pane_name, '-c', str(cwd), command)
-        if result.returncode != 0:raise B1Error('FRESH_CHILD_LAUNCH_OUTCOME_UNKNOWN')
+        try:transport.launch(pane_name, cwd, command, env=environment)
+        except (OSError,RuntimeError):raise B1Error('FRESH_CHILD_LAUNCH_OUTCOME_UNKNOWN') from None
         return status(child, base)
 
 

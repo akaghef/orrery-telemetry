@@ -65,5 +65,5 @@ def test_mail_resume_and_unknown_mode_keep_the_plain_button(capability, embed, m
 def test_unavailable_and_live_rows_are_unchanged():
     assert _view(True, "credential_missing", "conversation_only", MAIL, False)["text"] == "RESUME UNAVAILABLE"
     assert _view(False, "not_required", "", "", False) == {
-        "text": "OPEN TMUX", "title": "Open this live terminal session"}
+        "text": "OPEN HERDR", "title": "Open this live terminal session"}
     assert _view(False, "not_required", "", "", True)["text"] == "OPEN IN COCKPIT"

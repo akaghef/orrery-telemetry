@@ -793,43 +793,27 @@ def test_installed_payload_reconnects_from_its_own_root(prepared):
         client(prepared)
 
 
-def test_actual_dedicated_tmux_server_stale_environment_does_not_route(prepared):
-    import shutil
-    import tempfile
+def test_actual_dedicated_herdr_server_stale_environment_does_not_route(prepared):
     import time
-    tmux = shutil.which('tmux')
-    if tmux is None:
-        pytest.skip('tmux unavailable; external runner must cover dedicated socket')
-    socket_name = 'rh4a-' + str(os.getpid())
-    tmux_root = tempfile.mkdtemp(prefix='rh4a-tm-')
-    output = prepared['root'] / 'tmux-observation.json'
-    env = {**os.environ, 'TMUX_TMPDIR': tmux_root}
-    env.pop('TMUX', None)
-    env.pop('TMUX_PANE', None)
-    command = ' '.join(shlex.quote(x) for x in [sys.executable, str(ROOT / 'bin/lib/runtime_client.py'), 'observe'])
-    command += ' > ' + shlex.quote(str(output.with_suffix('.pending'))) + ' && mv ' + shlex.quote(str(output.with_suffix('.pending'))) + ' ' + shlex.quote(str(output)) + '; sleep 10'
-    try:
-        result = subprocess.run([tmux, '-L', socket_name, 'new-session', '-d', '-s', 'fixture', command],
-                                env=env, capture_output=True, text=True, timeout=10)
-        assert result.returncode == 0, result.stderr
-        # These are server-global values inherited by a newly created pane.
-        for key, value in [('AGENT_NAME', 'WrongTmuxName'), ('AGENTSTACK_PROJECT_KEY', '/stale/tmux/scope'),
-                           ('AGENTSTACK_MCP_URL', 'http://127.0.0.1:1/mcp')]:
-            subprocess.run([tmux, '-L', socket_name, 'set-environment', '-g', key, value], env=env, check=True)
-        second = prepared['root'] / 'tmux-second.json'
-        second_command = ' '.join(shlex.quote(x) for x in [sys.executable, str(ROOT / 'bin/lib/runtime_client.py'), 'observe'])
-        second_command += ' > ' + shlex.quote(str(second.with_suffix('.pending'))) + ' && mv ' + shlex.quote(str(second.with_suffix('.pending'))) + ' ' + shlex.quote(str(second)) + '; sleep 10'
-        subprocess.run([tmux, '-L', socket_name, 'new-window', '-t', 'fixture', second_command], env=env, check=True)
-        deadline = time.monotonic() + 8
-        while not second.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert second.exists()
-        row = json.loads(second.read_text())
-        assert row['agent_id'] == 1
-        assert row['name'] != 'WrongTmuxName'
-    finally:
-        subprocess.run([tmux, '-L', socket_name, 'kill-server'], env=env, capture_output=True, timeout=10)
-        shutil.rmtree(tmux_root)
+    from _herdr_global import instance
+    c=client(prepared)
+    output=prepared['root']/'herdr-observation.json'
+    worker=prepared['root']/'observe-fixture.py'
+    worker.write_text("import pathlib,subprocess,sys,time\n"
+        "raw=subprocess.check_output([sys.executable,sys.argv[1],'observe'])\n"
+        "path=pathlib.Path(sys.argv[2]); pending=path.with_suffix('.pending')\n"
+        "pending.write_bytes(raw); pending.rename(path); time.sleep(10)\n")
+    overrides={'AGENTSTACK_CLIENT_CONFIG':str(c.path),'AGENT_NAME':'WrongHerdrName',
+               'AGENTSTACK_PROJECT_KEY':'/stale/herdr/scope','AGENTSTACK_MCP_URL':'http://127.0.0.1:1/mcp'}
+    with instance(api,c) as transport:
+        transport.launch('fixture',prepared['root'],[sys.executable,str(worker),
+            str(ROOT/'bin/lib/runtime_client.py'),str(output)],env=overrides)
+        deadline=time.monotonic()+8
+        while not output.exists() and time.monotonic()<deadline:
+            time.sleep(.05)
+        assert output.exists()
+        row=json.loads(output.read_text())
+        assert row['agent_id']==1 and row['name']!='WrongHerdrName'
 
 
 def test_unknown_registration_outcome_keeps_pending_and_refuses_retry(prepared, monkeypatch):

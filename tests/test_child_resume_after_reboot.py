@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -62,7 +64,7 @@ def test_a_live_or_unknown_session_is_left_alone(resume, live):
 
 
 def test_state_written_since_the_boot_is_left_alone(resume):
-    """A child being spawned now has running state before its tmux session exists."""
+    """A child being spawned now has running state before its Herdr terminal exists."""
     runtime, registration, launches, calls = resume
     _active_child(runtime, registration, written_before_boot=False)
     assert child_resume.recover_after_reboot(runtime, is_live=lambda _n: False,
@@ -130,8 +132,10 @@ def test_dashboard_recovers_a_child_that_exits_between_maintenance_passes(resume
 
     monkeypatch.setattr(server.threading, "Thread", lambda *, target, **kwargs: SimpleNamespace(start=target))
     monkeypatch.setattr(server.time, "sleep", between_passes)
-    with pytest.raises(StopIteration):
-        server._start_child_resume_maintenance()
+    with tempfile.TemporaryDirectory(prefix="oh-reboot-", dir="/tmp") as temporary:
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(Path(temporary).resolve() / "api.sock"))
+        with pytest.raises(StopIteration):
+            server._start_child_resume_maintenance()
 
     assert _state(runtime)["retired_at"] and _state(runtime)["resume_expires_at"]
     assert server._resume_capability_for_row(NAME, "claude-code", category="gone") == "ready"
@@ -140,7 +144,7 @@ def test_dashboard_recovers_a_child_that_exits_between_maintenance_passes(resume
     assert [method for method, _ in calls] == ["register_agent", "unretire_agent"]
 
 
-@pytest.mark.parametrize("liveness", ["tmux", "lease", "process", "lease_after_tmux", "unknown", "stopped"])
+@pytest.mark.parametrize("liveness", ["herdr", "lease", "process", "lease_after_herdr", "unknown", "stopped"])
 def test_hourly_expiry_purges_only_a_confirmed_stopped_child(resume, monkeypatch, liveness):
     runtime, registration, _, _ = resume
     state = _active_child(runtime, registration)
@@ -154,26 +158,27 @@ def test_hourly_expiry_purges_only_a_confirmed_stopped_child(resume, monkeypatch
     monkeypatch.setattr(module, "boot_time", _boot)
 
     def live_process(_name):
-        if liveness == "lease_after_tmux":
+        if liveness == "lease_after_herdr":
             assert not _lease_lock_is_held(runtime)
             child_resume.write_lease(runtime, NAME, os.getpid())
         return liveness == "process"
 
     monkeypatch.setattr(module, "child_process_live", live_process)
 
-    def tmux(args, **_kwargs):
-        if liveness == "unknown":
-            return subprocess.CompletedProcess(args, 1, "", "unavailable")
-        return subprocess.CompletedProcess(args, 0, NAME if liveness == "tmux" else "", "")
+    def observe(_name):
+        return {"unknown": "unavailable", "herdr": "live"}.get(liveness, "absent")
 
     def stop(_seconds):
         raise StopIteration
 
-    monkeypatch.setattr(server, "_tmux_run", tmux)
+    monkeypatch.setattr(server.herdr_state._import_runtime("herdr_agent_bindings").AgentBindings,
+                        "status", lambda _registry, name: observe(name))
     monkeypatch.setattr(server.threading, "Thread", lambda *, target, **kw: SimpleNamespace(start=target))
     monkeypatch.setattr(server.time, "sleep", stop)
-    with pytest.raises(StopIteration):
-        server._start_child_resume_maintenance()
+    with tempfile.TemporaryDirectory(prefix="oh-reboot-", dir="/tmp") as temporary:
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(Path(temporary).resolve() / "api.sock"))
+        with pytest.raises(StopIteration):
+            server._start_child_resume_maintenance()
 
     stopped = liveness == "stopped"
     assert state.exists() == token.exists() == (not stopped)
@@ -219,7 +224,7 @@ def test_startup_grace_protects_fresh_launches_and_resume_markers(resume, monkey
     assert _state(runtime) == before
 
 
-def test_a_live_lease_keeps_a_child_without_tmux_running(resume, monkeypatch):
+def test_a_live_lease_keeps_a_child_without_herdr_running(resume, monkeypatch):
     runtime, registration, _launches, _calls = resume
     path = _active_child(runtime, registration, written_before_boot=False)
     os.utime(path, (time.time() - 120,) * 2)
@@ -230,11 +235,11 @@ def test_a_live_lease_keeps_a_child_without_tmux_running(resume, monkeypatch):
     assert _state(runtime)["retired_at"] is None
 
 
-def test_unknown_tmux_status_keeps_a_child_running(resume, monkeypatch):
+def test_unknown_herdr_status_keeps_a_child_running(resume, monkeypatch):
     runtime, registration, _launches, _calls = resume
     path = _active_child(runtime, registration, written_before_boot=False)
     os.utime(path, (time.time() - 120,) * 2)
-    monkeypatch.setattr(child_resume, "child_process_live", lambda name: pytest.fail("tmux status unknown"))
+    monkeypatch.setattr(child_resume, "child_process_live", lambda name: pytest.fail("Herdr status unknown"))
     assert child_resume.recover_stopped_children(runtime, is_live=lambda name: None,
                                                  retention_days=30, boot=time.time() - 3600) == []
     assert _state(runtime)["retired_at"] is None
@@ -299,51 +304,28 @@ def test_the_lease_commands_answer_for_the_hooks(tmp_path):
     assert run("prune-leases") == 0 and (holder / str(os.getpid())).exists()
 
 
-@pytest.mark.parametrize("listed,has_session,expected", [
-    ((0, f"Other\n{NAME}\n", ""), 0, True),
-    ((0, f"{NAME}\n", ""), 1, None),  # listed but admission refuses: cannot tell
-    ((0, "Other\n", ""), None, False),
-    ((0, "", ""), None, False),
-    ((1, "", "no server running on /tmp/tmux-501/default"), None, False),
-    ((1, "", "something unexpected"), None, None),
-    ((1, "", "error connecting to /tmp/tmux-501/default (No such file or directory)"), None, False),
-    ((1, "", "error connecting to /tmp/tmux-501/default (Permission denied)"), None, None),
+@pytest.mark.parametrize("status,expected", [
+    ("live", True), ("replaced", False), ("absent", False), ("unavailable", None),
 ])
-def test_the_dashboard_tells_a_live_child_from_a_gone_one(monkeypatch, tmp_path, listed, has_session, expected):
+def test_the_dashboard_tells_a_live_child_from_a_gone_one(monkeypatch, tmp_path, status, expected):
     monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(server, "HOOKS_DIR", os.path.dirname(child_resume.__file__))
-    asked = []
+    registered = []
 
-    def run(args, **kwargs):
-        asked.append(args[0])
-        if args[0] == "list-sessions":
-            return subprocess.CompletedProcess(args, *listed)
-        assert has_session is not None, "has-session is asked only for a listed name"
-        return subprocess.CompletedProcess(args, has_session, "", "")
+    def observe(_registry, name):
+        registered.append(name)
+        return status
 
-    monkeypatch.setattr(server, "_tmux_run", run)
+    monkeypatch.setattr(server.herdr_state._import_runtime("herdr_agent_bindings").AgentBindings,
+                        "status", observe)
     assert server._child_session_live(NAME, _boot()) is expected
-    assert asked[0] == "list-sessions"
+    assert registered == [NAME]
 
 
-@pytest.mark.parametrize("listed,expected", [({"$1": "Other"}, False), ({"$1": NAME}, True), ({}, False)])
-def test_the_real_tmux_consumer_reads_a_missing_session_as_gone(monkeypatch, tmp_path, listed, expected):
-    # 2026-10-16: through the real consumer, has-session on a missing target is
-    # refused (TMUX_TARGET_UNAVAILABLE), not answered with "can't find session".
-    # The probe read that as "cannot tell", so no child a reboot stopped was
-    # ever recovered. Only the transport's OS evidence is synthetic here.
-    from _legacy_dashboard_transport import install_legacy_transport
+def test_missing_registry_binding_allows_reboot_recovery(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(server, "HOOKS_DIR", os.path.dirname(child_resume.__file__))
-
-    def invoke(argv, **kwargs):
-        # Admission already resolved the name to its session id ($N).
-        if argv[1] == "has-session" and argv[argv.index("-t") + 1] in listed:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        raise AssertionError(f"unexpected tmux call: {argv}")
-
-    install_legacy_transport(monkeypatch, tmp_path, server, invoke, sessions=listed)
-    assert server._child_session_live(NAME, _boot()) is expected
+    assert server._child_session_live(NAME, _boot()) is False
 
 
 def test_the_dashboard_recovers_at_start(resume, monkeypatch):
@@ -392,14 +374,14 @@ def _lease_lock_is_held(runtime) -> bool:
 
 def test_recovery_reads_the_leases_again_and_writes_under_the_lease_lock(resume, monkeypatch):
     """#182 review: a lease written by SessionStart cannot land between the
-    last look and the write, because the writer takes the same lock. tmux is
+    last look and the write, because the writer takes the same lock. Herdr is
     asked outside the lock, so the lock is held for milliseconds."""
     runtime, registration, launches, calls = resume
     _active_child(runtime, registration)
-    tmux_held, lease_held = [], []
+    herdr_held, lease_held = [], []
 
     def is_live(_name):
-        tmux_held.append(_lease_lock_is_held(runtime))
+        herdr_held.append(_lease_lock_is_held(runtime))
         return False
 
     original = child_resume.live_lease
@@ -407,7 +389,7 @@ def test_recovery_reads_the_leases_again_and_writes_under_the_lease_lock(resume,
                         lambda *a, **k: lease_held.append(_lease_lock_is_held(runtime)) or original(*a, **k))
     assert child_resume.recover_after_reboot(runtime, is_live=is_live, retention_days=30,
                                              boot=_boot()) == [(NAME, "retired")]
-    assert tmux_held == [False, False] and lease_held == [True]
+    assert herdr_held == [False, False] and lease_held == [True]
 
 
 def test_a_lease_written_just_before_the_last_look_stops_recovery(resume, monkeypatch):
@@ -417,7 +399,7 @@ def test_a_lease_written_just_before_the_last_look_stops_recovery(resume, monkey
 
     def is_live(_name):
         looks.append(1)
-        if len(looks) == 2:  # a session starts between the last tmux look and the lock
+        if len(looks) == 2:  # a session starts between the last Herdr look and the lock
             child_resume.write_lease(runtime, NAME, os.getpid())
         return False
 
@@ -482,8 +464,8 @@ def test_write_lease_command(tmp_path):
 
 
 def test_only_children_left_running_or_mid_resume_are_asked_about(resume, tmp_path):
-    """The liveness check runs tmux: ask it only about candidates, never about
-    proxy configs or children retired normally (#183: 273 tmux calls at start)."""
+    """The liveness check queries Herdr: ask it only about candidates, never about
+    proxy configs or children retired normally (#183: 273 terminal queries at start)."""
     runtime, registration, launches, calls = resume
     path = _active_child(runtime, registration)
     retired = runtime / "child-agents" / "RetiredCurie.json"
@@ -499,25 +481,22 @@ def test_only_children_left_running_or_mid_resume_are_asked_about(resume, tmp_pa
     assert asked == [NAME, ]
 
 
-@pytest.mark.parametrize('reason',['GLOBAL_TARGET_OWNERSHIP_UNKNOWN','LEGACY_TARGET_IS_GLOBAL'])
-def test_actual_dashboard_unknown_admission_keeps_reboot_liveness_unknown(monkeypatch,tmp_path,reason):
-    monkeypatch.setattr(server,'RUNTIME_DIR',str(tmp_path))
-    def unknown(*args,**kwargs):raise RuntimeError(reason)
-    monkeypatch.setattr(server,'_tmux_run',unknown)
-    assert server._child_session_live(NAME,_boot()) is None
+@pytest.mark.parametrize("reason", ["HERDR_SOCKET_UNSAFE", "HERDR_TRANSPORT_FAILED"])
+def test_actual_dashboard_unknown_admission_keeps_reboot_liveness_unknown(monkeypatch, tmp_path, reason):
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
+
+    def unknown(_registry, _name):
+        raise RuntimeError(reason)
+
+    monkeypatch.setattr(server.herdr_state._import_runtime("herdr_agent_bindings").AgentBindings,
+                        "status", unknown)
+    assert server._child_session_live(NAME, _boot()) is None
 
 
-@pytest.mark.parametrize("listed,expected", [({"$1": "Other"}, False), ({"$1": NAME}, True), ({}, False)])
-def test_the_resume_button_reads_a_missing_session_as_gone(monkeypatch, tmp_path, listed, expected):
-    # 2026-10-16: RESUME on any gone agent failed with "the dashboard's answer
-    # was lost": do_jump's _has_session let the consumer's refusal of a missing
-    # target escape as an exception instead of answering False.
-    from _legacy_dashboard_transport import install_legacy_transport
-
-    def invoke(argv, **kwargs):
-        if argv[1] == "has-session" and argv[argv.index("-t") + 1] in listed:
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        raise AssertionError(f"unexpected tmux call: {argv}")
-
-    install_legacy_transport(monkeypatch, tmp_path, server, invoke, sessions=listed)
+@pytest.mark.parametrize("status,expected", [("absent", False), ("replaced", False), ("live", True)])
+def test_the_resume_button_treats_missing_binding_as_gone(monkeypatch, status, expected):
+    registry = SimpleNamespace(status=lambda _name: status,
+                               resolve=lambda _name: {"project_key": server._project_key()},
+                               retained_terminal=lambda _name: None)
+    monkeypatch.setattr(server, "_terminal_bindings", lambda: registry)
     assert server._has_session(NAME) is expected

@@ -26,8 +26,8 @@ from test_spawn_child_embed_task import (  # noqa: E402
     ROOT,
     SPAWN,
     _codex_handoff,
-    _executable,
     _fake_launch_env,
+    isolated_herdr_socket,
 )
 
 
@@ -130,8 +130,7 @@ def _retained_child(tmp_path: pathlib.Path, mail: FakeMail, *, codex: bool, reti
 
 
 def _launched(env: dict) -> bool:
-    log = pathlib.Path(env["FAKE_TMUX_LOG"])
-    return log.exists() and "new-session" in log.read_text(encoding="utf-8")
+    return pathlib.Path(env["PROVIDER_RECORD"]).is_file()
 
 
 def _run(args: list[str], env: dict) -> subprocess.CompletedProcess:
@@ -207,7 +206,8 @@ def test_a_failed_start_of_an_active_child_leaves_everything_as_it_was(tmp_path,
     mail = mail_factory()
     env, args, state = _retained_child(tmp_path, mail, codex=False, retired=False)
     token = pathlib.Path(env["AGENTSTACK_RUNTIME_DIR"]) / f"agent_token_{NAME}"
-    _executable(tmp_path / "bin" / "tmux", '#!/bin/bash\n[[ "$1" != new-session ]] || exit 1\nexit 0\n')
+    endpoint = pathlib.Path(env["AGENTSTACK_HERDR_SOCKET"])
+    endpoint.symlink_to(endpoint.with_name("unavailable.sock"))
     before = {path: (path.read_bytes(), path.stat().st_mode) for path in (state, token)}
 
     result = _run(args, env)
@@ -239,7 +239,8 @@ def test_a_child_that_cannot_be_unretired_is_not_started(tmp_path, mail_factory,
 def test_a_failed_start_retires_the_child_again(tmp_path, mail_factory):
     mail = mail_factory()
     env, args, state = _retained_child(tmp_path, mail, codex=False)
-    _executable(tmp_path / "bin" / "tmux", '#!/bin/bash\n[[ "$1" != new-session ]] || exit 1\nexit 0\n')
+    endpoint = pathlib.Path(env["AGENTSTACK_HERDR_SOCKET"])
+    endpoint.symlink_to(endpoint.with_name("unavailable.sock"))
     before = state.read_bytes()
 
     result = _run(args, env)

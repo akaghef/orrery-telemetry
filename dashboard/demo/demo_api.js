@@ -3,7 +3,7 @@
  * Everything that moves on this page comes from polling seven GET endpoints.
  * Answer those from a script instead of a server and the whole thing runs:
  * agents appear, context arcs fill, mail crosses the graph, a child finishes.
- * No Python, no SQLite, no tmux, nothing to keep alive.
+ * No Python, SQLite, or Herdr processes are needed.
  *
  * Two rules this file exists to keep:
  *

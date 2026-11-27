@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for tmux-scoped agent identity and owner-token isolation.
+"""Regression tests for Herdr-scoped agent identity and owner-token isolation.
 
 Runnable two ways (no third-party dependency required):
     python3 tests/test_identity_isolation.py
@@ -7,12 +7,16 @@ Runnable two ways (no third-party dependency required):
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
 
+from _herdr_fixture import running_herdr, wait_until
 from _installed_client_payload import copy_client_library
 
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -37,29 +41,39 @@ def _run_bash(script: str, env: dict[str, str] | None = None) -> subprocess.Comp
     )
 
 
-def test_top_level_launchers_override_tmux_identity_environment():
-    claude = _read("bin/agent-start")
-    codex = _read("bin/agent-start-codex")
-
-    assert '-e $(printf \'%q\' "AGENT_NAME=$SESSION_AGENT_NAME")' in claude
-    for name in ("PARENT_AGENT", "CHILD_REGISTRATION_TOKEN"):
-        assert f"-e {name}=" in claude, name
-    for name in (
-        "AGENT_NAME",
-        "PARENT_AGENT",
-        "CHILD_REGISTRATION_TOKEN",
-        "AGENTSTACK_CODEX_LAUNCH_BINDING",
-        "AGENTSTACK_CODEX_LAUNCH_ID",
-    ):
-        assert f"-e {name}=" in codex, name
-    assert "-e AGENTSTACK_RESERVED_IDENTITY=" in claude
-    assert "-e AGENTSTACK_RESERVED_IDENTITY=" in codex
-
-    # The owner token must be restored from its protected runtime file, not
-    # expanded into the generated launcher or tmux command line.
-    assert "SESSION_TOKEN_FILE" in claude
-    assert 'export CHILD_REGISTRATION_TOKEN=$(printf' not in claude
-    assert '-e "CHILD_REGISTRATION_TOKEN=$' not in claude
+def test_top_level_launchers_override_native_identity_environment():
+    for provider in ("claude", "codex"):
+        with isolated_identity_install() as (root, client, env, output):
+            env.update({
+                "AGENT_NAME": "WrongAgent",
+                "PARENT_AGENT": "WrongParent",
+                "CHILD_REGISTRATION_TOKEN": "wrong-ambient-token",
+                "AGENTSTACK_RESERVED_IDENTITY": "1",
+                "AGENTSTACK_CODEX_LAUNCH_BINDING": "/wrong/receipt",
+                "AGENTSTACK_CODEX_LAUNCH_ID": "wrong-launch",
+            })
+            launcher = root / "bin" / ("agent-start" if provider == "claude" else "agent-start-codex")
+            result = subprocess.run([str(launcher), str(root)], env=env, text=True,
+                                    capture_output=True, timeout=20)
+            assert result.returncode == 0, result.stderr
+            wait_until(output.is_file, timeout=10)
+            notice = json.loads(output.read_text())
+            assert notice["name"] == ("MossyEagle" if provider == "claude" else "FixtureCodex")
+            assert notice["parent"] in (None, "")
+            assert notice["reserved"] in (None, "")
+            assert notice["binding"] in (None, "")
+            assert notice["launch"] in (None, "")
+            assert notice["owner_token"] == ("fixture-owner-token" if provider == "claude" else "")
+            assert notice["socket"] == str(client.path)
+            eligibility = client.pane(notice["pane"])
+            assert eligibility["cwd"] == str(root)
+            # The witness forwards the unchanged request to the real Herdr
+            # client. The protected token file is opened only in the runner.
+            launch = json.loads((root / "native-launch.json").read_text())
+            assert json.loads(launch["env"])["AGENTSTACK_HERDR_SOCKET"] == str(client.path)
+            serialized = json.dumps(launch)
+            assert "wrong-ambient-token" not in serialized
+            assert "fixture-owner-token" not in serialized
 
 
 def test_bootstrap_ignores_unmarked_stale_identity_and_preserves_marked_reserved_identity():
@@ -73,7 +87,7 @@ def test_bootstrap_ignores_unmarked_stale_identity_and_preserves_marked_reserved
         "CHILD_REGISTRATION_TOKEN": "stale-owner-token",
         "AGENTSTACK_CODEX_LAUNCH_BINDING": "/parent/codex_launches/1.json",
         "AGENTSTACK_CODEX_LAUNCH_ID": "parent-launch-id",
-        "TMUX": "",
+        "HERDR_PANE_ID": "",
     }
     command = (
         f'source "{bootstrap}" . >/dev/null 2>&1; '
@@ -157,7 +171,7 @@ done
 
 
 def test_reserved_identity_refuses_a_server_substitution():
-    """A child/resume already has inbox and tmux state under its requested name."""
+    """A child/resume already has inbox and Herdr binding under its requested name."""
     register_lib = _ROOT / "bin" / "lib" / "agentstack-register.sh"
     script = f'''
 source "{register_lib}"
@@ -184,102 +198,139 @@ printf 'status=%s registered=%s substituted=%s requested=%s returned=%s\\n' \
     )
 
 
+@contextmanager
+def isolated_identity_install():
+    with tempfile.TemporaryDirectory(prefix="ot-owner-", dir="/tmp") as directory, running_herdr() as (_, client):
+        root = pathlib.Path(directory).resolve()
+        bindir = root / "bin"
+        libdir = bindir / "lib"
+        libdir.mkdir(parents=True)
+        copy_client_library(root)
+        for name in ("agent-start", "agent-start-codex", "agentstack-herdr"):
+            shutil.copy2(_ROOT / "bin" / name, bindir / name)
+        cli = bindir / "agentstack-herdr"
+        real_cli = cli.with_name("agentstack-herdr-real")
+        cli.rename(real_cli)
+        cli.write_text(f"""#!{sys.executable}
+import json,os,subprocess,sys
+from pathlib import Path
+command = [sys.executable, {str(real_cli)!r}, *sys.argv[1:]]
+if sys.argv[1:2] != ["launch"] or "--env-stdin" not in sys.argv:
+    os.execv(sys.executable, command)
+body = sys.stdin.buffer.read()
+Path({str(root / "native-launch.json")!r}).write_text(json.dumps({{
+    "argv": sys.argv[1:], "env": body.decode()}}))
+raise SystemExit(subprocess.run(command, input=body).returncode)
+""")
+        cli.chmod(0o700)
+        (root / "runtime").mkdir(mode=0o700)
+        token = root / "runtime/fixture-token"
+        token.write_text("fixture-owner-token\n")
+        token.chmod(0o600)
+        register = libdir / "agentstack-register.sh"
+        register.rename(register.with_name("agentstack-register-real.sh"))
+        register.write_text(
+            '. "${BASH_SOURCE[0]%/*}/agentstack-register-real.sh"\n'
+            'ags_pick_adjective_scientist_name() { printf "Zesty-Einstein\\n"; }\n'
+            "ags_mail_load_token() { :; }\n"
+            "ags_mcp_call() { :; }\n"
+            "ags_start_mail_watcher() { :; }\n"
+            "ags_register_session() {\n"
+            '  AGS_REGISTERED_AGENT_NAME="MossyEagle"\n'
+            '  AGS_REQUESTED_AGENT_NAME="Zesty-Einstein"\n'
+            "  AGS_AGENT_NAME_SUBSTITUTED=1\n"
+            "}\n"
+            "ags_record_managed_agent() { :; }\n"
+            'ags_registration_token_file() { printf "%s\\n" "$AGENTSTACK_RUNTIME_DIR/fixture-token"; }\n'
+        )
+        (bindir / "agentstack-codex-bootstrap").write_text(
+            'AGENT_NAME=FixtureCodex; export AGENT_NAME\n')
+        output = root / "provider.json"
+        provider = root / "provider"
+        provider.write_text(f"""#!{sys.executable}
+import json,os,time
+from pathlib import Path
+keys = dict(name="AGENT_NAME", parent="PARENT_AGENT", reserved="AGENTSTACK_RESERVED_IDENTITY",
+            binding="AGENTSTACK_CODEX_LAUNCH_BINDING", launch="AGENTSTACK_CODEX_LAUNCH_ID",
+            owner_token="CHILD_REGISTRATION_TOKEN", pane="HERDR_PANE_ID", socket="HERDR_SOCKET_PATH")
+out = Path({str(output)!r})
+temporary = out.with_suffix('.tmp')
+temporary.write_text(json.dumps({{key:os.environ.get(variable) for key,variable in keys.items()}}))
+temporary.replace(out)
+time.sleep(120)
+""")
+        provider.chmod(0o700)
+        env = {
+            "PATH": os.environ["PATH"], "HOME": str(root),
+            "AGENTSTACK_HOME": str(root), "AGENTSTACK_HOOKS_DIR": str(root / "hooks"),
+            "AGENTSTACK_RUNTIME_DIR": str(root / "runtime"),
+            "AGENTSTACK_HERDR_SOCKET": str(client.path),
+            "AGENTSTACK_PROJECT_KEY": "test-identity",
+            "AGENTSTACK_PYTHON": sys.executable,
+            "AGENTSTACK_CLAUDE_BIN": str(provider), "AGENTSTACK_CODEX_BIN": str(provider),
+        }
+        yield root, client, env, output
+
+
 def _run_root_claude_substitution(*, collision: bool):
-    temp = tempfile.TemporaryDirectory()
-    tmpdir = pathlib.Path(temp.name)
-    bindir = tmpdir / "bin"
-    libdir = bindir / "lib"
-    libdir.mkdir(parents=True)
-    copy_client_library(tmpdir)
-    launcher = bindir / "agent-start"
-    launcher.write_text(_read("bin/agent-start"), encoding="utf-8")
-    launcher.chmod(0o755)
-    tmux_log = tmpdir / "tmux.log"
-    tmux_state = tmpdir / "tmux.state"
-    fake_tmux = tmpdir / "tmux"
-    fake_tmux.write_text(
-        "#!/bin/bash\n"
-        f'printf "%s\\n" "$*" >> "{tmux_log}"\n'
-        'case "$1" in\n'
-        f'  display-message) [[ -f "{tmux_state}" ]] && cat "{tmux_state}" || echo RootBefore ;;\n'
-        f'  has-session) exit {0 if collision else 1} ;;\n'
-        f'  rename-session) printf "%s\\n" "$2" > "{tmux_state}" ;;\n'
-        "esac\n",
-        encoding="utf-8",
-    )
-    fake_tmux.chmod(0o755)
-    fake_claude = tmpdir / "claude"
-    fake_claude.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-    fake_claude.chmod(0o755)
-    (libdir / "agentstack-launch.sh").write_text(
-        'ags_die() { printf "%s: %s\\n" "$AGS_PROG" "$*" >&2; exit 1; }\n'
-        "ags_load_env() { :; }\n"
-        'ags_prepare_top_level_context() { AGENTSTACK_PROJECT_WORK_DIR="$1"; }\n'
-        'ags_resolve_tmux() { printf "%s\\n" "$FAKE_TMUX"; }\n'
-        'ags_choose_dir() { printf "%s\\n" "$1"; }\n',
-        encoding="utf-8",
-    )
-    (libdir / "agentstack-register.sh").write_text(
-        'ags_pick_adjective_scientist_name() { printf "Zesty-Einstein\\n"; }\n'
-        "ags_mail_load_token() { :; }\n"
-        "ags_mcp_call() { :; }\n"
-        "ags_start_mail_watcher() { :; }\n"
-        "ags_register_session() {\n"
-        '  AGS_REGISTERED_AGENT_NAME="MossyEagle"\n'
-        '  AGS_REQUESTED_AGENT_NAME="Zesty-Einstein"\n'
-        "  AGS_AGENT_NAME_SUBSTITUTED=1\n"
-        "  return 0\n"
-        "}\n"
-        "ags_record_managed_agent() { :; }\n",
-        encoding="utf-8",
-    )
-    env = os.environ.copy()
-    env.update({
-        "TMUX": "/tmp/fake,1,0",
-        "FAKE_TMUX": str(fake_tmux),
-        "AGENTSTACK_CLAUDE_BIN": str(fake_claude),
-        "AGENTSTACK_PROJECT_KEY": "/project",
-        "AGENTSTACK_MANAGED_AGENTS_FILE": str(tmpdir / "managed"),
-        "AGENTSTACK_HOOKS_DIR": str(tmpdir),
-    })
-    result = subprocess.run(
-        [str(launcher), str(tmpdir)],
-        env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        check=False,
-    )
-    calls = tmux_log.read_text(encoding="utf-8") if tmux_log.exists() else ""
-    temp.cleanup()
-    return result, calls
+    from test_top_level_project_context import invoke_in_pane
+
+    with isolated_identity_install() as (root, client, env, output):
+        if collision:
+            owner = """
+import os,sys,time
+sys.path.insert(0,sys.argv[1])
+from herdr_runtime import HerdrClient
+from herdr_agent_bindings import AgentBindings
+from pathlib import Path
+AgentBindings(Path(os.environ['AGENTSTACK_RUNTIME_DIR']), HerdrClient.from_env()).bind_current('MossyEagle',os.getpid())
+Path(sys.argv[2]).touch()
+time.sleep(120)
+"""
+            ready = root / "existing-owner"
+            existing = client.launch("Existing owner", str(root), [sys.executable, "-c", owner,
+                                     str(root / "bin/lib"), str(ready)], env)
+            wait_until(ready.is_file, timeout=10)
+        if not collision:
+            # This provider normally waits for interactive input. Let this
+            # in-place invocation return after its independently recorded receipt.
+            provider = root / "provider"
+            provider.write_text(provider.read_text().replace("time.sleep(120)", ""))
+        result = invoke_in_pane(client, root, [str(root / "bin/agent-start"), str(root)], str(root), env)
+        if collision:
+            assert client.refresh(existing) == existing
+        observed = json.loads(output.read_text()) if output.exists() else None
+        if observed:
+            observed["pane_label"] = client.pane(observed["pane"])["label"]
+        return result, observed
 
 
-def test_root_claude_renames_tmux_to_the_server_returned_identity():
-    result, calls = _run_root_claude_substitution(collision=False)
+def test_root_claude_binds_herdr_to_the_server_returned_identity():
+    result, observed = _run_root_claude_substitution(collision=False)
     assert result.returncode == 0, result.stderr
     assert "changed requested identity 'Zesty-Einstein' to 'MossyEagle'" in result.stderr
-    assert "rename-session MossyEagle" in calls
+    assert observed["name"] == "MossyEagle"
+    assert observed["pane_label"] == "MossyEagle"
 
 
-def test_root_claude_stops_when_the_returned_tmux_name_is_occupied():
-    result, calls = _run_root_claude_substitution(collision=True)
+def test_root_claude_stops_when_the_returned_identity_is_already_bound():
+    result, observed = _run_root_claude_substitution(collision=True)
     assert result.returncode != 0
-    assert "tmux session already exists" in result.stderr
-    assert "rename-session" not in calls
+    assert "a live ORRERY agent already owns this name or terminal" in result.stderr
+    assert observed is None
 
 
-def test_reserved_child_marker_and_rename_failure_are_explicit():
+def test_reserved_child_marker_and_native_binding_failure_are_explicit():
     spawn = _read("hooks/spawn_child.sh")
     bootstrap = _read("bin/agentstack-codex-bootstrap")
     launcher = _read("bin/agent-start-codex")
-    assert spawn.count('-e "AGENTSTACK_RESERVED_IDENTITY=1"') >= 2
-    assert 'rename-session "$AGENT_NAME" 2>/dev/null || true' not in bootstrap
-    assert 'rename-session "$AGENT_NAME" 2>/dev/null || true' not in _read("bin/agent-start")
-    assert "refusing an identity split" in _read("bin/agent-start")
-    assert "refusing identity registration" in bootstrap
+    assert spawn.count('--env "AGENTSTACK_RESERVED_IDENTITY=1"') >= 2
+    assert 'if [[ "$HERDR_PREFLIGHT_CONFLICT" != "1" ]]; then' in bootstrap
     assert "changed reserved identity" in bootstrap
     assert "agent registration skipped" in bootstrap
-    assert "tmux rename-session failed: current session" in bootstrap
-    assert '"$TMUX_IDENTITY_MATCHED" == "1"' in bootstrap
-    assert 'source $(printf \'%q\' "$BOOTSTRAP") $(printf \'%q\' "$DIR") && $CODEX_CMD' in launcher
+    assert '"$HERDR_IDENTITY_MATCHED" == "1"' in bootstrap
+    assert 'ags_herdr_bindings bind-current --owner-pid "$$" "$AGENT_NAME" || exit 1' in _read("bin/agent-start")
+    assert 'source "$1" "$2" || exit $?' in launcher
     assert "prepare-codex-session-binding.py" in bootstrap
     assert "AGS_REGISTERED_AGENT_ID" in bootstrap
 
@@ -326,7 +377,7 @@ def test_reserved_bootstrap_refuses_to_resume_without_prepare_helper(tmp_path):
             ),
             "AGENTSTACK_CODEX_CHILD_MCP_PROFILE": "inherit",
             "AGENT_NAME": "BoundCodex",
-            "TMUX": "",
+            "HERDR_PANE_ID": "",
         },
         text=True,
         capture_output=True,
@@ -340,12 +391,21 @@ def test_reserved_bootstrap_refuses_to_resume_without_prepare_helper(tmp_path):
 
 
 def test_doctor_and_hook_do_not_print_owner_token_value():
-    doctor = _read("scripts/doctor.sh")
+    with isolated_identity_install() as (root, _, env, _):
+        (root / "env.sh").touch()
+        token = "fixture-owner-token"
+        report = subprocess.run(["/bin/bash", str(_ROOT / "scripts/doctor.sh"), "--core-only", "--report"],
+                                env={**env, "AGENTSTACK_PORT": "9",
+                                     "AGENTSTACK_MCP_URL": "http://127.0.0.1:9/mcp",
+                                     "CHILD_REGISTRATION_TOKEN": token},
+                                text=True, capture_output=True, timeout=25)
+        assert "ok: managed Herdr server is running" in report.stdout
+        assert "--- copy from here ---" in report.stdout
+        assert token not in report.stdout + report.stderr
     reminder = _read("hooks/session-start-reminder.sh")
-    assert "show-environment -g \"$identity_var\"" in doctor
-    assert "STALE_IDENTITY_VARS" in doctor
     assert "agent_token_${SHELL_REGISTERED_AGENT}" in reminder
     assert "registration_token" in reminder
+    assert 'echo "$restored_token"' not in reminder
 
 
 def _main() -> int:
@@ -473,7 +533,7 @@ def _bootstrap_resume_fixture(
         "AGENTSTACK_CODEX_CHILD_MCP_PROFILE": "orrery-only",
         "AGENT_NAME": "BoundCodex",
         "AGENTSTACK_PYTHON": sys.executable,
-        "TMUX": "",
+        "HERDR_PANE_ID": "",
     }
     return script, env, marker, state, receipt
 

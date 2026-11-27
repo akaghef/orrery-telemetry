@@ -30,4 +30,4 @@ Stopped subagents are not cold-wake targets; durable external work should be
 addressed to the root task.
 
 Never request, print, or copy registration tokens. Do not infer identity from
-inherited `AGENT_NAME`, `TMUX`, `TMUX_PANE`, or pane titles.
+inherited `AGENT_NAME`, `HERDR_SOCKET_PATH`, `HERDR_PANE_ID`, or pane titles.

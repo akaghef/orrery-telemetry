@@ -9,8 +9,7 @@ fi
 # Decide explicit global context before loading any legacy environment/state.
 _ags_global_loader="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin/lib" && pwd)/global-client-loader.sh"
 . "$_ags_global_loader"
-_ags_legacy_consumer="$(dirname "$_ags_global_loader")/legacy-tmux-consumer.sh"
-if [[ -f "$_ags_legacy_consumer" ]]; then . "$_ags_legacy_consumer"; fi || exit 2
+. "$(dirname "$_ags_global_loader")/agentstack-launch.sh" || exit 2
 if declare -F ags_client_entry >/dev/null; then
   if ags_client_entry spawn-child "$@"; then exit 0; else _ags_global_rc=$?; fi
   if [[ "$_ags_global_rc" != 125 ]]; then
@@ -18,7 +17,7 @@ if declare -F ags_client_entry >/dev/null; then
   fi
 
 fi
-# spawn_child.sh - launch a child agent (Claude / Codex) in a new tmux session
+# spawn_child.sh - launch a child agent (Claude / Codex) in a new Herdr terminal
 #
 # Usage:
 #   spawn_child.sh --resources "path1,path2" "<task>" [<workdir>]
@@ -80,7 +79,7 @@ fi
 #   --worktree            子を独立した git worktree (別ブランチ・別ディレクトリ) で動かす
 #                          - worktree dir: ${AGENTSTACK_WORKTREE_ROOT:-<install-root>/worktrees}/<AGENT_NAME>
 #                          - branch:       exp/<AGENT_NAME>
-#                          - 子の tmux cwd は worktree dir
+#                          - 子の Herdr terminal cwd は worktree dir
 #                          - 元 source は WORK_DIR (引数 $2 / pre-registered モードは $3)
 #                          - クリーンアップ: 子の作業完了後、親側から
 #                              git -C <source> worktree remove <worktree-dir>
@@ -91,7 +90,7 @@ fi
 #                          REV は git rev-parse で解決できる任意の参照 (例: main, 22f327b, v1.0)。
 #
 # 環境変数:
-#   PARENT_AGENT  - 親エージェント名（省略時: tmuxセッション名）
+#   PARENT_AGENT  - 親エージェント名（省略時: 現在の Herdr 名）
 #   PROJECT_KEY   - ORRERY Mail のプロジェクトキー（省略時: デフォルト）
 #   AGENTSTACK_WORKTREE_ROOT - worktree の永続 root（既定: install root/worktrees）
 #
@@ -215,13 +214,25 @@ terminal_adapter() {
 
 _open_child_terminal() {
     local child_name="$1"
-    local adapter shell_child shell_cmd shell_helper
+    local adapter shell_cmd attach_arg quoted
     adapter="$(terminal_adapter)"
     [[ "$adapter" == "none" ]] && return 0
 
-    printf -v shell_child '%q' "$child_name"
-    printf -v shell_helper '%q' "$(dirname "$_ags_global_loader")/runtime_tmux_consumer.py"
-    shell_cmd="env -u TMUX -u TMUX_PANE python3 $shell_helper attach-session -t $shell_child"
+    local launch_helper="$(dirname "$_ags_global_loader")/agentstack-launch.sh"
+    local attach_script='. "$1"; ags_bound_terminal attach "$2"'
+    local attach_env=("AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" "AGENTSTACK_PYTHON=${AGENTSTACK_PYTHON:-python3}")
+    if [[ -n "${AGENTSTACK_HERDR_SOCKET:-}" ]]; then
+        attach_env+=("AGENTSTACK_HERDR_SOCKET=$AGENTSTACK_HERDR_SOCKET")
+    fi
+    if [[ -n "${AGENTSTACK_HERDR_BIN:-}" ]]; then
+        attach_env+=("AGENTSTACK_HERDR_BIN=$AGENTSTACK_HERDR_BIN")
+    fi
+    local attach_argv=(/usr/bin/env "${attach_env[@]}" /bin/bash -c "$attach_script" _ "$launch_helper" "$child_name")
+    shell_cmd=""
+    for attach_arg in "${attach_argv[@]}"; do
+        printf -v quoted '%q' "$attach_arg"
+        shell_cmd="${shell_cmd:+$shell_cmd }$quoted"
+    done
     # Spawning a child is a background event: the window is opened so the user
     # CAN watch it, not so it steals what they are doing. `open -g` keeps it
     # behind the current app. Set AGENTSTACK_FOCUS_CHILD=1 to bring it forward.
@@ -229,7 +240,7 @@ _open_child_terminal() {
     [[ "${AGENTSTACK_FOCUS_CHILD:-}" == "1" ]] && open_bg=()
     case "$adapter" in
         ghostty)
-            if env -u TMUX -u TMUX_PANE open ${open_bg[@]+"${open_bg[@]}"} -na Ghostty.app --args --title="$child_name" -e python3 "$(dirname "$_ags_global_loader")/runtime_tmux_consumer.py" attach-session -t "$child_name" 2>/dev/null; then
+            if open ${open_bg[@]+"${open_bg[@]}"} -na Ghostty.app --args --title="$child_name" -e "${attach_argv[@]}" 2>/dev/null; then
                 echo "[spawn_child] Opened terminal window (${child_name}, adapter: ghostty)" >&2
             fi
             ;;
@@ -265,11 +276,11 @@ _open_child_terminal() {
     return 0
 }
 
-# Automatic terminal opening is on by default (AGENTSTACK_AUTO_OPEN_CHILD=0 turns it off); Deck Open tmux remains independent.
+# Automatic terminal opening is on by default (AGENTSTACK_AUTO_OPEN_CHILD=0 turns it off); Deck Open terminal remains independent.
 # Terminal activation is an optional observer side effect, never part of child
 # readiness. On headless macOS, `open` / `osascript` can wait indefinitely for
 # a GUI application, which used to keep a successful spawn_child.sh call stuck
-# after the tmux child was already alive. Detach it from the launcher's critical
+# after the child was already alive. Detach it from the launcher's critical
 # path; failures remain best-effort diagnostics from the worker above.
 open_child_terminal() {
     # A target observation refusal must not be followed by an attach attempt.
@@ -544,7 +555,7 @@ if [[ -n "$CLAUDE_CHILD_CHROME_DEVICE" ]] \
 fi
 
 # Tools selection. Parsed here so that an invalid request stops before any
-# registration or tmux work; what can only be checked in the child's final
+# registration or terminal work; what can only be checked in the child's final
 # directory (servers, computer use) is checked again just before launch.
 if [[ -n "${AGENTSTACK_CHILD_DEFAULT_TOOLS:-}" ]]; then
     # Resolve defaults only after the final directory is known. Explicit base
@@ -1099,7 +1110,7 @@ claim_warm_session() {
     out="$(printf '%s\n' "$out" | tail -n 1)"
     [[ "$out" == "$child $model" ]] && return 0
     echo "Error: the warm pool claimed a session for $child but reported '${out}' instead of '$child $model'; stopping it" >&2
-    tmux kill-session -t "=$child" 2>/dev/null || true
+    ags_bound_terminal close "$child" 2>/dev/null || true
     return 2
 }
 
@@ -1297,7 +1308,7 @@ cleanup_worktree() {
 # "error: unexpected argument '--full-auto' found" and exits 2, so the child
 # died instantly and the launcher then sat through its full readiness timeout.
 # Probe --help instead of pinning a version, so both old and new CLIs work.
-# Printed as one line and handed to the child through the tmux environment, so
+# Printed as one line and handed to the child through the terminal environment, so
 # the child's login shell can word-split it (unquoted command substitution,
 # which zsh and bash both expand).
 #
@@ -1307,7 +1318,7 @@ cleanup_worktree() {
 # it the same way as the child (PATH plus ~/.local/bin or AGENTSTACK_CODEX_BIN).
 # If the dashboard's minimal launchd PATH cannot find Codex, the launcher emits
 # the modern flag to preserve the child policy (2026-09-04).
-# The child's tmux session runs `<shell> -lc '<launch>'`. This used to be a
+# The child's Herdr terminal runs `<shell> -lc '<launch>'`. This used to be a
 # hard-coded zsh path, which does not exist on a stock Ubuntu (WSL2 included):
 # the session died two seconds after spawn with nothing in the pane. Prefer zsh
 # when present (macOS default, and where every operator so far has run this),
@@ -1345,12 +1356,12 @@ fi
 if [[ -z "$HARNESS" ]]; then
     codex_launch_context || exit 1
 fi
-# tmux receives a shell command containing a single-quoted login script.
+# The Herdr launch wrapper receives a shell command containing a single-quoted login script.
 # Escape the shared setup for that outer shell; probes use the raw script.
 CODEX_CHILD_PATH_SETUP_QUOTED="$(printf '%s' "${CODEX_CHILD_PATH_SETUP:-}" | sed "s/'/'\\\\''/g")"
 
 # The probe's login shell also gets the guard variables the child's session
-# has (TMUX_ENV_ARGS below): a profile or exit hook that checks CLAUDECODE, or
+# has (HERDR_ENV_ARGS below): a profile or exit hook that checks CLAUDECODE, or
 # the reserved-identity marker, must behave as it will for the child.
 # The latest point, in seconds of this launcher's run, at which the Codex start
 # watch ends: the dashboard signals a launcher after 120s, and a poll plus the
@@ -1375,7 +1386,7 @@ export AGENTSTACK_CHILD_SANDBOX="$(agentstack_resolve_setting AGENTSTACK_CHILD_S
 
 # A delegated child keeps its parent's Mail namespace, but its workspace is
 # always the directory it will actually launch in. Runtime roots from a parent
-# or a previous tmux server are outputs, never extra-root configuration.
+# or a previous Herdr server are outputs, never extra-root configuration.
 prepare_child_workspace_context() {
     if ! declare -F agentstack_apply_workspace_context >/dev/null; then
         echo "Error: workspace context helper is unavailable; refusing child launch" >&2
@@ -1390,21 +1401,21 @@ append_child_workspace_environment() {
     for name in AGENTSTACK_PROJECT_REPOSITORY AGENTSTACK_PROJECT_WORK_DIR \
         AGENTSTACK_PROJECT_WORKTREE_ROOT AGENTSTACK_PROTECTED_ROOTS AGENTSTACK_EXTRA_PROTECTED_ROOTS \
         AGENTSTACK_PROTECTION_CONTEXT; do
-        TMUX_ENV_ARGS+=(-e "$name=${!name:-}")
+        HERDR_ENV_ARGS+=(--env "$name=${!name:-}")
     done
-    TMUX_ENV_ARGS+=(-e "AGENTSTACK_PROJECT_CONTEXT=" -e "AGENTSTACK_LOOKUP_PROJECT_KEY=")
+    HERDR_ENV_ARGS+=(--env "AGENTSTACK_PROJECT_CONTEXT=" --env "AGENTSTACK_LOOKUP_PROJECT_KEY=")
     # Separate launch snapshots survive env.sh loaded by a login profile.
-    TMUX_ENV_ARGS+=(-e "AGENTSTACK_LAUNCH_WORK_DIR=$WORK_DIR"
-        -e "AGENTSTACK_LAUNCH_PROJECT_KEY=$PROJECT_KEY"
-        -e "AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS=$AGENTSTACK_EXTRA_PROTECTED_ROOTS"
-        -e "AGENTSTACK_LAUNCH_CONTEXT_HELPER=$PROJECT_CONTEXT_HELPER")
+    HERDR_ENV_ARGS+=(--env "AGENTSTACK_LAUNCH_WORK_DIR=$WORK_DIR"
+        --env "AGENTSTACK_LAUNCH_PROJECT_KEY=$PROJECT_KEY"
+        --env "AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS=$AGENTSTACK_EXTRA_PROTECTED_ROOTS"
+        --env "AGENTSTACK_LAUNCH_CONTEXT_HELPER=$PROJECT_CONTEXT_HELPER")
 }
 
 codex_child_environment_exports_quoted() {
     # Login profiles can reload the default install. Restore the launcher
     # settings inside the login command, before workspace resolution or hooks.
     local setting assignment exports="" single_quote="'" quote_escape="'\"'\"'"
-    for setting in "${TMUX_ENV_ARGS[@]}"; do
+    for setting in "${HERDR_ENV_ARGS[@]}"; do
         case "${setting%%=*}" in
             PROJECT_KEY|AGENTSTACK_PROJECT_KEY|AGENTSTACK_HOME|AGENTSTACK_HOOKS_DIR|AGENTSTACK_RUNTIME_DIR|\
             AGENTSTACK_MCP_URL|AGENTSTACK_MAIL_ENV|AGENTSTACK_MAIL_HTTP_BEARER_MODE|\
@@ -1414,7 +1425,7 @@ codex_child_environment_exports_quoted() {
                 ;;
         esac
     done
-    # tmux evaluates the single-quoted login command in an outer shell.
+    # the terminal launcher evaluates the single-quoted login command in an outer shell.
     printf '%s' "${exports//$single_quote/$quote_escape}"
 }
 
@@ -1509,7 +1520,7 @@ codex_permission_flags() {
 }
 
 # Writable roots for a Codex child, ':'-separated, handed to the child through
-# the tmux environment (AGENTSTACK_CODEX_ADD_DIRS_RESOLVED). The child turns each
+# the terminal environment (AGENTSTACK_CODEX_ADD_DIRS_RESOLVED). The child turns each
 # entry into `--add-dir`; a ':' list survives spaces in directory names where a
 # word-split flag string would not.
 #
@@ -1573,28 +1584,13 @@ codex_network_flags() {
 
 # 0 = present, 1 = explicit absence, 2 = observation unavailable. An admitted
 # target read can fail because process evidence is unavailable in the parent's
-# sandbox; that does not mean the child died. Never fall back to raw tmux.
+# sandbox; that does not mean the child died. Never address the target by an unchecked terminal label.
 codex_session_alive() {
-    local reply rc
-    CODEX_SESSION_OBSERVATION_REASON=unknown
-    CODEX_SESSION_OBSERVATION_RC=0
-    if reply="$(tmux has-session -t "=$1" 2>&1)"; then
-        return 0
-    else
-        rc=$?
-    fi
-    CODEX_SESSION_OBSERVATION_RC="$rc"
-    if [[ "$rc" == 1 ]]; then
-        case "$reply" in
-            "can't find session: "*|"no sessions"|"no server running on "*|"error connecting to "*" (No such file or directory)") return 1 ;;
-        esac
-    fi
-    # Persist only a fixed diagnostic code, never arbitrary stderr, screen
-    # contents, task text, socket paths or credentials in the incident log.
-    if [[ "$reply" =~ ^[A-Z][A-Z_]{1,63}$ ]]; then
-        CODEX_SESSION_OBSERVATION_REASON="$reply"
-    fi
-    return 2
+    local status=0
+    ags_child_terminal_exists "$1" 2>/dev/null || status=$?
+    CODEX_SESSION_OBSERVATION_RC="$status"
+    CODEX_SESSION_OBSERVATION_REASON=HERDR_BINDING_UNAVAILABLE
+    return "$status"
 }
 
 # Last N non-blank lines of a pane capture. `capture-pane` pads the output to
@@ -1628,7 +1624,7 @@ claude_trust_dialog_present() {
     printf '%s' "$1" | grep -qiE "Do you trust|Quick safety check|Yes, I trust this folder"
 }
 
-# Accept Codex's untrusted-directory prompt.  tmux's symbolic `Enter` did not
+# Accept Codex's untrusted-directory prompt.  the old terminal's symbolic `Enter` did not
 # submit this dialog on Codex 0.144.x; the carriage return key `C-m` does.
 # Bound repeated detections so a future dialog change fails through the normal
 # pre-registration cleanup path instead of hanging the dashboard request.
@@ -1642,7 +1638,7 @@ codex_accept_trust_dialog() {
         return 1
     fi
     local pane_text
-    pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)"
+    pane_text="$(ags_bound_terminal read "$session_name" --source visible 2>/dev/null || true)"
     # The legacy C-m is allowed only for a screen positively identified as the
     # old dialog. The new dialog, an empty capture, or anything unrecognised
     # gets Enter only once the "1. Trust ..." row is seen selected: a narrow
@@ -1651,17 +1647,17 @@ codex_accept_trust_dialog() {
     if printf '%s' "$pane_text" | grep -q "Do you trust" \
         && ! printf '%s' "$pane_text" | grep -qE "Trust this folder|Trust and|enter continue"; then
         echo "[$log_prefix] Trust dialog detected; accepting with C-m (${attempt}/${max_attempts})" >&2
-        tmux send-keys -t "$session_name" C-m
+        ags_bound_terminal input "$session_name" --keys enter
         return 0
     fi
     if ! codex_trust_row_selected "$pane_text"; then
-        tmux send-keys -t "$session_name" Up
+        ags_bound_terminal input "$session_name" --keys up
         sleep 1
-        pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)"
+        pane_text="$(ags_bound_terminal read "$session_name" --source visible 2>/dev/null || true)"
     fi
     if codex_trust_row_selected "$pane_text"; then
         echo "[$log_prefix] Trust dialog detected; selecting 'Trust and continue' with C-m (${attempt}/${max_attempts})" >&2
-        tmux send-keys -t "$session_name" C-m
+        ags_bound_terminal input "$session_name" --keys enter
     else
         echo "[$log_prefix] Trust dialog detected but 'Trust and continue' is not selected; not pressing Enter (${attempt}/${max_attempts})" >&2
     fi
@@ -1799,7 +1795,7 @@ claude_accept_trust_dialog() {
         return 1
     fi
     local pane_text kind
-    pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)"
+    pane_text="$(ags_bound_terminal read "$session_name" --source visible 2>/dev/null || true)"
     # Decide from the screen captured just before any key. The one the caller
     # saw may already be gone: Claude can replace the trust dialog with the
     # user's one-time Chrome question, and a key sent now would answer it.
@@ -1811,22 +1807,22 @@ claude_accept_trust_dialog() {
     fi
     if [[ "$kind" == trust-old ]]; then
         echo "[$log_prefix] Claude trust dialog detected; accepting with C-m (${attempt}/${max_attempts})" >&2
-        tmux send-keys -t "$session_name" C-m
+        ags_bound_terminal input "$session_name" --keys enter
         return 0
     fi
     # New dialog: the default row is "No, exit", so a bare Enter ends the
     # child (observed 2026-09-03: the session lived 4 seconds). Move to the
     # Yes row and confirm, from a fresh capture, that it is selected.
     if [[ "$kind" == trust-no ]]; then
-        tmux send-keys -t "$session_name" Down
+        ags_bound_terminal input "$session_name" --keys down
         sleep 1
-        pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)"
+        pane_text="$(ags_bound_terminal read "$session_name" --source visible 2>/dev/null || true)"
         kind="$(claude_choice_block_kind "$pane_text")"
         claude_user_prompt_present "$pane_text" && kind=other
     fi
     if [[ "$kind" == trust-yes ]]; then
         echo "[$log_prefix] Claude trust dialog detected; selecting 'Yes, I trust this folder' (${attempt}/${max_attempts})" >&2
-        tmux send-keys -t "$session_name" C-m
+        ags_bound_terminal input "$session_name" --keys enter
     else
         echo "[$log_prefix] Claude trust dialog detected but the Yes row is not selected; not pressing Enter (${attempt}/${max_attempts})" >&2
     fi
@@ -1937,7 +1933,7 @@ pane_diagnostic_lines() {
 # The screen with some scrollback, for the failure record.
 claude_failure_screen() {
     local session_name="$1" fallback="$2" screen
-    screen="$(tmux capture-pane -t "$session_name" -p -S -60 2>/dev/null \
+    screen="$(ags_bound_terminal read "$session_name" --source recent --lines 60 2>/dev/null \
         | pane_diagnostic_lines)"
     if [[ -z "$screen" ]]; then
         screen="$(printf '%s' "$fallback" | pane_diagnostic_lines)"
@@ -2013,7 +2009,7 @@ wait_for_claude_ready() {
         sleep 2
         waited=$((waited + 2))
         CLAUDE_READY_WAITED=$waited
-        pane_text=$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)
+        pane_text=$(ags_bound_terminal read "$session_name" --source visible 2>/dev/null || true)
         # Keep the last screen actually seen: once the session is gone, the
         # capture fails and would leave an empty record.
         [[ -n "$pane_text" ]] && last_seen="$pane_text"
@@ -2083,7 +2079,9 @@ wait_for_claude_ready() {
                 return 0
             fi
         fi
-        if ! tmux has-session -t "=$session_name" 2>/dev/null; then
+        # Any nonempty native capture has already authenticated the live
+        # owner. Probe liveness separately only when capture gave no evidence.
+        if [[ -z "$pane_text" ]] && ! ags_child_terminal_exists "$session_name" 2>/dev/null; then
             claude_record_failure "$session_name" "Claude terminated before readiness" "$last_seen"
             echo "[$log_prefix] Claude session '$session_name' died after ${waited}s (last screen above and in $SPAWN_INCIDENT_LOG)." >&2
             echo "[$log_prefix] Aborting: Claude terminated before readiness." >&2
@@ -2129,12 +2127,12 @@ flush_queued_prompt() {
     local waited=0
     local pane_text
     while (( waited < 20 )); do
-        pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)"
+        pane_text="$(ags_bound_terminal read "$session_name" --source visible 2>/dev/null || true)"
         if ! printf '%s' "$pane_text" | grep -qF "edit queued messages"; then
             return 0
         fi
         echo "[spawn_child] Prompt is still queued; submitting an empty turn to flush it ($session_name)" >&2
-        tmux send-keys -t "$session_name" C-m
+        ags_bound_terminal input "$session_name" --keys enter
         sleep 3
         waited=$((waited + 3))
     done
@@ -2144,56 +2142,13 @@ flush_queued_prompt() {
 
 # Deliver a prompt into a REPL pane and submit it.
 #
-# The text goes in as a real bracketed paste (tmux load-buffer + paste-buffer
-# -p). Typing it with send-keys -l, or wrapping it in hand-written ESC[200~
-# markers, lets a busy REPL read the text and the following C-m in one batch
-# and treat the C-m as part of the paste, so the task sits in the input box
-# unsubmitted and verify_injection still reports ok because the text is on
-# screen. Reproduced 2026-09-27 on Codex 0.157.1 and Claude Code by stopping
-# the REPL (SIGSTOP) during delivery: send-keys -l stuck every time, the
-# hand-written markers stuck 1 in 5, paste-buffer -p submitted 8 of 8.
+# Warm sessions receive their first prompt through the same exact editor
+# admission as other Herdr input. A blocked or unavailable editor stays intact.
 send_prompt_to_pane() {
-    local session_name="$1" prompt_text="$2" submit_gap="${3:-0.5}"
-    local paste_buf="agentstack-spawn-$$-${RANDOM}" paste_file
-    paste_file="$(mktemp "${TMPDIR:-/tmp}/agentstack-spawn-prompt.XXXXXX")" || paste_file=""
-    if [[ -n "$paste_file" ]] && printf '%s' "$prompt_text" > "$paste_file" \
-        && tmux load-buffer -b "$paste_buf" "$paste_file" 2>/dev/null \
-        && tmux paste-buffer -p -d -b "$paste_buf" -t "$session_name" 2>/dev/null; then
-        :
-    else
-        tmux delete-buffer -b "$paste_buf" 2>/dev/null || true
-        tmux send-keys -t "$session_name" -l "$prompt_text"
-    fi
-    [[ -n "$paste_file" ]] && rm -f "$paste_file"
-    sleep "$submit_gap"
-    tmux send-keys -t "$session_name" C-m
-    resubmit_if_left_in_input "$session_name" "$prompt_text"
+    local session_name="$1" prompt_text="$2"
+    printf '%s' "$prompt_text" | ags_herdr_bindings submit-prompt "$session_name"
 }
 
-# If the prompt is still in the input box after the submit, press C-m once
-# more. The input box is the last line starting with › (Codex) or ❯ (Claude
-# Code); earlier lines with the same text are history. Long pastes are folded
-# to "[Pasted Content …]" (Codex) or "[Pasted text …]" (Claude Code).
-resubmit_if_left_in_input() {
-    local session_name="$1" prompt_text="$2"
-    local first_line head input_line utf8_locale
-    utf8_locale="$(injection_utf8_locale)"
-    if [[ -n "$utf8_locale" ]]; then
-        local LC_ALL="$utf8_locale"
-    fi
-    first_line="${prompt_text%%$'\n'*}"
-    head="${first_line:0:24}"
-    sleep 1
-    input_line="$(tmux capture-pane -t "$session_name" -p 2>/dev/null \
-        | grep -E '^[[:space:]]*(›|❯)' | tail -1)" || input_line=""
-    [[ -n "$input_line" ]] || return 0
-    if { [[ -n "$head" ]] && [[ "$input_line" == *"$head"* ]]; } \
-        || [[ "$input_line" == *"[Pasted "* ]]; then
-        echo "[spawn_child] Prompt still in the input box; submitting again ($session_name)" >&2
-        tmux send-keys -t "$session_name" C-m
-    fi
-    return 0
-}
 
 # Reduce prompt or pane text to the characters that survive the REPL's
 # rendering: drop whitespace (the TUI re-wraps long lines, CJK mid-word) and
@@ -2221,7 +2176,7 @@ injection_utf8_locale() {
 # Verify delivery against the pane, comparing short prefix AND suffix keys of
 # the prompt after the same normalization, polling every second for 30s.
 #
-# Why both ends: Claude Code 2.1.26x draws on the alternate screen, so tmux
+# Why both ends: Claude Code 2.1.26x draws on the alternate screen, so the terminal
 # keeps no scrollback for the pane (history_size 0) and `-S -1000` returns the
 # viewport only. A multi-kilobyte task is taller than the viewport the moment
 # it is rendered, so its first line is never visible; its last line is, until
@@ -2248,7 +2203,7 @@ verify_injection() {
         tail_key="$(injection_match_key "${prompt_text: -48}")"
     fi
     while (( waited < 30 )); do
-        pane_text="$(tmux capture-pane -t "$session_name" -p -S -1000 2>/dev/null || true)"
+        pane_text="$(ags_bound_terminal read "$session_name" --source recent --lines 1000 2>/dev/null || true)"
         pane_key="$(injection_match_key "$pane_text")"
         if printf '%s' "$pane_key" | grep -qF -- "$head_key" \
             || { [[ -n "$tail_key" ]] && printf '%s' "$pane_key" | grep -qF -- "$tail_key"; }; then
@@ -2259,7 +2214,7 @@ verify_injection() {
         sleep 1
         waited=$((waited + 1))
     done
-    spawn_note "WARNING: injection not verified ($session_name): the REPL is ready but the task text was not seen in the pane within 30s. This is a failed check, not proof that the task is missing: inspect with 'tmux capture-pane -t $session_name -p -S -1000' before resending, and do not close the child on this message alone"
+    spawn_note "WARNING: injection not verified ($session_name): the REPL is ready but the task text was not seen in the pane within 30s. This is a failed check, not proof that the task is missing: inspect the Herdr terminal before resending, and do not close the child on this message alone"
     return 1
 }
 
@@ -2363,7 +2318,7 @@ codex_turn_running_on_screen() {
 #   with a reply line ("• ...") somewhere after it;
 # - once a long reply has pushed the task off the screen, Codex 0.158 pins the
 #   task's first line, cut with "…", as the first line of the screen, and keeps
-#   it there. The screen is all there is: tmux holds no scrollback for Codex
+#   it there. The screen is all there is: the terminal may hold no scrollback for Codex
 #   (an 80x24 capture with -S -300 had the same 24 lines). Without this, a
 #   poll that missed the few seconds of the task's end waited out the 90 s
 #   bound (#118).
@@ -2469,9 +2424,9 @@ codex_watch_initial_task() {
         # trust screen. Only this launch's receipt is checked until deadline.
         [[ "$CODEX_TARGET_OBSERVATION_UNAVAILABLE" == true ]] && continue
         # A successful admitted capture proves presence for this poll; do not
-        # repeat the same socket/PID/root proof through has-session.
+        # repeat the same socket/PID/root proof just to confirm presence.
         local captured_alive=false capture_rc=0 session_rc=0
-        if pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null)"; then
+        if pane_text="$(ags_bound_terminal read "$session_name" --source visible 2>/dev/null)"; then
             captured_alive=true
         else
             capture_rc=$?
@@ -2482,7 +2437,7 @@ codex_watch_initial_task() {
                 echo "[$log_prefix] Codex session '$session_name' died after ${waited}s (explicit session absence)." >&2
                 return 2
             fi
-            # A valid has-session observation can outlive a transient capture
+            # An exact terminal binding can outlive a transient capture
             # failure. Skip pane parsing for this poll, then observe normally.
             [[ "$session_rc" == 0 ]] && continue
             CODEX_TARGET_OBSERVATION_UNAVAILABLE=true
@@ -2523,7 +2478,7 @@ codex_watch_initial_task() {
     local last_screen
     last_screen="$(printf '%s' "$pane_text" | pane_nonblank_tail 6 | tr '\n' '|')"
     if [[ "$bound" == true ]]; then
-        spawn_note "WARNING: first task not yet recorded ($session_name) within ${wait_max}s: this launch's session is bound, but its rollout does not show the task in a turn. The task was passed to codex as its [PROMPT] argument and is not resent; the child is left running. Inspect with 'tmux capture-pane -t $session_name -p -S -1000'. Last screen: $last_screen"
+        spawn_note "WARNING: first task not yet recorded ($session_name) within ${wait_max}s: this launch's session is bound, but its rollout does not show the task in a turn. The task was passed to codex as its [PROMPT] argument and is not resent; the child is left running. Inspect its Herdr terminal. Last screen: $last_screen"
     else
         # Not a failure: the Codex history binding is optional, and without its
         # receipt the start of the task simply cannot be confirmed.
@@ -2539,7 +2494,7 @@ codex_watch_initial_task() {
 # updating when the launcher gives up is left to finish. Codex children only:
 # nothing else updates itself this way, and the check costs a capture.
 codex_self_update_on_screen() {
-    tmux capture-pane -t "=$1" -p 2>/dev/null | grep -q 'Updating Codex via'
+    ags_bound_terminal read "$1" --source visible 2>/dev/null | grep -q 'Updating Codex via'
 }
 
 # An updating Codex keeps its working directory until this watch confirms
@@ -2552,22 +2507,22 @@ codex_self_update_on_screen() {
 codex_update_watch() {
     local session="$1" worktree="$2" source="$3" child="$4" limit="${5:-600}" poll="${6:-5}" waited=0
     local cleanup_required="${7:-false}" log="${SPAWN_INCIDENT_LOG:-/dev/null}" pane
-    local probe_status probe_output stopped=false
+    local probe_status stopped=false
     while (( waited < limit )); do
         probe_status=0
-        probe_output="$(tmux has-session -t "=$session" 2>&1)" || probe_status=$?
+        ags_child_terminal_exists "$session" || probe_status=$?
         if [[ "$probe_status" != 0 ]]; then
-            if [[ "$probe_status" == 1 && "$probe_output" == *"can't find session"* ]]; then
+            if [[ "$probe_status" == 1 ]]; then
                 stopped=true
             fi
             break
         fi
         # A capture that fails says nothing about the update: wait.
-        if pane="$(tmux capture-pane -t "=$session" -p 2>/dev/null)" \
+        if pane="$(ags_bound_terminal read "$session" --source visible 2>/dev/null)" \
             && ! printf '%s' "$pane" | grep -q 'Updating Codex via'; then
-            if tmux kill-session -t "=$session" >/dev/null 2>&1; then
+            if ags_bound_terminal close "$session" >/dev/null 2>&1; then
                 probe_status=0
-                tmux has-session -t "=$session" >/dev/null 2>&1 || probe_status=$?
+                ags_child_terminal_exists "$session" >/dev/null 2>&1 || probe_status=$?
                 [[ "$probe_status" != 1 ]] || stopped=true
             fi
             break
@@ -2577,7 +2532,7 @@ codex_update_watch() {
     done
     if (( waited >= limit )); then
         printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
-            "WARNING: Codex in session $session is still updating after ${limit}s; left running with its worktree. Close it with 'tmux kill-session -t $session' once the update is done, then spawn again." >> "$log" 2>/dev/null || true
+            "WARNING: Codex in session $session is still updating after ${limit}s; left running with its worktree. Close its Herdr terminal once the update is done, then spawn again." >> "$log" 2>/dev/null || true
         return 0
     fi
     if [[ "$stopped" != true ]]; then
@@ -3020,7 +2975,7 @@ build_embedded_task_prompt() {
         "$parent_name" "$task_text"
 }
 
-# The Claude child's tmux command. Resolve the pinned launch target after the
+# The Claude child's terminal command. Resolve the pinned launch target after the
 # login profile, then preserve the same provider flags and cleanup policy.
 #
 # The first prompt goes in as the `claude [prompt]` argument, so it is the
@@ -3028,7 +2983,7 @@ build_embedded_task_prompt() {
 # <pasted_content>, and Claude Code follows instructions inside a paste only
 # when the user's own message asks it to: Sonnet 5 children outside the vault
 # declined the task 6 times in 6 on 2026-10-01, whatever the paste said. The
-# text travels in a private file (a tmux environment value has a size limit)
+# text travels in a private file (a terminal environment value has a size limit)
 # that the child's shell reads once and removes.
 claude_child_launch_command() {
     local inner='cd "$AGENTSTACK_LAUNCH_WORK_DIR" || exit $?; _ags_workspace_context="$(AGENTSTACK_EXTRA_PROTECTED_ROOTS="$AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS" /bin/bash "$AGENTSTACK_LAUNCH_CONTEXT_HELPER" workspace-context-exports "$PWD" "$AGENTSTACK_LAUNCH_PROJECT_KEY")" || exit $?; eval "$_ags_workspace_context"; unset _ags_workspace_context AGENTSTACK_LAUNCH_WORK_DIR AGENTSTACK_LAUNCH_PROJECT_KEY AGENTSTACK_LAUNCH_EXTRA_PROTECTED_ROOTS AGENTSTACK_LAUNCH_CONTEXT_HELPER; export PATH="$HOME/.local/bin:$PATH"; MCP_ARGS=(); [[ -n "$CLAUDE_CHILD_MCP_CONFIG" ]] && MCP_ARGS=(--mcp-config "$CLAUDE_CHILD_MCP_CONFIG" --strict-mcp-config); "${CLAUDE_CHILD_BIN:-claude}" --model "$CLAUDE_CHILD_MODEL" "${MCP_ARGS[@]}"'
@@ -3046,7 +3001,7 @@ claude_child_launch_command() {
         inner+=' "$(cat "$CLAUDE_CHILD_PROMPT_FILE"; rm -f "$CLAUDE_CHILD_PROMPT_FILE")"'
     fi
     inner+='; /bin/bash "$AGENTSTACK_HOOKS_DIR/cleanup-child-agent.sh"'
-    # tmux evaluates this single command argument through a shell first.
+    # the terminal launcher evaluates this single command argument through a shell first.
     local single_quote="'" quote_escape="'\"'\"'"
     printf "%s -lc '%s'" "$CHILD_SHELL" "${inner//$single_quote/$quote_escape}"
 }
@@ -3065,7 +3020,7 @@ claude_chrome_prompt_block() {
 # Checks the tools selection against the child's final directory and the
 # user's Claude settings, and sets the extra claude flags (--no-chrome,
 # --allowed-tools for Chrome and screen, --disallowed-tools for screen). Fails when
-# the selection cannot be honoured; the caller then stops before tmux.
+# the selection cannot be honoured; the caller then stops before terminal launch.
 claude_tools_plan() {
     CLAUDE_CHILD_TOOL_FLAGS=""
     if [[ "$STANDALONE" == true && "$CHILD_TOOLS_RESTRICTIVE" != true && "$CLAUDE_CHILD_CHROME" != true \
@@ -3156,11 +3111,11 @@ write_child_codex_tools_record() {
 # binds the pending record to its session id via AGENTSTACK_CLAUDE_LAUNCH_ID.
 # A launch that fails removes its own pending record (the failure traps call
 # discard_claude_launch_record); records of other launches are never touched.
-CLAUDE_CHROME_TMUX_ENV=()
+CLAUDE_CHROME_HERDR_ENV=()
 CLAUDE_CHROME_LAUNCH_ID=""
 CLAUDE_CHROME_PENDING_RECORD=""
 prepare_claude_launch_record() {
-    CLAUDE_CHROME_TMUX_ENV=()
+    CLAUDE_CHROME_HERDR_ENV=()
     [[ "$CLAUDE_CHILD_CHROME" == true || "$CHILD_TOOLS_RESTRICTIVE" == true ]] || return 0
     local launch_id
     launch_id="$(python3 -c 'import uuid; print(uuid.uuid4())')" || return 1
@@ -3176,7 +3131,7 @@ prepare_claude_launch_record() {
         "$launch_id" "$CLAUDE_CHILD_CHROME_DEVICE" \
         "$([[ "$STANDALONE" == true ]] && echo 1 || echo 0)" \
         ${tools_args[@]+"${tools_args[@]}"} || return 1
-    CLAUDE_CHROME_TMUX_ENV=(-e "AGENTSTACK_CLAUDE_LAUNCH_ID=$launch_id")
+    CLAUDE_CHROME_HERDR_ENV=(--env "AGENTSTACK_CLAUDE_LAUNCH_ID=$launch_id")
 }
 
 discard_claude_launch_record() {
@@ -3257,13 +3212,13 @@ start_harness_child() {
     command="$("${AGENTSTACK_PYTHON:-python3}" "$HARNESS_HELPER" command \
         --state "$HARNESS_STATE" --agent-name "$CHILD_NAME")" || return 1
     HARNESS_START_PENDING=true
-    tmux new-session -d -s "$CHILD_NAME" -c "$WORK_DIR" \
-        "${TMUX_ENV_ARGS[@]}" "$command" || return 1
+    ags_child_terminal_launch "$CHILD_NAME" "$WORK_DIR" \
+        "${HERDR_ENV_ARGS[@]}" "$command" || return 1
     SPAWN_TRAP_SESSION="$CHILD_NAME"
     HARNESS_START_PENDING=false
     [[ -z "$PRE_REGISTERED" ]] || PRE_REGISTERED_SESSION_STARTED=true
     sleep 1
-    tmux has-session -t "=$CHILD_NAME" 2>/dev/null || return 1
+    ags_child_terminal_exists "$CHILD_NAME" 2>/dev/null || return 1
     if [[ -e "$HARNESS_STATE/native-exit.status" ]]; then
         echo "Error: native exited during startup" >&2
         return 1
@@ -3283,19 +3238,24 @@ cleanup_harness_failure() {
     if [[ "${SPAWN_TRAP_SESSION:-}" == "$CHILD_NAME" ]]; then
         # Never release reservations while this attempt's pane is still live.
         # A failed stop is unknown; it cannot authorize remote/local cleanup.
-        local stop_status=0 stop_output="" stop_confirmed=false
-        stop_output="$(tmux has-session -t "=$CHILD_NAME" 2>&1)" || stop_status=$?
+        local stop_status=0 stop_confirmed=false
+        ags_child_terminal_exists "$CHILD_NAME" || stop_status=$?
         if [[ "$stop_status" == 0 ]]; then
-            if ! tmux kill-session -t "=$CHILD_NAME" >/dev/null 2>&1; then
+            if [[ -n "${HARNESS_STATE:-}" && -f "$HARNESS_STATE/native-exit.status" ]]; then
+                # The provider has exited, but its terminal runner is still
+                # responsible for cleanup. Closing it would interrupt that work.
+                echo "Harness cleanup still running in Herdr; recovery state retained" >&2
+                return 1
+            fi
+            if ! ags_bound_terminal close "$CHILD_NAME" >/dev/null 2>&1; then
                 echo "Harness stop unconfirmed; recovery state retained" >&2
                 return 1
             fi
-            tmux has-session -t "=$CHILD_NAME" >/dev/null 2>&1 || stop_status=$?
+            ags_child_terminal_exists "$CHILD_NAME" >/dev/null 2>&1 || stop_status=$?
             [[ "$stop_status" != 1 ]] || stop_confirmed=true
-        elif [[ "$stop_status" == 1 && "$stop_output" == *"can't find session"* ]] \
+        elif [[ "$stop_status" == 1 ]] \
             || [[ -n "${HARNESS_STATE:-}" && -f "$HARNESS_STATE/native-exit.status" ]]; then
-            # Exit 1 alone also covers socket/permission failures. Only a
-            # server reply or this generation's native exit proves absence.
+            # Exit 1 is a verified absence or this generation has exited.
             stop_confirmed=true
         fi
         if [[ "$stop_confirmed" != true ]]; then
@@ -3361,7 +3321,7 @@ if [[ -n "$PRE_REGISTERED" ]]; then
     if [[ "$STANDALONE" == true ]]; then
         PARENT_NAME=""
     else
-        PARENT_NAME="${PARENT_AGENT:-$(tmux display-message -p '#S' 2>/dev/null || echo unknown)}"
+        PARENT_NAME="${PARENT_AGENT:-$(ags_current_agent_name 2>/dev/null || echo unknown)}"
         if [[ "$PARENT_NAME" == "unknown" || -z "$PARENT_NAME" ]]; then
             echo "Error: parent agent name required unless --standalone is set" >&2
             exit 1
@@ -3407,6 +3367,10 @@ if [[ -n "$PRE_REGISTERED" ]]; then
             spawn_note "Codex target observation unavailable; cleanup withheld, child identity and recovery state retained"
             return 1
         fi
+        if [[ "${WARM_INPUT_UNCONFIRMED:-false}" == true ]]; then
+            spawn_note "Herdr editor submission unconfirmed; child identity and recovery state retained"
+            return 1
+        fi
         if [[ -n "${HARNESS:-}" && ( -n "${HARNESS_STATE:-}" || "${PRE_REGISTERED_ADOPTION_PENDING:-false}" == true ) ]]; then
             cleanup_harness_failure || echo "Harness cleanup unconfirmed; recovery state retained" >&2
             return
@@ -3436,7 +3400,7 @@ if [[ -n "$PRE_REGISTERED" ]]; then
             if [[ "$USE_CODEX" == true ]] && codex_self_update_on_screen "$CHILD_NAME"; then
                 leave_updating_codex_child "$CHILD_NAME"
             else
-                tmux kill-session -t "=$CHILD_NAME" >/dev/null 2>&1 || true
+                ags_bound_terminal close "$CHILD_NAME" >/dev/null 2>&1 || true
             fi
         fi
         discard_claude_launch_record
@@ -3582,40 +3546,37 @@ PY
     # folder this process can't read — turns an undiagnosable EPERM into advice.
     declare -F ags_warn_tcc_access >/dev/null 2>&1 && ags_warn_tcc_access "$WORK_DIR"
 
-    # Create tmux session and optionally open a terminal window.
-    # CLAUDECODE=1 guards the child session's interactive shell against destructive
-    # shell exit hooks (e.g. a ~/.zshrc zshexit / bash trap that runs `tmux
-    # kill-session`): without it, exiting this session can cascade-kill the whole
-    # tmux server. Requires tmux >= 3.0.
+    # Create the Herdr terminal and optionally open a terminal window.
+    # CLAUDECODE is carried into the child launch environment.
     if [[ -z "$HARNESS" ]]; then prime_codex_bin; fi
     if [[ -n "$HARNESS" ]]; then
-        TMUX_ENV_ARGS=(-e "AGENT_NAME=$CHILD_NAME" -e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS")
+        HERDR_ENV_ARGS=(--env "AGENT_NAME=$CHILD_NAME" --env "CLAUDECODE=1" --env "AGENTSTACK_RESERVED_IDENTITY=1" --env "PROJECT_KEY=$PROJECT_KEY" --env "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" --env "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" --env "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" --env "AGENTSTACK_MCP_URL=$MCP_URL" --env "AGENTSTACK_MAIL_ENV=$MAIL_ENV" --env "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" --env "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS")
     else
-        TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "AGENT_NAME=$CHILD_NAME" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" -e "AGENTSTACK_TERMINAL=$TERMINAL_SETTING" -e "AGENTSTACK_AUTO_OPEN_CHILD=$AUTO_OPEN_CHILD")
+        HERDR_ENV_ARGS=(--env "CLAUDECODE=1" --env "AGENTSTACK_RESERVED_IDENTITY=1" --env "AGENT_NAME=$CHILD_NAME" --env "PROJECT_KEY=$PROJECT_KEY" --env "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" --env "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" --env "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" --env "AGENTSTACK_MCP_URL=$MCP_URL" --env "AGENTSTACK_MAIL_ENV=$MAIL_ENV" --env "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" --env "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" --env "AGENTSTACK_TERMINAL=$TERMINAL_SETTING" --env "AGENTSTACK_AUTO_OPEN_CHILD=$AUTO_OPEN_CHILD")
         if [[ "$USE_CODEX" == true ]]; then
-            TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)")
+            HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)")
         else
-            TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_APPROVAL=$(codex_approval_flags)")
+            HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_APPROVAL=$(codex_approval_flags)")
         fi
-        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_NETWORK_FLAGS=$(codex_network_flags)")
+        HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_NETWORK_FLAGS=$(codex_network_flags)")
     fi
     append_child_workspace_environment
     if [[ "$STANDALONE" != true ]]; then
-        TMUX_ENV_ARGS+=(-e "PARENT_AGENT=$PARENT_NAME")
+        HERDR_ENV_ARGS+=(--env "PARENT_AGENT=$PARENT_NAME")
     fi
     if [[ -n "$AGENTSTACK_HOME_DIR" ]]; then
-        TMUX_ENV_ARGS+=(-e "AGENTSTACK_HOME=$AGENTSTACK_HOME_DIR")
+        HERDR_ENV_ARGS+=(--env "AGENTSTACK_HOME=$AGENTSTACK_HOME_DIR")
     fi
     if [[ -n "${AGENTSTACK_PYTHON:-}" ]]; then
-        TMUX_ENV_ARGS+=(-e "AGENTSTACK_PYTHON=$AGENTSTACK_PYTHON")
+        HERDR_ENV_ARGS+=(--env "AGENTSTACK_PYTHON=$AGENTSTACK_PYTHON")
     fi
     if [[ -n "$HARNESS" ]]; then
         start_harness_child || exit 1
     elif [[ "$USE_CODEX" == true ]]; then
         # Codex startup (--pre-registered mode).
         CHILD_CODEX_BIN="$(resolve_codex_bin)"
-        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_BIN=$CHILD_CODEX_BIN")
-        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_MODEL=$CHILD_MODEL" -e "AGENTSTACK_CODEX_EFFORT=$CODEX_EFFORT")
+        HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_BIN=$CHILD_CODEX_BIN")
+        HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_MODEL=$CHILD_MODEL" --env "AGENTSTACK_CODEX_EFFORT=$CODEX_EFFORT")
         ensure_child_proxy_parent before codex || exit 1
         warn_windows_screen_session
         if ! write_child_codex_tools_record; then
@@ -3645,16 +3606,16 @@ PY
             echo "Error: Codex history binding expectation was incomplete" >&2
             exit 1
         fi
-        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED=$(codex_child_add_dirs "$CHILD_CODEX_HOME")")
-        TMUX_ENV_ARGS+=(
-            -e "AGENTSTACK_CODEX_LAUNCH_BINDING=$CHILD_LAUNCH_BINDING"
-            -e "AGENTSTACK_CODEX_LAUNCH_ID=$CHILD_LAUNCH_ID"
+        HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED=$(codex_child_add_dirs "$CHILD_CODEX_HOME")")
+        HERDR_ENV_ARGS+=(
+            --env "AGENTSTACK_CODEX_LAUNCH_BINDING=$CHILD_LAUNCH_BINDING"
+            --env "AGENTSTACK_CODEX_LAUNCH_ID=$CHILD_LAUNCH_ID"
         )
         if [[ -n "$CHILD_CODEX_HOME" ]]; then
             echo "[spawn_child/pre-reg] Child CODEX_HOME with authenticated ORRERY Mail: $CHILD_CODEX_HOME" >&2
-            TMUX_ENV_ARGS+=(
-                -e "CODEX_HOME=$CHILD_CODEX_HOME"
-                -e "CODEX_SHARED_CODEX_DIR=$CHILD_CODEX_HOME"
+            HERDR_ENV_ARGS+=(
+                --env "CODEX_HOME=$CHILD_CODEX_HOME"
+                --env "CODEX_SHARED_CODEX_DIR=$CHILD_CODEX_HOME"
             )
         else
             echo "[spawn_child/pre-reg] No MCP proxy available; Codex child uses the shared ORRERY Mail endpoint" >&2
@@ -3673,10 +3634,9 @@ ${TASK}"
             echo "Error: could not prepare the Codex task for $CHILD_NAME" >&2
             exit 1
         fi
-        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_PROMPT_FILE=$CODEX_PROMPT_FILE")
-        tmux new-session -d -s "$CHILD_NAME" \
-            -c "$WORK_DIR" \
-            "${TMUX_ENV_ARGS[@]}" \
+        HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_PROMPT_FILE=$CODEX_PROMPT_FILE")
+        ags_child_terminal_launch "$CHILD_NAME" "$WORK_DIR" \
+            "${HERDR_ENV_ARGS[@]}" \
             "$CHILD_SHELL"' -lc '"'"'
                 '"$(codex_child_environment_exports_quoted)"'
                 '"$CODEX_CHILD_PATH_SETUP_QUOTED"';
@@ -3687,7 +3647,7 @@ ${TASK}"
                 # The product supplies sandbox, network, writable roots and any
                 # parented approval flag without consulting a user-side launcher.
                 # Claude in Chrome defaults are for Claude children; do not hand them on
-                # through a Codex child (the tmux server env may carry them).
+                # through a Codex child (the Herdr server env may carry them).
                 unset AGENTSTACK_CLAUDE_CHILD_CHROME AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE
                 EXTRA_ARGS=()
                 # Portable across zsh and bash (Ubuntu ships no zsh): split the
@@ -3836,16 +3796,15 @@ ${TASK}"
             CLAUDE_READY_PROMPT_ECHO="$(claude_prompt_echo_head "$CHILD_PROMPT" "$CHILD_NAME")"
             CLAUDE_CHILD_SYSTEM_PROMPT="$(claude_child_system_prompt "$CHILD_NAME" "$PARENT_NAME" "$CHILD_MCP_CONFIG" "$EMBED_TASK")"
             CLAUDE_LAUNCH_EPOCH="$(date +%s)"
-            tmux new-session -d -s "$CHILD_NAME" \
-                -c "$WORK_DIR" \
-                "${TMUX_ENV_ARGS[@]}" \
-                -e "CLAUDE_CHILD_MODEL=$CHILD_MODEL" \
-                ${CLAUDE_CHILD_EFFORT:+-e "CLAUDE_CHILD_EFFORT=$CLAUDE_CHILD_EFFORT"} \
-                -e "CLAUDE_CHILD_BIN=$CLAUDE_CHILD_BIN" \
-                -e "CLAUDE_CHILD_MCP_CONFIG=$CHILD_MCP_CONFIG" \
-                -e "CLAUDE_CHILD_PROMPT_FILE=$CLAUDE_CHILD_PROMPT_FILE" \
-                -e "CLAUDE_CHILD_SYSTEM_PROMPT=$CLAUDE_CHILD_SYSTEM_PROMPT" \
-                ${CLAUDE_CHROME_TMUX_ENV[@]+"${CLAUDE_CHROME_TMUX_ENV[@]}"} \
+            ags_child_terminal_launch "$CHILD_NAME" "$WORK_DIR" \
+                "${HERDR_ENV_ARGS[@]}" \
+                --env "CLAUDE_CHILD_MODEL=$CHILD_MODEL" \
+                ${CLAUDE_CHILD_EFFORT:+--env "CLAUDE_CHILD_EFFORT=$CLAUDE_CHILD_EFFORT"} \
+                --env "CLAUDE_CHILD_BIN=$CLAUDE_CHILD_BIN" \
+                --env "CLAUDE_CHILD_MCP_CONFIG=$CHILD_MCP_CONFIG" \
+                --env "CLAUDE_CHILD_PROMPT_FILE=$CLAUDE_CHILD_PROMPT_FILE" \
+                --env "CLAUDE_CHILD_SYSTEM_PROMPT=$CLAUDE_CHILD_SYSTEM_PROMPT" \
+                ${CLAUDE_CHROME_HERDR_ENV[@]+"${CLAUDE_CHROME_HERDR_ENV[@]}"} \
                 "$(claude_child_launch_command)"
             PRE_REGISTERED_SESSION_STARTED=true
             SPAWN_TRAP_SESSION="$CHILD_NAME"
@@ -3856,16 +3815,22 @@ ${TASK}"
             sleep 1
         fi
 
-        if ! tmux has-session -t "=$CHILD_NAME" 2>/dev/null; then
+        if ! ags_child_terminal_exists "$CHILD_NAME" 2>/dev/null; then
             echo "[spawn_child/pre-reg] Claude session '$CHILD_NAME' is not alive" >&2
             exit 1
         fi
         if [[ "$WARM_CLAIMED" == true ]]; then
-            WARM_IDENTITY="$(AGENT_NAME= TMUX_PANE="$(tmux display-message -t "=$CHILD_NAME" -p '#{pane_id}')" bash -c '. "$1"; printf "%s" "$RESOLVED_AGENT"' _ "$HOOKS_DIR/resolve-agent-name.sh")"
-            [[ "$WARM_IDENTITY" == "$CHILD_NAME" ]] || { echo "LAUNCH_IDENTITY_UNAVAILABLE: warm session identity mismatch" >&2; exit 1; }
+            ags_child_terminal_exists "$CHILD_NAME" || {
+                echo "LAUNCH_IDENTITY_UNAVAILABLE: warm session identity mismatch" >&2
+                exit 1
+            }
             # A warm session is already running: the prompt can only be pasted.
             CLAUDE_LAUNCH_EPOCH="$(date +%s)"
-            send_prompt_to_pane "$CHILD_NAME" "$CHILD_PROMPT" 0.3
+            if ! send_prompt_to_pane "$CHILD_NAME" "$CHILD_PROMPT"; then
+                WARM_INPUT_UNCONFIRMED=true
+                spawn_reason "the warm child is still running; its first task could not be confirmed through the Herdr editor"
+                exit 1
+            fi
             sleep 2
             flush_queued_prompt "$CHILD_NAME" || true
             verify_injection "$CHILD_NAME" "$CHILD_PROMPT" || true
@@ -3929,15 +3894,15 @@ fi
 # --- 親エージェント名の取得 ---
 if [[ -n "${PARENT_AGENT:-}" ]]; then
     PARENT_NAME="$PARENT_AGENT"
-elif [[ -n "${TMUX:-}" ]]; then
-    PARENT_NAME=$(tmux display-message -p '#S' 2>/dev/null || echo "unknown")
+elif [[ -n "${HERDR_PANE_ID:-}" ]]; then
+    PARENT_NAME=$(ags_current_agent_name 2>/dev/null || echo "unknown")
 else
     PARENT_NAME="unknown"
 fi
 
 # 親名の妥当性チェック（send_message失敗を事前に防止）
 if [[ "$PARENT_NAME" == "unknown" || -z "$PARENT_NAME" ]]; then
-    echo "Error: parent agent name is unknown. Set PARENT_AGENT or run inside a tmux session" >&2
+    echo "Error: parent agent name is unknown. Set PARENT_AGENT or run inside a Herdr terminal" >&2
     exit 1
 fi
 
@@ -4275,7 +4240,7 @@ fi
 
 # --- 失敗時cleanup trap ---
 # Launcher が完全に readiness/prompt injection を終える前に異常終了したら、
-# 一瞬 tmux session が作られていても child credentials と予約を回収する。
+# 一瞬 Herdr terminal が作られていても child credentials と予約を回収する。
 SPAWN_COMPLETED=false
 CHILD_SESSION_STARTED=false
 CHILD_SESSION_START_PENDING=false
@@ -4305,16 +4270,16 @@ cleanup_on_failure() {
             # The updater still owns its identity and working directory.
             return 1
         fi
-        local stop_status=0 stop_output="" stop_confirmed=false
-        stop_output="$(tmux has-session -t "=$CHILD_NAME" 2>&1)" || stop_status=$?
+        local stop_status=0 stop_confirmed=false
+        ags_child_terminal_exists "$CHILD_NAME" || stop_status=$?
         if [[ "$stop_status" == 0 ]]; then
-            if ! tmux kill-session -t "=$CHILD_NAME" >/dev/null 2>&1; then
+            if ! ags_bound_terminal close "$CHILD_NAME" >/dev/null 2>&1; then
                 echo "[spawn_child] stop unconfirmed; recovery state and worktree retained" >&2
                 return 1
             fi
-            tmux has-session -t "=$CHILD_NAME" >/dev/null 2>&1 || stop_status=$?
+            ags_child_terminal_exists "$CHILD_NAME" >/dev/null 2>&1 || stop_status=$?
             [[ "$stop_status" != 1 ]] || stop_confirmed=true
-        elif [[ "$stop_status" == 1 && "$stop_output" == *"can't find session"* ]]; then
+        elif [[ "$stop_status" == 1 ]]; then
             stop_confirmed=true
         fi
         if [[ "$stop_confirmed" != true ]]; then
@@ -4453,7 +4418,7 @@ ${TASK}
 
 - Parent agent: ${PARENT_NAME}
 - Working directory: ${WORK_DIR}${RESOURCE_NOTE}${WORKTREE_NOTE}
-- **\`${PROJECT_KEY}\` is the canonical ORRERY Mail project_key**, not the current working directory. This is especially important in worktree mode. The tmux \$PROJECT_KEY env var has the same value. On confirmed raw/direct MCP, use this value where the actual schema accepts a project key; do not call ensure_project(human_key=cwd). On a bound proxy, do not add caller identity or project fields that its schema does not accept.
+- **\`${PROJECT_KEY}\` is the canonical ORRERY Mail project_key**, not the current working directory. This is especially important in worktree mode. The terminal \$PROJECT_KEY env var has the same value. On confirmed raw/direct MCP, use this value where the actual schema accepts a project key; do not call ensure_project(human_key=cwd). On a bound proxy, do not add caller identity or project fields that its schema does not accept.
 - File reservation TTL: ${RESOURCE_TTL} seconds
 - The parent pre-reserved the resources above under your agent name. Do not acquire the same paths again; use the existing reservations through the tools provided by your connection schema.
 - If you are worried about remaining TTL, renew through the provided schema: bound proxy uses \`renew_reservations\`; raw/direct MCP uses \`renew_file_reservations\`.
@@ -4486,32 +4451,29 @@ fi
 # this process can't read — turns an undiagnosable EPERM into actionable advice.
 declare -F ags_warn_tcc_access >/dev/null 2>&1 && ags_warn_tcc_access "$WORK_DIR"
 
-# --- 5. 新しいtmuxセッションで子エージェントを起動 ---
-# CLAUDECODE=1 guards the child session's interactive shell against destructive
-# shell exit hooks (e.g. a ~/.zshrc zshexit / bash trap that runs `tmux
-# kill-session`): without it, exiting this session can cascade-kill the tmux
-# server. Requires tmux >= 3.0.
+# --- 5. 新しいHerdr ターミナルで子エージェントを起動 ---
+# CLAUDECODE is carried into the child launch environment.
 if [[ -z "$HARNESS" ]]; then prime_codex_bin; fi
 if [[ -n "$HARNESS" ]]; then
-    TMUX_ENV_ARGS=(-e "AGENT_NAME=$CHILD_NAME" -e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS")
+    HERDR_ENV_ARGS=(--env "AGENT_NAME=$CHILD_NAME" --env "CLAUDECODE=1" --env "AGENTSTACK_RESERVED_IDENTITY=1" --env "PROJECT_KEY=$PROJECT_KEY" --env "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" --env "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" --env "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" --env "AGENTSTACK_MCP_URL=$MCP_URL" --env "AGENTSTACK_MAIL_ENV=$MAIL_ENV" --env "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" --env "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS")
 else
-    TMUX_ENV_ARGS=(-e "CLAUDECODE=1" -e "AGENTSTACK_RESERVED_IDENTITY=1" -e "AGENT_NAME=$CHILD_NAME" -e "PARENT_AGENT=$PARENT_NAME" -e "PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" -e "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" -e "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" -e "AGENTSTACK_MCP_URL=$MCP_URL" -e "AGENTSTACK_MAIL_ENV=$MAIL_ENV" -e "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" -e "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" -e "AGENTSTACK_TERMINAL=$TERMINAL_SETTING" -e "AGENTSTACK_AUTO_OPEN_CHILD=$AUTO_OPEN_CHILD")
+    HERDR_ENV_ARGS=(--env "CLAUDECODE=1" --env "AGENTSTACK_RESERVED_IDENTITY=1" --env "AGENT_NAME=$CHILD_NAME" --env "PARENT_AGENT=$PARENT_NAME" --env "PROJECT_KEY=$PROJECT_KEY" --env "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" --env "AGENTSTACK_HOOKS_DIR=$HOOKS_DIR" --env "AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR" --env "AGENTSTACK_MCP_URL=$MCP_URL" --env "AGENTSTACK_MAIL_ENV=$MAIL_ENV" --env "AGENTSTACK_MAIL_HTTP_BEARER_MODE=$HTTP_BEARER_MODE" --env "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=$CHILD_RESUME_RETENTION_DAYS" --env "AGENTSTACK_TERMINAL=$TERMINAL_SETTING" --env "AGENTSTACK_AUTO_OPEN_CHILD=$AUTO_OPEN_CHILD")
     if [[ "$USE_CODEX" == true ]]; then
-        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)")
+        HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)")
     else
-        TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_APPROVAL=$(codex_approval_flags)")
+        HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_APPROVAL=$(codex_approval_flags)")
     fi
-    TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_NETWORK_FLAGS=$(codex_network_flags)")
+    HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_NETWORK_FLAGS=$(codex_network_flags)")
 fi
 append_child_workspace_environment
 if [[ -n "$AGENTSTACK_HOME_DIR" ]]; then
-    TMUX_ENV_ARGS+=(-e "AGENTSTACK_HOME=$AGENTSTACK_HOME_DIR")
+    HERDR_ENV_ARGS+=(--env "AGENTSTACK_HOME=$AGENTSTACK_HOME_DIR")
 fi
 if [[ -n "${AGENTSTACK_PYTHON:-}" ]]; then
-    TMUX_ENV_ARGS+=(-e "AGENTSTACK_PYTHON=$AGENTSTACK_PYTHON")
+    HERDR_ENV_ARGS+=(--env "AGENTSTACK_PYTHON=$AGENTSTACK_PYTHON")
 fi
 if [[ -n "$RESOURCES" ]]; then
-    TMUX_ENV_ARGS+=(-e "CHILD_RESOURCES=$RESOURCES")
+    HERDR_ENV_ARGS+=(--env "CHILD_RESOURCES=$RESOURCES")
 fi
 if [[ -n "$HARNESS" ]]; then
     start_harness_child || exit 1
@@ -4519,7 +4481,7 @@ if [[ -n "$HARNESS" ]]; then
     PRE_REGISTERED_ADOPTION_PENDING=false
 elif [[ "$USE_CODEX" == true ]]; then
     CHILD_CODEX_BIN="$(resolve_codex_bin)"
-    TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_BIN=$CHILD_CODEX_BIN")
+    HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_BIN=$CHILD_CODEX_BIN")
     if ! prepare_codex_child_resume_state "$CHILD_NAME" "$CODEX_MCP_PROFILE"; then
         echo "Error: could not prepare retained Codex child state for $CHILD_NAME" >&2
         exit 1
@@ -4553,17 +4515,17 @@ elif [[ "$USE_CODEX" == true ]]; then
         echo "Error: Codex history binding expectation was incomplete" >&2
         exit 1
     fi
-    TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_MODEL=$CHILD_MODEL" -e "AGENTSTACK_CODEX_EFFORT=$CODEX_EFFORT")
-    TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED=$(codex_child_add_dirs "$CHILD_CODEX_HOME")")
-    TMUX_ENV_ARGS+=(
-        -e "AGENTSTACK_CODEX_LAUNCH_BINDING=$CHILD_LAUNCH_BINDING"
-        -e "AGENTSTACK_CODEX_LAUNCH_ID=$CHILD_LAUNCH_ID"
+    HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_MODEL=$CHILD_MODEL" --env "AGENTSTACK_CODEX_EFFORT=$CODEX_EFFORT")
+    HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED=$(codex_child_add_dirs "$CHILD_CODEX_HOME")")
+    HERDR_ENV_ARGS+=(
+        --env "AGENTSTACK_CODEX_LAUNCH_BINDING=$CHILD_LAUNCH_BINDING"
+        --env "AGENTSTACK_CODEX_LAUNCH_ID=$CHILD_LAUNCH_ID"
     )
     if [[ -n "$CHILD_CODEX_HOME" ]]; then
         echo "[spawn_child] Child CODEX_HOME with authenticated ORRERY Mail: $CHILD_CODEX_HOME" >&2
-        TMUX_ENV_ARGS+=(
-            -e "CODEX_HOME=$CHILD_CODEX_HOME"
-            -e "CODEX_SHARED_CODEX_DIR=$CHILD_CODEX_HOME"
+        HERDR_ENV_ARGS+=(
+            --env "CODEX_HOME=$CHILD_CODEX_HOME"
+            --env "CODEX_SHARED_CODEX_DIR=$CHILD_CODEX_HOME"
         )
     else
         echo "[spawn_child] No MCP proxy available; Codex child uses the shared ORRERY Mail endpoint" >&2
@@ -4575,11 +4537,10 @@ elif [[ "$USE_CODEX" == true ]]; then
         echo "Error: could not prepare the Codex task for $CHILD_NAME" >&2
         exit 1
     fi
-    TMUX_ENV_ARGS+=(-e "AGENTSTACK_CODEX_PROMPT_FILE=$CODEX_PROMPT_FILE")
+    HERDR_ENV_ARGS+=(--env "AGENTSTACK_CODEX_PROMPT_FILE=$CODEX_PROMPT_FILE")
     CHILD_SESSION_START_PENDING=true
-    tmux new-session -d -s "$CHILD_NAME" \
-        -c "$WORK_DIR" \
-        "${TMUX_ENV_ARGS[@]}" \
+    ags_child_terminal_launch "$CHILD_NAME" "$WORK_DIR" \
+        "${HERDR_ENV_ARGS[@]}" \
         "$CHILD_SHELL"' -lc '"'"'
                 '"$(codex_child_environment_exports_quoted)"'
                 '"$CODEX_CHILD_PATH_SETUP_QUOTED"';
@@ -4588,7 +4549,7 @@ elif [[ "$USE_CODEX" == true ]]; then
             # See the pre-registered path: the product owns the launch flags and
             # never hands off to a user-side launcher.
             # Claude in Chrome defaults are for Claude children; do not hand them on
-            # through a Codex child (the tmux server env may carry them).
+            # through a Codex child (the Herdr server env may carry them).
             unset AGENTSTACK_CLAUDE_CHILD_CHROME AGENTSTACK_CLAUDE_CHILD_CHROME_DEVICE
             EXTRA_ARGS=()
             # Portable across zsh and bash: see the pre-registered path.
@@ -4673,16 +4634,15 @@ else
     CLAUDE_CHILD_SYSTEM_PROMPT="$(claude_child_system_prompt "$CHILD_NAME" "$PARENT_NAME" "$CHILD_MCP_CONFIG" "$EMBED_TASK")"
     CHILD_SESSION_START_PENDING=true
     CLAUDE_LAUNCH_EPOCH="$(date +%s)"
-    tmux new-session -d -s "$CHILD_NAME" \
-        -c "$WORK_DIR" \
-        "${TMUX_ENV_ARGS[@]}" \
-        -e "CLAUDE_CHILD_MODEL=$CHILD_MODEL" \
-                ${CLAUDE_CHILD_EFFORT:+-e "CLAUDE_CHILD_EFFORT=$CLAUDE_CHILD_EFFORT"} \
-        -e "CLAUDE_CHILD_BIN=$CLAUDE_CHILD_BIN" \
-        -e "CLAUDE_CHILD_MCP_CONFIG=$CHILD_MCP_CONFIG" \
-        -e "CLAUDE_CHILD_PROMPT_FILE=$CLAUDE_CHILD_PROMPT_FILE" \
-        -e "CLAUDE_CHILD_SYSTEM_PROMPT=$CLAUDE_CHILD_SYSTEM_PROMPT" \
-        ${CLAUDE_CHROME_TMUX_ENV[@]+"${CLAUDE_CHROME_TMUX_ENV[@]}"} \
+    ags_child_terminal_launch "$CHILD_NAME" "$WORK_DIR" \
+        "${HERDR_ENV_ARGS[@]}" \
+        --env "CLAUDE_CHILD_MODEL=$CHILD_MODEL" \
+                ${CLAUDE_CHILD_EFFORT:+--env "CLAUDE_CHILD_EFFORT=$CLAUDE_CHILD_EFFORT"} \
+        --env "CLAUDE_CHILD_BIN=$CLAUDE_CHILD_BIN" \
+        --env "CLAUDE_CHILD_MCP_CONFIG=$CHILD_MCP_CONFIG" \
+        --env "CLAUDE_CHILD_PROMPT_FILE=$CLAUDE_CHILD_PROMPT_FILE" \
+        --env "CLAUDE_CHILD_SYSTEM_PROMPT=$CLAUDE_CHILD_SYSTEM_PROMPT" \
+        ${CLAUDE_CHROME_HERDR_ENV[@]+"${CLAUDE_CHROME_HERDR_ENV[@]}"} \
         "$(claude_child_launch_command)"
     CHILD_SESSION_STARTED=true
     CHILD_SESSION_START_PENDING=false
@@ -4712,7 +4672,7 @@ if [[ "$USE_CODEX" == true && "$INJECTION_VERIFIED" != true ]]; then
     spawn_note "start_unconfirmed: $CHILD_NAME; registration retained, first-task start and readiness are not confirmed. Await its normal Mail report or verified launch receipt; do not spawn a replacement."
 fi
 echo "$CHILD_NAME"
-echo "[spawn_child] Started '$CHILD_NAME' in tmux session '$CHILD_NAME'" >&2
+echo "[spawn_child] Started '$CHILD_NAME' in Herdr terminal '$CHILD_NAME'" >&2
 echo "[spawn_child] Task: $TASK" >&2
 echo "[spawn_child] Parent: $PARENT_NAME / directory: $WORK_DIR" >&2
 echo "[spawn_child] Agent type: $CHILD_PROGRAM" >&2

@@ -1,7 +1,6 @@
 """Standard spawn contracts, using fixture catalogs and no live runtimes."""
 import json
 from pathlib import Path
-from subprocess import CompletedProcess
 from types import SimpleNamespace
 
 import pytest
@@ -106,7 +105,7 @@ def test_registration_binding_and_response_use_standard_name_contract(
     monkeypatch.setattr(server, 'RUNTIME_DIR', str(tmp_path / 'runtime'))
     monkeypatch.setattr(server, 'HERE', str(tmp_path))
     monkeypatch.setattr(server, '_spawn_name_status', lambda _: 'available')
-    monkeypatch.setattr(server, '_tmux_run', lambda *a, **k: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(server, '_terminal_status', lambda name: 'live')
     def mcp(method, args, **kwargs):
         calls.append((method, args))
         return {'ok': True, 'data': {'name': 'BrightCurie', 'id': 42}}
@@ -117,7 +116,7 @@ def test_registration_binding_and_response_use_standard_name_contract(
                              'model': provider + '-fixture', 'name': 'Bright-Curie',
                              'async': asynchronous})
     assert result['ok']
-    assert result['child_name'] == result['tmux_session'] == 'BrightCurie'
+    assert result['child_name'] == result['terminal_session'] == 'BrightCurie'
     assert not {'managed', 'attempt_id', 'state'} & result.keys()
     assert calls[0][0] == 'register_agent'
     assert calls[0][1]['program'] == harness
@@ -186,8 +185,7 @@ def test_cleanup_result_preserves_canonical_state(preview, monkeypatch, tmp_path
         def wait(self, timeout=None):
             return 2
     monkeypatch.setattr(server.subprocess, 'Popen', lambda *a, **k: Proc())
-    monkeypatch.setattr(server, '_tmux_run',
-                        lambda args, **kwargs: CompletedProcess(args, 0, stdout='', stderr=''))
+    monkeypatch.setattr(server, '_terminal_status', lambda name: 'absent')
     owner = runtime / 'agent_token_FixtureAgent'
     state = runtime / 'child-agents/FixtureAgent.json'
     def cleanup(script, name, environment):
@@ -305,18 +303,26 @@ def test_failed_spawn_uses_real_cleanup_only_after_stop_and_owner_confirmation(
             kwargs['stderr'].flush()
         return Proc()
     monkeypatch.setattr(server.subprocess, 'Popen', popen)
-    def tmux(argv, **kwargs):
-        if argv[0] == 'has-session':
-            if mode == 'probe_unknown':
-                return SimpleNamespace(returncode=1, stderr='socket permission denied')
-            if mode == 'confirmed_absent':
-                return SimpleNamespace(returncode=1, stderr="can't find session: FixtureAgent")
-            return SimpleNamespace(returncode=0, stderr='')
-        assert argv[0] == 'kill-session'
-        killed.append(argv)
-        return SimpleNamespace(returncode=1 if mode == 'kill_failed' else 0)
-    monkeypatch.setattr(server, '_tmux_run', tmux)
-    monkeypatch.setattr(server, '_codex_self_update_on_screen', lambda _: mode == 'update')
+    terminal = SimpleNamespace(terminal_id="term_fixture")
+
+    def status(name):
+        assert name == "FixtureAgent"
+        if mode == "probe_unknown":
+            return "unavailable"
+        if mode == "confirmed_absent" or (killed and mode != "kill_failed"):
+            return "absent"
+        return "live"
+
+    def close(target):
+        assert target is terminal
+        killed.append(target)
+        if mode == "kill_failed":
+            raise RuntimeError("Herdr refused the exact terminal close")
+
+    monkeypatch.setattr(server, "_terminal_status", status)
+    monkeypatch.setattr(server, "_terminal_target", lambda *a, **kw: terminal)
+    monkeypatch.setattr(server.herdr_state, "client", lambda: SimpleNamespace(close=close))
+    monkeypatch.setattr(server, "_codex_self_update_on_screen", lambda *a, **kw: mode == "update")
     real_cleanup = server._failed_spawn_cleanup
     def cleanup(*args):
         cleanup_calls.append(args[1])
@@ -360,7 +366,7 @@ def test_log_directory_failure_returns_unknown_and_preserves_handoff(preview, mo
     monkeypatch.setattr(server, '_mcp_call', lambda *a, **k: {'ok': True, 'data': {
         'id': 73, 'name': 'FixtureAgent', 'registration_token': 'fixture-token'}})
     monkeypatch.setattr(server.subprocess, 'Popen', lambda *a, **k: pytest.fail('launcher started without log'))
-    monkeypatch.setattr(server, '_tmux_run', lambda *a, **k: pytest.fail('session ownership unknown before launch'))
+    monkeypatch.setattr(server, '_terminal_status', lambda _: pytest.fail('session ownership unknown before launch'))
     monkeypatch.setattr(server, '_failed_spawn_cleanup', lambda *a: pytest.fail('cleanup before launch'))
     real_makedirs = server.os.makedirs
     def makedirs(path, *args, **kwargs):

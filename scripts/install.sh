@@ -95,6 +95,8 @@ CHILD_RESUME_RETENTION_DAYS_SETTING="${AGENTSTACK_CHILD_RESUME_RETENTION_DAYS:-}
 # command worked from a shell (2026-09-08). Resolve it here, in the operator's
 # shell, and persist it: explicit > installed env.sh > `command -v codex`.
 CODEX_BIN_SETTING="${AGENTSTACK_CODEX_BIN:-}"
+HERDR_BIN_SETTING="${AGENTSTACK_HERDR_BIN:-}"
+HERDR_SOCKET_SETTING="${AGENTSTACK_HERDR_SOCKET:-}"
 # WSL only: whether the dashboard keeps the distro running while agents work
 # (dashboard/wsl_anchor.py). Same lifecycle: explicit > installed env.sh > 1.
 WSL_ANCHOR_SETTING="${AGENTSTACK_WSL_ANCHOR:-}"
@@ -755,6 +757,9 @@ LABEL_PREFIX_SOURCE="$SETTING_SOURCE"
 resolve_setting TERMINAL AGENTSTACK_TERMINAL auto
 resolve_setting MCP_URL AGENTSTACK_MCP_URL http://127.0.0.1:18765/mcp kept
 resolve_setting PATH_VALUE AGENTSTACK_PATH /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+resolve_setting HERDR_BIN_SETTING AGENTSTACK_HERDR_BIN "" found
+HERDR_BIN_SOURCE="$SETTING_SOURCE"
+resolve_setting HERDR_SOCKET_SETTING AGENTSTACK_HERDR_SOCKET "" kept
 # An explicit AGENTSTACK_PYTHON must work or the install stops; one recorded
 # before is only tried first, and select_python searches again without it.
 resolve_setting PYTHON_CHOICE AGENTSTACK_PYTHON ""
@@ -818,12 +823,12 @@ else
 # different (and looser) judgment that the launcher would then reject.
 #
 # codex_launch_context's own failure is not one of preflight's checks
-# (run_preflight, further down, only requires git and tmux) and is not fatal
+# (run_preflight, further down, checks the core tools) and is not fatal
 # here either: a person not using Codex must not have their install stopped
 # over it. Deferred to here, not right after loading the helper above: that
 # used to run before preflight at all, turning preflight's aggregated "N
 # problem(s)" report into a single unrelated-looking error for anyone
-# missing git or tmux too (#243).
+# missing a required command too (#243).
 CODEX_CONTEXT_AVAILABLE=1
 if ! codex_launch_context; then
   CODEX_CONTEXT_AVAILABLE=0
@@ -980,11 +985,7 @@ AGENT_MAIL_AUTOSTART_KIND=""
 AGENT_MAIL_AUTOSTART_PATH=""
 # systemd needs a second file (service + timer); launchd does it in one plist.
 AGENT_MAIL_AUTOSTART_SERVICE_PATH=""
-# The Mail watcher turns signal files into tmux prompt injections. Until
-# 2026-09-07 only `agent-start` and the Codex bootstrap started it (a detached
-# tmux session), so a host whose agents were all spawned from the dashboard had
-# signals piling up and nothing delivering them (WSL2 after `wsl --shutdown`:
-# watcher_running=false, six signals stuck, agents never notified).
+# The Mail watcher serves launcher- and dashboard-started agents alike.
 MAIL_WATCHER_LABEL="$LABEL_PREFIX.mail-watcher"
 AGENT_MAIL_WATCHER_KIND=""
 AGENT_MAIL_WATCHER_PATH=""
@@ -1183,18 +1184,40 @@ validate_preflight_switches() {
 }
 
 preflight_required_commands() {
+  if [[ "$HERDR_BIN_SOURCE" != explicit && ! -x "$HERDR_BIN_SETTING" ]]; then
+    HERDR_BIN_SETTING="$(type -P herdr || true)"
+  fi
   if [[ "$PREFLIGHT_SKIP_COMMANDS" == "1" ]]; then
     say "preflight: required-command check skipped by AGENTSTACK_PREFLIGHT_SKIP_COMMANDS=1"
     return
   fi
 
   local command_name missing="" packages="" python_package=python3
-  for command_name in curl git tmux; do
+  for command_name in curl git; do
     if ! command -v "$command_name" >/dev/null 2>&1; then
       missing="$missing $command_name"
       packages="$packages $command_name"
     fi
   done
+  if [[ -z "$HERDR_BIN_SETTING" ]]; then
+    missing="$missing herdr"
+    say "Build the supported Herdr runtime for this host: $REPO_ROOT/docs/runtime-herdr.en.md" >&2
+  elif [[ "$HERDR_BIN_SETTING" != /* || ! -f "$HERDR_BIN_SETTING" || ! -x "$HERDR_BIN_SETTING" ]]; then
+    preflight_error "AGENTSTACK_HERDR_BIN must name an executable absolute path. Set it to a supported Herdr executable or clear it to use PATH."
+  elif [[ -z "$PYTHON_SELECTION_ERROR" && -x "$PYTHON_BIN" ]]; then
+    local herdr_problem
+    if herdr_problem="$("$PYTHON_BIN" "$SCRIPT_DIR/lib/herdr_dependency.py" "$HERDR_BIN_SETTING")"; then
+      say "preflight: Herdr terminal API is available ($HERDR_BIN_SETTING)"
+    else
+      preflight_error "Herdr at $HERDR_BIN_SETTING is incompatible: ${herdr_problem:-dependency probe failed}. See $REPO_ROOT/docs/runtime-herdr.en.md"
+    fi
+  fi
+  if [[ -n "$HERDR_SOCKET_SETTING" && -z "$PYTHON_SELECTION_ERROR" && -x "$PYTHON_BIN" ]]; then
+    local endpoint_problem
+    if ! endpoint_problem="$("$PYTHON_BIN" "$SCRIPT_DIR/lib/herdr_dependency.py" --socket "$HERDR_SOCKET_SETTING")"; then
+      preflight_error "Invalid AGENTSTACK_HERDR_SOCKET (${endpoint_problem:-endpoint probe failed}). Use a short, canonical absolute .sock path."
+    fi
+  fi
   if [[ "$PREFLIGHT_OS" == Linux ]]; then
     if command -v lsof >/dev/null 2>&1 || [[ -x /usr/sbin/lsof ]]; then
       say "preflight: lsof is available for dashboard port ownership"
@@ -1230,9 +1253,9 @@ preflight_required_commands() {
   fi
   if [[ -n "$missing" || -n "$packages" ]]; then
     [[ -z "$missing" ]] || preflight_error "Missing required tools:$missing"
-    if [[ "$PREFLIGHT_OS" == Linux ]]; then
+    if [[ -n "$packages" && "$PREFLIGHT_OS" == Linux ]]; then
       say "Fix (Debian/Ubuntu): sudo apt update && sudo apt install -y${packages}" >&2
-    elif [[ "$PREFLIGHT_OS" == Darwin ]]; then
+    elif [[ -n "$packages" && "$PREFLIGHT_OS" == Darwin ]]; then
       say "Fix (Homebrew): brew install${packages}" >&2
     fi
   fi
@@ -1891,15 +1914,22 @@ prepare_fresh_install() {
     >/dev/null 2>&1 || die FRESH_RUNTIME_PYTHON_UNAVAILABLE
   local projected
   projected="$(PYTHONPATH="$REPO_ROOT/packages/agentstack_mail/src" "$PYTHON_BIN" - \
-    "$FRESH_CONTEXT_SETTING" "$FRESH_SOCKET_SETTING" "$REPO_ROOT/bin/lib/runtime_tmux.py" \
-    "${AGENTSTACK_MCP_URL:-}" <<'PY'
+    "$FRESH_CONTEXT_SETTING" "$FRESH_SOCKET_SETTING" "$REPO_ROOT/bin/lib/herdr_runtime.py" \
+    "${AGENTSTACK_MCP_URL:-}" "${HERDR_SOCKET_SETTING:-}" "$RUNTIME_DIR" <<'PY'
 import runpy,shlex,sys
 from pathlib import Path
 from agentstack_mail.fresh_client import startup_projection
 try:
     p=startup_projection(sys.argv[1])
     if sys.argv[4] and sys.argv[4]!=p['endpoint']:raise ValueError
-    runpy.run_path(sys.argv[3])['validate_socket'](Path(sys.argv[2]))
+    fresh_socket = Path(sys.argv[2])
+    default_socket = Path(sys.argv[6]) / 'herdr/herdr.sock'
+    legacy_sockets = {default_socket.resolve()}
+    if sys.argv[5]:
+        legacy_sockets.add(Path(sys.argv[5]).resolve())
+    if fresh_socket.resolve() in legacy_sockets:
+        raise ValueError
+    runpy.run_path(sys.argv[3])['HerdrClient'](fresh_socket).epoch
 except Exception:
     raise SystemExit('FRESH_INSTALL_PREPARATION_INVALID') from None
 for k,v in dict(AGENTSTACK_FRESH_SERVER_CONFIG=p['server_config'],
@@ -2705,17 +2735,17 @@ RUNTIME_CLIENT_CONTRACT_SOURCES=(
   "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/show_files.py"
   "$REPO_ROOT/bin/lib/runtime_operator.py"
   "$REPO_ROOT/bin/lib/runtime_observation.py"
-  "$REPO_ROOT/bin/lib/runtime_tmux.py"
+  "$REPO_ROOT/bin/lib/herdr_runtime.py"
+  "$REPO_ROOT/bin/lib/herdr_agent_bindings.py"
+  "$REPO_ROOT/bin/lib/legacy_herdr_targets.py"
+  "$REPO_ROOT/bin/lib/mail_notice_handoff.py"
+  "$REPO_ROOT/bin/lib/runtime_herdr.py"
+  "$REPO_ROOT/bin/lib/runtime_herdr_target_contract.json"
   "$REPO_ROOT/bin/lib/pane_submission.py"
   "$REPO_ROOT/bin/lib/runtime_target.py"
-  "$REPO_ROOT/bin/lib/runtime_tmux_consumer.py"
-  "$REPO_ROOT/bin/lib/legacy_consumer.py"
   "$REPO_ROOT/bin/lib/process_observation.py"
-  "$REPO_ROOT/bin/lib/legacy-tmux-consumer.sh"
-  "$REPO_ROOT/bin/lib/runtime_tmux_target_contract.json"
   "$REPO_ROOT/dashboard/terminal_state.py"
   "$REPO_ROOT/dashboard/question_screen.py"
-  "$REPO_ROOT/bin/lib/runtime_tmux_contract.json"
   "$REPO_ROOT/packages/agentstack_mail/fixtures/global-runtime-observation.json"
   "$REPO_ROOT/packages/agentstack_mail/fixtures/global-client-4c.json"
   "$REPO_ROOT/bin/lib/global-client-loader.sh"
@@ -2729,6 +2759,9 @@ RUNTIME_CLIENT_CONTRACT_SOURCES=(
 )
 RUNTIME_PUBLIC_ENTRY_SOURCES=(
   "$REPO_ROOT/bin/agentstack-http-operator"
+  "$REPO_ROOT/bin/agentstack-herdr"
+  "$REPO_ROOT/bin/agentstack-herdr-compact"
+  "$REPO_ROOT/bin/agentstack-herdr-notify"
   "$REPO_ROOT/bin/agentstack-ui-client"
 )
 # The Gemini installer stages its runtime and launch hooks together before
@@ -2907,6 +2940,7 @@ install_payload() {
     cp "$SCRIPT_DIR/lib/mail_required_features.json" "$BIN_DIR/lib/mail_required_features.json"
     cp "$SCRIPT_DIR/lib/mail_update_notice.py" "$BIN_DIR/lib/mail_update_notice.py"
     cp "$SCRIPT_DIR/lib/install_examples.py" "$BIN_DIR/lib/install_examples.py"
+    cp "$SCRIPT_DIR/lib/herdr_dependency.py" "$BIN_DIR/lib/herdr_dependency.py"
     cp "$REPO_ROOT/bin/lib/agentstack-launch.sh" "$BIN_DIR/lib/agentstack-launch.sh"
     cp "$REPO_ROOT/bin/lib/agentstack-register.sh" "$BIN_DIR/lib/agentstack-register.sh"
     cp "$REPO_ROOT/bin/lib/runtime_client.py" "$BIN_DIR/lib/runtime_client.py"
@@ -3240,6 +3274,8 @@ write_env_file() {
   AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL_SETTING:-}" \
   AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT="${CODEX_DEFAULT_EFFORT_SETTING:-}" \
   AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
+  AGENTSTACK_INSTALL_HERDR_BIN="${HERDR_BIN_SETTING:-}" \
+  AGENTSTACK_INSTALL_HERDR_SOCKET="${HERDR_SOCKET_SETTING:-}" \
   "$PYTHON_BIN" - "$ENV_FILE" <<PY
 import os
 import pathlib
@@ -3263,6 +3299,8 @@ values = {
     "AGENTSTACK_MCP_URL": "$MCP_URL",
     "AGENTSTACK_CLAUDE_JSON": "$CLAUDE_JSON",
     "AGENTSTACK_TERMINAL": "$TERMINAL",
+    "AGENTSTACK_HERDR_BIN": os.environ["AGENTSTACK_INSTALL_HERDR_BIN"],
+    "AGENTSTACK_HERDR_SOCKET": os.environ["AGENTSTACK_INSTALL_HERDR_SOCKET"],
     "AGENTSTACK_AUTO_OPEN_CHILD": "$AUTO_OPEN_CHILD_SETTING",
     "AGENTSTACK_PROJECT_KEY": "$PROJECT_KEY",
     "AGENTSTACK_EXTRA_PROTECTED_ROOTS": os.environ["AGENTSTACK_INSTALL_EXTRA_PROTECTED_ROOTS"],
@@ -4725,21 +4763,22 @@ enable_mail_autostart() {
 # --- ORRERY Mail watcher service ---------------------------------------------
 # Unlike the mail autostart (a controller that exits), the watcher is the
 # long-running process itself, so its unit is KeepAlive / Restart=always. It
-# holds a single-instance lock (hooks/watch_agent_mail_signals.sh acquire_lock):
-# a second copy exits 0 as a duplicate, which is why agent-start now checks the
-# lock before starting its tmux fallback.
+# holds a single-instance lock (hooks/watch_agent_mail_signals.sh acquire_lock).
 mail_watcher_environment() {
   cat <<ENVLIST
 PATH=$PATH_VALUE
+AGENTSTACK_HOME=$INSTALL_DIR
 AGENTSTACK_MAIL_HOME=$MAIL_HOME
 AGENTSTACK_SIGNALS_DIR=$SIGNALS_DIR
 AGENTSTACK_RUNTIME_DIR=$RUNTIME_DIR
+AGENTSTACK_PYTHON=$PYTHON_BIN
+AGENTSTACK_HERDR_BIN=${HERDR_BIN_SETTING:-}
+AGENTSTACK_HERDR_SOCKET=${HERDR_SOCKET_SETTING:-}
 AGENTSTACK_RUNTIME_MODE=${AGENTSTACK_RUNTIME_MODE:-legacy}
 AGENTSTACK_GLOBAL_SERVER_CONFIG=${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}
 ENVLIST
   if [[ "${AGENTSTACK_RUNTIME_MODE:-legacy}" == fresh ]]; then
     printf 'AGENTSTACK_FRESH_SERVER_CONFIG=%s\n' "$AGENTSTACK_FRESH_SERVER_CONFIG"
-    printf 'AGENTSTACK_PYTHON=%s\n' "$PYTHON_BIN"
   fi
 } # end mail_watcher_environment
 
@@ -4771,8 +4810,7 @@ plist = {
     "Label": label,
     "ProgramArguments": ["/bin/bash", script],
     "RunAtLoad": True,
-    # The watcher is the service: keep it alive and let ThrottleInterval pace
-    # a crash loop instead of hammering tmux.
+    # The watcher is the service: keep it alive and pace any crash loop.
     "KeepAlive": True,
     "ThrottleInterval": 5,
     "StandardOutPath": logfile,
@@ -4859,17 +4897,36 @@ migrate_legacy_mail_watcher_lock() {
   say "removed the leftover pre-2026-10-05 watcher lock $legacy_dir"
 } # end migrate_legacy_mail_watcher_lock
 
-# A watcher left behind by agent-start (tmux session `mail-watcher`) holds the
-# single-instance lock; the managed unit would then exit as a duplicate on
-# every restart until that session dies. Retire it before registering.
-stop_tmux_mail_watcher() {
-  local watcher_session="${AGENTSTACK_MAIL_WATCHER_SESSION:-mail-watcher}"
-  command -v tmux >/dev/null 2>&1 || return 0
-  if tmux has-session -t "$watcher_session" 2>/dev/null; then
-    tmux kill-session -t "$watcher_session" 2>/dev/null || true
-    say "stopped the tmux mail-watcher session; the service unit takes over"
-  fi
-} # end stop_tmux_mail_watcher
+# An unsupervised watcher can retain the lock throughout an upgrade. Identify
+# it by its owned process and script, never by a terminal workspace label.
+verify_mail_watcher_handoff() {
+  local managed_pid="" lock_file pid live_command
+  case "$PREFLIGHT_OS" in
+    Darwin)
+      managed_pid="$(launchctl print "gui/$(id -u)/$MAIL_WATCHER_LABEL" 2>/dev/null |
+        sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\).*$/\1/p' | sed -n '1p' || true)"
+      ;;
+    Linux)
+      managed_pid="$(systemctl --user show -p MainPID --value "$MAIL_WATCHER_LABEL.service" 2>/dev/null || true)"
+      ;;
+  esac
+  for lock_file in \
+    "${AGENTSTACK_MAIL_WATCHER_PIDFILE:-${AGENTSTACK_MAIL_WATCHER_LOCK_DIR:-$RUNTIME_DIR/mail-watcher.lock}/watcher.pid}" \
+    "${AGENTSTACK_TEST_LEGACY_MAIL_WATCHER_LOCK_DIR:-/tmp/orrery-mail-watcher.lock}/watcher.pid"
+  do
+    [[ -f "$lock_file" && ! -L "$lock_file" && -O "$lock_file" ]] || continue
+    pid="$(head -n1 "$lock_file" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+    live_command="$(ps -p "$pid" -ww -o command= 2>/dev/null || true)"
+    [[ "$live_command" == *watch_agent_mail_signals.sh* ]] || continue
+    pid_is_same_or_descendant "$pid" "$managed_pid" && continue
+    if [[ "$DRY_RUN" == true ]]; then
+      warn "a standalone ORRERY Mail watcher still holds $lock_file; stop that watcher before installing"
+    else
+      die "a standalone ORRERY Mail watcher still holds $lock_file; stop that watcher, then rerun install.sh"
+    fi
+  done
+} # end verify_mail_watcher_handoff
 
 enable_mail_watcher() {
   local kind=""
@@ -4878,7 +4935,7 @@ enable_mail_watcher() {
     Linux)  command -v systemctl >/dev/null 2>&1 && kind="systemd-user" ;;
   esac
   if [[ -z "$kind" ]]; then
-    warn "no supported service manager found; the ORRERY Mail watcher will only run while an agent started with $BIN_DIR/agent-start keeps its tmux session alive"
+    warn "no supported service manager found; the ORRERY Mail watcher needs a standalone launch"
     return 0
   fi
 
@@ -4906,8 +4963,6 @@ enable_mail_watcher() {
     AGENT_MAIL_WATCHER_KIND="$kind"
     return 0
   fi
-
-  stop_tmux_mail_watcher
 
   if [[ "$kind" == "launchd" ]]; then
     local launchd_target="gui/$(id -u)/$MAIL_WATCHER_LABEL"
@@ -4992,6 +5047,8 @@ render_launchd_plist() {
       __SIGNALS_DIR__ "$SIGNALS_DIR"
       __MCP_URL__ "$MCP_URL"
       __TERMINAL__ "$TERMINAL"
+      __HERDR_BIN__ "${HERDR_BIN_SETTING:-}"
+      __HERDR_SOCKET__ "${HERDR_SOCKET_SETTING:-}"
       __AUTO_OPEN_CHILD__ "$AUTO_OPEN_CHILD_SETTING"
       __PROJECT_KEY__ "$PROJECT_KEY"
       __EXTRA_PROTECTED_ROOTS__ "$EXTRA_PROTECTED_ROOTS"
@@ -5073,6 +5130,8 @@ render_systemd_unit() {
     AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL_SETTING:-}" \
     AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT="${CODEX_DEFAULT_EFFORT_SETTING:-}" \
     AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
+    AGENTSTACK_INSTALL_HERDR_BIN="${HERDR_BIN_SETTING:-}" \
+    AGENTSTACK_INSTALL_HERDR_SOCKET="${HERDR_SOCKET_SETTING:-}" \
     AGENTSTACK_INSTALL_WSL_WT="$(command -v wt.exe || true)" \
     "$PYTHON_BIN" - "$unit" "$PYTHON_BIN" "$DASHBOARD_DIR" <<PY
 import os
@@ -5095,6 +5154,8 @@ env = {
     "AGENTSTACK_SIGNALS_DIR": "$SIGNALS_DIR",
     "AGENTSTACK_MCP_URL": "$MCP_URL",
     "AGENTSTACK_TERMINAL": "$TERMINAL",
+    "AGENTSTACK_HERDR_BIN": os.environ["AGENTSTACK_INSTALL_HERDR_BIN"],
+    "AGENTSTACK_HERDR_SOCKET": os.environ["AGENTSTACK_INSTALL_HERDR_SOCKET"],
     "AGENTSTACK_AUTO_OPEN_CHILD": "$AUTO_OPEN_CHILD_SETTING",
     "AGENTSTACK_WSL_ANCHOR": "${WSL_ANCHOR_SETTING:-1}",
     "AGENTSTACK_PROJECT_KEY": "$PROJECT_KEY",
@@ -5162,7 +5223,7 @@ for key, value in env.items():
     lines.append(f'Environment="{key}={esc(value)}"')
 lines.extend([
     f'ExecStart=":{esc(python_bin)}" "{esc(os.path.join(dashboard_dir, "service_runner.py"))}"',
-    # The runner shuts down the server. A tmux server launched by the dashboard
+    # The runner shuts down the dashboard. A Herdr server launched by it
     # may share its cgroup and must survive a dashboard restart.
     "KillMode=process",
     "Restart=always",
@@ -5435,6 +5496,7 @@ write_manifest() {
   AGENTSTACK_INSTALL_CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL_SETTING:-}" \
   AGENTSTACK_INSTALL_CODEX_DEFAULT_EFFORT="${CODEX_DEFAULT_EFFORT_SETTING:-}" \
   AGENTSTACK_INSTALL_DASHBOARD_ORIGINS="${DASHBOARD_ALLOWED_ORIGINS_SETTING:-}" \
+  AGENTSTACK_INSTALL_HERDR_SOCKET="${HERDR_SOCKET_SETTING:-}" \
   "$PYTHON_BIN" - "$tmp" "$service_kind" "$service_path" \
     "$mail_service_kind" "$mail_service_path" "$AGENT_MAIL_NAME_CAPABILITY_JSON" \
     "${AGENT_MAIL_AUTOSTART_KIND:-}" "${AGENT_MAIL_AUTOSTART_PATH:-}" \
@@ -5581,6 +5643,13 @@ elif mail_watcher_kind == "systemd-user" and mail_watcher_path:
                      "path": mail_watcher_path, "role": "mail-watcher"})
 manifest = {
     "schema_version": 1,
+    "terminal_runtime": {
+        "backend": "herdr",
+        "sockets": sorted({os.environ["AGENTSTACK_INSTALL_HERDR_SOCKET"] or str(pathlib.Path("$RUNTIME_DIR") / "herdr/herdr.sock")} | {
+            value for value in (json.loads(os.environ.get("AGENTSTACK_INSTALL_FRESH_ENV") or "{}").get("AGENTSTACK_FRESH_DASHBOARD_SOCKET"),) if value
+        }),
+        "interpreter": os.environ["AGENTSTACK_INSTALL_DASHBOARD_PYTHON"],
+    },
     "tool": "claude-agent-stack",
     "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "install_dir": "$INSTALL_DIR",
@@ -5768,7 +5837,7 @@ main() {
   say "spawn dirs: ${SPAWN_DIRS_SETTING:-(default: the project key, then ~)}"
   say "spawn roots: ${SPAWN_ROOTS_SETTING:-(default: \$HOME)}"
   say "worktree root: $WORKTREE_ROOT_SETTING"
-  say "automatically open child terminals: $AUTO_OPEN_CHILD_SETTING (set AGENTSTACK_AUTO_OPEN_CHILD=0 on reinstall to disable auto-open while keeping Deck Open tmux)"
+  say "automatically open child terminals: $AUTO_OPEN_CHILD_SETTING (set AGENTSTACK_AUTO_OPEN_CHILD=0 on reinstall to disable auto-open while keeping Deck Open)"
   report_setting_changes
   say "child sandbox: $CHILD_SANDBOX_SETTING"
   say "codex child approval: $CODEX_CHILD_APPROVAL_SETTING"
@@ -5786,6 +5855,7 @@ main() {
   if ! run_preflight; then
     exit 1
   fi
+  verify_mail_watcher_handoff
   # Validate before copying assets, writing settings or changing services.
   # Pass the new setting as data, never interpolate it into Python source.
   "$PYTHON_BIN" - "$REPO_ROOT/dashboard/legacy_http_admission.py" "$DASHBOARD_ALLOWED_ORIGINS_SETTING" <<'PY'

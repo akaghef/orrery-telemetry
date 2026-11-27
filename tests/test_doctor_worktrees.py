@@ -5,9 +5,10 @@ from __future__ import annotations
 import os
 import pathlib
 import sqlite3
-import stat
 import subprocess
 import sys
+
+import pytest
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -22,7 +23,8 @@ def _extract_function(name: str) -> str:
     return text[start:end]
 
 
-def test_doctor_reports_only_unregistered_nonlive_worktrees_without_deleting(tmp_path):
+@pytest.mark.parametrize("herdr_reachable", [True, False])
+def test_doctor_reports_only_unregistered_nonlive_worktrees_without_deleting(tmp_path, herdr_reachable):
     project_key = str(tmp_path / "project")
     database = tmp_path / "mail.sqlite3"
     with sqlite3.connect(database) as connection:
@@ -47,21 +49,22 @@ def test_doctor_reports_only_unregistered_nonlive_worktrees_without_deleting(tmp
         )
 
     worktree_root = tmp_path / "worktrees"
-    for name in ("LiveChild", "RegisteredChild", "RetiredChild", "OrphanChild"):
+    for name in ("LiveChild", "RegisteredChild", "RetiredChild", "OrphanChild", "OtherProjectChild"):
         (worktree_root / name).mkdir(parents=True)
         (worktree_root / name / "uncommitted.txt").write_text(
             "keep me\n", encoding="utf-8"
         )
 
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    tmux = fake_bin / "tmux"
-    tmux.write_text(
-        "#!/bin/bash\n"
-        '[[ "$1" == "has-session" && "$2" == "-t" && "$3" == "=LiveChild" ]]\n',
-        encoding="utf-8",
-    )
-    tmux.chmod(tmux.stat().st_mode | stat.S_IEXEC)
+    herdr_bindings = tmp_path / "bindings.py"
+    if herdr_reachable:
+        herdr_bindings.write_text(
+            'import json\nprint(json.dumps(['
+            f'{{"name": "LiveChild", "project_key": {project_key!r}}}, '
+            '{"name": "OtherProjectChild", "project_key": "/different-project"}]))\n',
+            encoding="utf-8",
+        )
+    else:
+        herdr_bindings.write_text("raise SystemExit(2)\n", encoding="utf-8")
 
     script = "\n".join(
         (
@@ -70,13 +73,15 @@ def test_doctor_reports_only_unregistered_nonlive_worktrees_without_deleting(tmp
             f"MAIL_DB_PATH={str(database)!r}",
             f"PROJECT_KEY={project_key!r}",
             f"WORKTREE_ROOT={str(worktree_root)!r}",
+            f"INSTALL_DIR={str(tmp_path / 'install')!r}",
+            f"HERDR_BINDINGS={str(herdr_bindings)!r}",
             f"HOME={str(tmp_path / 'home')!r}",
             _extract_function("report_orphan_worktrees"),
             "report_orphan_worktrees",
         )
     )
     env = os.environ.copy()
-    env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+    env["PATH"] = "/usr/bin:/bin"
     result = subprocess.run(
         ["bash", "-c", script],
         cwd=ROOT,
@@ -88,10 +93,11 @@ def test_doctor_reports_only_unregistered_nonlive_worktrees_without_deleting(tmp
 
     assert "LiveChild" not in result.stderr
     assert "RegisteredChild" not in result.stderr
-    assert str(worktree_root / "RetiredChild") in result.stderr
-    assert str(worktree_root / "OrphanChild") in result.stderr
-    assert "remove it manually" in result.stderr
-    for name in ("LiveChild", "RegisteredChild", "RetiredChild", "OrphanChild"):
+    for name in ("RetiredChild", "OrphanChild", "OtherProjectChild"):
+        assert (str(worktree_root / name) in result.stderr) == herdr_reachable
+    assert ("remove it manually" in result.stderr) == herdr_reachable
+    assert ("worktrees under" in result.stderr) == (not herdr_reachable)
+    for name in ("LiveChild", "RegisteredChild", "RetiredChild", "OrphanChild", "OtherProjectChild"):
         assert (worktree_root / name / "uncommitted.txt").read_text(
             encoding="utf-8"
         ) == "keep me\n"

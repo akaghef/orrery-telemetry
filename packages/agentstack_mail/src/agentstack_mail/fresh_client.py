@@ -55,8 +55,8 @@ def startup_projection(context_path):
 async def startup_health(context_path):
     projected = startup_projection(context_path)
     try:
-        result = await asyncio.wait_for(_http(projected['endpoint'], 'health_check',
-            {'expected_server_instance_id': projected['mail_instance_id']}), timeout=2)
+        result = await _http(projected['endpoint'], 'health_check',
+            {'expected_server_instance_id': projected['mail_instance_id']}, network_timeout=2)
     except (asyncio.TimeoutError, B1Error):
         raise B1Error('FRESH_SERVICE_UNAVAILABLE') from None
     if not isinstance(result, dict) or result.get('mail_instance_id') != projected['mail_instance_id']:
@@ -106,10 +106,14 @@ def _owner(path, root):
     return value, proof
 
 
-async def _http(endpoint, tool, arguments):
+async def _http(endpoint, tool, arguments, *, network_timeout=None):
     try:
-        async with Client(endpoint, timeout=20) as client:
-            result = await client.call_tool(tool, arguments, raise_on_error=False)
+        # Cold SDK import and local client construction can take several
+        # seconds. The network deadline starts when the connection opens.
+        transport = Client(endpoint, timeout=20)
+        async with asyncio.timeout(network_timeout):
+            async with transport as client:
+                result = await client.call_tool(tool, arguments, raise_on_error=False)
     except Exception:
         # Never echo transport exception text: it may include request credentials.
         raise B1Error('FRESH_TRANSPORT_UNAVAILABLE') from None
@@ -312,7 +316,9 @@ def main(argv=None):
         launch.add_argument('--wrapper-root', required=True)
         launch.add_argument('provider', choices=('claude', 'codex', 'dsh', 'hermes'))
         launch.add_argument('cwd')
-        if operation == 'resume':launch.add_argument('--session-id', required=True)
+        if operation == 'resume':
+            launch.add_argument('--session-id', required=True)
+            launch.add_argument('--from-launch')
     resolve = commands.add_parser('resolve-ended')
     resolve.add_argument('--context', required=True)
     resolve.add_argument('--wrapper-root', required=True)
@@ -368,7 +374,8 @@ def main(argv=None):
                 else:asyncio.run(record_session(client, json.loads(raw)))
                 return 0
             return launch(client, options.wrapper_root, options.provider, options.cwd,
-                          session_id=getattr(options, 'session_id', None))
+                          session_id=getattr(options, 'session_id', None),
+                          from_launch=getattr(options, 'from_launch', None))
         if options.command == 'proxy':
             from .fresh_proxy import serve
             asyncio.run(serve(FreshBoundClient(options.context)))

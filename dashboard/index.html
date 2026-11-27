@@ -1038,7 +1038,7 @@
   .node.idle{opacity:.8}
   .node.idle .ring{opacity:.3;stroke:var(--bone-dim);stroke-width:1.2;r:16}
 
-  /* ▍FINISHED｜残骸：claude 終了済・tmux セッションだけ残存（husk）。
+  /* ▍FINISHED｜残骸：Claude 終了済・Herdr ターミナルだけ残存（husk）。
      旧実装は present を一律 idle 表示して非active が沈まなかった（CK P1） */
   .node.finished{opacity:.4}
   .node.finished .pimg,.node.finished .prole,.node.finished .dot{
@@ -2607,7 +2607,7 @@
     .tm-ident{min-width:0;max-width:calc(100% - 92px);flex:1}
     .tm-tabs{order:5;width:100%}.tm-tabs button{flex:1}}
   /* On a phone the three actions took the whole bar and the agent's name was
-     ellipsised to a single letter — the pane still said EXIT, OPEN TMUX and
+     ellipsised to a single letter — the pane still said EXIT, OPEN HERDR and
      Close, but no longer said whose pane it was. The name gets the first row;
      the actions drop below the tabs and share the width. */
   @media (max-width:560px){
@@ -2685,7 +2685,7 @@
     <img class="brand-orbit brand-orbit-light" src="assets/orbit-light.svg" alt="" width="32" height="32">
     <div class="brand-copy">
       <b>ORRERY <i>·</i> TELEMETRY</b>
-      <span>tmux × ORRERY Mail</span>
+      <span>Herdr × ORRERY Mail</span>
     </div>
   </div>
   <div class="viewtog">
@@ -3102,7 +3102,7 @@ OFF = legacy snapshot+comet mode">
 <div id="selbar" role="toolbar" aria-label="bulk node actions">
   <div class="sb-cnt"><span class="sb-num" id="selbarNum">0</span><span class="sb-lab">Selected</span></div>
   <button id="selbarExit" class="sb-btn" title="graceful exit (2-step confirm)"><span class="sb-i">↩</span><span class="sb-tx">Exit</span></button>
-  <button id="selbarResume" class="sb-btn sb-resume" title="resume in tmux (2-step confirm)"><span class="sb-i">↺</span><span class="sb-tx">Resume</span></button>
+  <button id="selbarResume" class="sb-btn sb-resume" title="resume in Herdr (2-step confirm)"><span class="sb-i">↺</span><span class="sb-tx">Resume</span></button>
   <button id="selbarReplay" class="sb-btn sb-replay" title="digest replay over network view"><span class="sb-i">▸</span><span class="sb-tx">Replay</span></button>
   <button id="selbarClear" class="sb-x" title="clear selection (Esc)">× CLR</button>
 </div>
@@ -3137,7 +3137,7 @@ OFF = legacy snapshot+comet mode">
       </span>
       <span class="tm-grow"></span>
       <button class="tm-exit-btn" id="tm-exit-btn" style="display:none">Exit</button>
-      <button class="tm-open" id="tm-open">OPEN TMUX</button>
+      <button class="tm-open" id="tm-open">OPEN HERDR</button>
       <button class="tm-x" id="tm-x" title="Close (Esc)">Close</button>
     </div>
     <div class="tm-summary" id="tm-summary" aria-hidden="true"></div>
@@ -33741,7 +33741,7 @@ const CATLABEL={agent:"ACTIVE AGENTS",
   finished:"FINISHED — stale registration (retire / kill)",
   unnamed:"UNNAMED — pending rename",
   warmup:"WARMUP spare",infra:"INFRA",idle:"IDLE",
-  gone:"GONE — registered but tmux absent (kill to retire)",
+  gone:"GONE — registered but Herdr terminal absent (remove to retire)",
   retired:"RETIRED — soft-deleted"};
 const RESUME_CAPABILITY_INFO={
   ready:{label:'READY',detail:'Resume prerequisites are verified.'},
@@ -33774,7 +33774,7 @@ function isResumeCategory(category){
 // the choice is made before the click (the summary alone is easy to miss).
 function resumeButtonView(resumeState,capability,mode,mailMessage,embed){
   const info=resumeCapabilityInfo(capability);
-  if(!resumeState)return{text:embed?'OPEN IN COCKPIT':'OPEN TMUX',title:'Open this live terminal session'};
+  if(!resumeState)return{text:embed?'OPEN IN COCKPIT':'OPEN HERDR',title:'Open this live terminal session'};
   const verify=capability==='verification_required';
   if(capability!=='ready'&&!verify)return{text:'RESUME UNAVAILABLE',title:info.detail};
   const noMail=mode==='conversation_only';
@@ -33812,7 +33812,7 @@ const armingSet=new Set();
 const armTimers=new Map();
 const exitingSet=new Set();
 const exitTimers=new Map();
-// Agents whose EXIT was delivered, with when. The tmux session takes a few
+// Agents whose EXIT was delivered, with when. The Herdr terminal takes a few
 // seconds to end; until it leaves LIVE the card stays "exiting" and a second
 // press sends nothing (it used to reach /api/exit again and get a 400).
 const exitSentAt=new Map();
@@ -34158,7 +34158,7 @@ async function jump(name,ev){
   // not from this page's snapshots (DECK and NETWORK refresh only while shown,
   // so either can be stale; #183 review): a running session is left as it is
   // ("already_running", nothing started), one that is not running is resumed,
-  // and a husk is replaced. The cockpit only waits for the tmux session to
+  // and a husk is replaced. The cockpit only waits for the Herdr terminal to
   // appear, so without this a RESUME did nothing (2026-10-02). A refusal is
   // shown and not handed over.
   if(EMBED_MODE){
@@ -34275,7 +34275,7 @@ async function exitAgent(ev,name){
 
 // When a card offers KILL: an agent that is not running, and no one watching
 // it (attached). The 30s note below names KILL only under the same rule.
-function canKill(a){return (a.category==='finished'||a.category==='gone') && !a.attached;}
+function canKill(a){return (a.category==='finished'||a.category==='gone') && a.attached===false;}
 function showExitSent(card){
   if(!card)return;
   card.classList.remove('exit-arming');card.classList.add('exiting');
@@ -34398,7 +34398,7 @@ function _armBulk(kind){
 }
 async function bulkDispatch(kind,names,btn){
   // /api/exit (kind='exit') または /api/jump (kind='resume', 既存 do_jump が
-  // tmux 不在 → do_resume へフォールバックするので resume 経路も /api/jump で OK)。
+  // Herdr ターミナル不在 → do_resume へフォールバックするので resume 経路も /api/jump で OK)。
   // rate limit を避けるため 60ms 間隔で順次 POST。失敗詳細は console、結果は集計 toast。
   const url=kind==='exit'?'/api/exit':'/api/jump';
   const lab=kind==='exit'?'EXIT':'RESUME';
@@ -34410,7 +34410,7 @@ async function bulkDispatch(kind,names,btn){
   let ok=0,fail=0;const failNames=[];
   for(const nm of names){
     try{
-      // Embedded, a resume stays headless: the cockpit shows the tmux session.
+      // Embedded, a resume stays headless: the cockpit shows the Herdr terminal.
       const r=await fetch(url,{method:'POST',
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify(EMBED_MODE&&kind==='resume'?{session:nm,open:false}:{session:nm})});
@@ -34495,8 +34495,8 @@ function bay(a,i){
   if(a.ctx_window) chips.push(`<span class="chip win" title="context window">◷ ${esc(a.ctx_window)}</span>`);
   if(+a.deliv>0) chips.push(`<span class="chip dv" title="output logs: ${+a.deliv}">¶ ${+a.deliv}</span>`);
   if(a.mail_status==='unavailable') chips.push(`<span class="chip imp" title="${esc(a.mail_message||'This agent cannot send or receive ORRERY Mail')} · ${esc(a.mail_reason||'')}">MAIL UNAVAILABLE</span>`);
-  if(a.mail_linked) chips.push(`<span class="chip att" title="tmux session name matches an ORRERY Mail identity">◉ LINKED</span>`);
-  if(a.attached) chips.push(`<span class="chip att" title="a terminal client is attached to this tmux session">◉ ATTACHED</span>`);
+  if(a.mail_linked) chips.push(`<span class="chip att" title="Herdr terminal is bound to an ORRERY Mail identity">◉ LINKED</span>`);
+  if(a.attached) chips.push(`<span class="chip att" title="a client is attached to this Herdr terminal">◉ ATTACHED</span>`);
   if(a.history_binding==='unconfirmed')
     chips.push('<span class="chip imp">? UNBOUND</span>');
   else if(a.history_binding==='disabled')
@@ -34572,7 +34572,7 @@ function bay(a,i){
       `onerror="portraitFallback(this)">`
     : `<div class="pna">${esc(a.name.slice(0,2).toUpperCase())}</div>`;
   const stCls=a.running&&a.act_state?' st-'+a.act_state:'';
-  // kill button: finished/gone かつ tmux client が attached していない場合のみ。
+  // kill button: finished/gone かつ Herdr クライアントが接続 していない場合のみ。
   // attached=True は「人間が画面で見ている」サイン。running 判定が /compact 中などに
   // false negative になっても、attached が出ているうちは絶対に kill ボタンを出さない。
   // (2026-05-20 SilverBoltzmann kill → SwiftFaraday 連鎖事故の防止)
@@ -34703,7 +34703,7 @@ function renderCrew(agents){
 })();
 
 /* How far back /api/agents reaches for gone / retired agents. `live` needs no
-   history (those rows come from tmux), so it fetches the same 30-day slice as
+   history (those rows come from Herdr), so it fetches the same 30-day slice as
    before and hides the non-live categories client-side. */
 const HISTORY_DAYS={live:'30','7d':'7','30d':'30',all:'all'};
 const HISTORY_WIDER={live:'30d','7d':'30d','30d':'all',all:null};
@@ -37802,7 +37802,7 @@ function wslAnchorView(d){
         title:'No agent is running. ORRERY stops keeping WSL after a short wait. WSL itself stops only if no window or other program still uses it.'};
     case 'unknown':
       return {show:true,status:'yellow',label:'WSL kept · state unknown',
-        title:'Could not read which agents are running (tmux or ps did not answer). WSL stays kept for the agents last seen until it can tell.'};
+        title:'Could not read which agents are running (Herdr or ps did not answer). WSL stays kept for the agents last seen until it can tell.'};
     case 'failed':
       return {show:true,status:'red',label:'WSL not kept',
         title:'Could not keep WSL running: '+(d.error||'unknown error')+'. Keep an Ubuntu window open while agents work.'};
@@ -38759,7 +38759,7 @@ async function watchSpawnLaunch(name,dir,limitMs=SPAWN_WATCH_DEFAULT_MS,wslWarni
     if(j.state==='ready'){
       clearSpawnTaskDraft(dir);
       toast(wslWarning?'▸ SPAWNED · WSL NOT KEPT':'▸ SPAWNED',
-        '> '+name+' :: tmux session ready'+wslWarning,!!wslWarning,wslWarning?10000:undefined);
+        '> '+name+' :: Herdr terminal ready'+wslWarning,!!wslWarning,wslWarning?10000:undefined);
       setTimeout(()=>{ if(view==='deck') tick(); else netTick(); },300);
     }else{
       toast('✕ SPAWN FAILED','> '+name+' :: '+(j.error||'launcher failed')+' · task draft saved',true);
@@ -39459,7 +39459,7 @@ async function submitSpawn(){
   const btn=SPM('spm-spawn');
   btn.disabled=true; btn.classList.add('busy');
   SPM('newbtn').classList.add('busy');
-  setSpawnStat('▸ launching… register → launch → tmux','');
+  setSpawnStat('▸ launching… register → launch → Herdr','');
   const draftSaved=saveSpawnTaskDraft(payload.dir,SPM('spm-task').value);
   spmDraftDir=payload.dir;
   try{
@@ -39507,7 +39507,7 @@ async function submitSpawn(){
     setSpawnStat('▸ SPAWNED '+(j.child_name||'')+adjusted+
       (j.worktree?' · worktree exp/'+j.child_name:'')+wslWarning,wslWarning?'err':'ok');
     toast(wslWarning?'▸ SPAWNED · WSL NOT KEPT':j.name_substituted?'▸ SPAWNED · NAME CHANGED':'▸ SPAWNED',
-      '> '+(j.child_name||'')+adjusted+' :: tmux session opening'+wslWarning,
+      '> '+(j.child_name||'')+adjusted+' :: Herdr terminal opening'+wslWarning,
       !!wslWarning,wslWarning?10000:undefined);
     // 1.2s 余韻を見せてから自動クローズ
     setTimeout(()=>{

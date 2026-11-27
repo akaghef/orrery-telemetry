@@ -42,6 +42,26 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_herdr_endpoint_requires_the_recorded_generation(tmp_path):
+    process = psutil.Process()
+    executable = process.exe()
+    marker = tmp_path / "herdr.sock"
+    saved = f"{process.pid}:100"
+    marker.write_text(saved, encoding="utf-8")
+    (tmp_path / "server.json").write_text(
+        json.dumps({"processes": [launcher.process_record(process)]}), encoding="utf-8",
+    )
+    spec = {
+        "herdr": executable, "state": str(tmp_path),
+        "socket": str(marker), "server_marker": saved,
+    }
+    assert launcher.verify_herdr_server(spec) == saved
+
+    marker.write_text(f"{process.pid}:101", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Owned Herdr server identity changed"):
+        launcher.verify_herdr_server(spec)
+
+
 def _acl_snapshot(path: Path) -> dict:
     text = private_state.powershell(
         "$a=Get-Acl -LiteralPath $env:ORRERY_ACL_PATH; "
@@ -371,7 +391,12 @@ def test_noninteractive_trust_returns_a_resumable_state(monkeypatch: pytest.Monk
         "parent": "GreenCastle",
         "cwd": str(tmp_path),
         "project": "project-key",
-        "socket": "orrery-test",
+        "socket": str(state / "herdr.sock"),
+        "herdr": sys.executable,
+        "herdr_config": str(state / "config.toml"),
+        "server_marker": "127:100",
+        "pane_id": "w1:p1",
+        "terminal_id": "term-fixture",
     }
     launcher.write_json(state / "launch.json", spec)
     trust_pane = (
@@ -381,15 +406,15 @@ def test_noninteractive_trust_returns_a_resumable_state(monkeypatch: pytest.Monk
     )
     calls: list[tuple[str, ...]] = []
 
-    def fake_tmux(_spec: dict, *arguments: str, **_kwargs: object) -> subprocess.CompletedProcess:
+    def fake_herdr(_spec: dict, *arguments: str) -> subprocess.CompletedProcess:
         calls.append(arguments)
-        if arguments[:3] == ("capture-pane", "-p", "-t"):
+        if arguments[:3] == ("pane", "read", "w1:p1"):
             return subprocess.CompletedProcess([], 0, trust_pane, "")
-        if arguments[0] == "display-message":
-            return subprocess.CompletedProcess([], 0, "0", "")
+        if arguments == ("pane", "get", "w1:p1"):
+            return subprocess.CompletedProcess([], 0, '{"result":{"pane":{"terminal_id":"term-fixture"}}}', "")
         raise AssertionError(arguments)
 
-    monkeypatch.setattr(launcher, "tmux", fake_tmux)
+    monkeypatch.setattr(launcher, "herdr", fake_herdr)
     monkeypatch.setattr(launcher, "console_is_interactive", lambda: False)
     launcher.acquire_home_lock(home, state)
 
@@ -399,7 +424,7 @@ def test_noninteractive_trust_returns_a_resumable_state(monkeypatch: pytest.Monk
         assert result["status"] == "trust_required"
         assert result["state_directory"] == str(state)
         assert (state / "owner.token").is_file()
-        assert not any(arguments[0] == "send-keys" for arguments in calls)
+        assert calls == [("pane", "get", "w1:p1"), ("pane", "read", "w1:p1", "--source", "visible")]
     finally:
         assert launcher.release_home_lock(state) is True
 

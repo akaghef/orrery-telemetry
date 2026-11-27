@@ -12,6 +12,7 @@ import sys
 import pytest
 from dashboard import server
 from hooks import child_resume, child_tools, screen_state
+from _herdr_fixture import running_herdr, wait_until
 from test_claude_resume_mail import NAME, TOKEN, ROOT, child, private, resume
 from test_claude_legacy_resume import legacy, snapshot, same_material
 
@@ -247,45 +248,55 @@ def test_conversation_mode_actual_hooks_do_not_call_mail_or_write_material(tmp_p
     same_material(before)
 
 
-def test_conversation_mode_watcher_skips_delivery_without_consuming_signal(tmp_path):
+def test_conversation_mode_watcher_skips_delivery_without_consuming_signal(tmp_path, monkeypatch):
     source = (ROOT / 'hooks/watch_agent_mail_signals.sh').read_text()
     start = source.index('deliver_worker() {')
     function = source[start:source.index('\n}\n', start)+3]
-    signal = tmp_path / '777.signal'; signal.write_text('{"message":{"id":777}}')
+    signal = tmp_path / '777.signal'
+    signal.write_text('{"message":{"id":777}}')
+    signal_stat = signal.stat()
+    signal_identity = f'{signal_stat.st_dev}:{signal_stat.st_ino}:{signal_stat.st_mtime_ns}:{signal_stat.st_size}'
     released = tmp_path / 'released'
-    script = ('set -euo pipefail\nTMUX_TIMEOUT=5\nPERSISTENT_DELIVER=/nonexistent/fixture-helper\n'
+    script = (
+        'set -euo pipefail\nHERDR_NOTIFY_TIMEOUT=8\nPERSISTENT_DELIVER=/nonexistent/fixture-helper\n'
+        f'TERMINAL_NOTIFY={shlex.quote(str(ROOT / "bin/agentstack-herdr-notify"))}\n'
         f'STATE_DIR={shlex.quote(str(tmp_path))}\n' + function +
         '\nrun_to() { shift; "$@"; }\n'
-        'tmux() { [[ "$1" == show-environment ]] || exit 98; echo AGENTSTACK_MAIL_DISABLED=1; }\n'
+        'state_mark_result() { return 98; }\n'
         f'release_delivery_lease() {{ echo "$*" > {shlex.quote(str(released))}; }}\n'
-        f'deliver_worker {shlex.quote(str(signal))} {NAME} 777 Sender subject high 1 body 0 owner\n')
-    result = subprocess.run(['/bin/bash', '-c', script], capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
+        f'deliver_worker {shlex.quote(str(signal))} {NAME} 777 Sender subject high 1 body 0 owner {shlex.quote(signal_identity)}\n'
+    )
+    with running_herdr() as (_, herdr):
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(herdr.path))
+        monkeypatch.setenv("AGENTSTACK_PYTHON", sys.executable)
+        launch_conversation_terminal(tmp_path, herdr)
+        result = subprocess.run(['/bin/bash', '-c', script], capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
     assert released.exists() and signal.read_text() == '{"message":{"id":777}}'
 
 
 @pytest.mark.parametrize("headless_rc", [0, 20])
-def test_headless_bridge_result_never_probes_tmux(tmp_path, headless_rc):
+def test_headless_bridge_result_never_probes_herdr(tmp_path, headless_rc):
     source = (ROOT / 'hooks/watch_agent_mail_signals.sh').read_text()
     start = source.index('deliver_worker() {')
     function = source[start:source.index('\n}\n', start)+3]
     signal = tmp_path / '777.signal'; signal.write_text('{"message":{"id":777}}')
     helper = tmp_path / 'headless-deliver'
     helper.write_text(f'#!/bin/bash\nexit {headless_rc}\n'); helper.chmod(0o700)
-    tmux_marker = tmp_path / 'tmux'
+    terminal_marker = tmp_path / 'terminal-helper'
     released = tmp_path / 'released'
     failure = tmp_path / 'failed'
-    script = ('set -euo pipefail\nTMUX_TIMEOUT=5\nHEADLESS_REPLY_TIMEOUT=1\n'
+    script = ('set -euo pipefail\nHEADLESS_REPLY_TIMEOUT=1\n'
         f'PERSISTENT_DELIVER={shlex.quote(str(helper))}\nSTATE_DIR={shlex.quote(str(tmp_path))}\n' + function +
-        '\nrun_to() { shift; "$@"; }\n'
-        f'tmux() {{ touch {shlex.quote(str(tmux_marker))}; return 98; }}\n'
+        f'\nrun_to() {{ touch {shlex.quote(str(terminal_marker))}; return 98; }}\n'
+        'discard_absent_signal() { rm -f -- "$1"; }\n'
         'log() { :; }\n'
         f'state_mark_result() {{ echo "$*" > {shlex.quote(str(failure))}; }}\n'
         f'release_delivery_lease() {{ echo "$*" > {shlex.quote(str(released))}; }}\n'
         f'deliver_worker {shlex.quote(str(signal))} {NAME} 777 Sender subject high 1 body 0 owner\n')
     result = subprocess.run(['/bin/bash', '-c', script], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
-    assert not tmux_marker.exists()
+    assert not terminal_marker.exists()
     assert released.exists()
     if headless_rc:
         assert 'headless_reply_failed' in failure.read_text()
@@ -296,32 +307,35 @@ def test_headless_bridge_result_never_probes_tmux(tmp_path, headless_rc):
 
 
 def test_running_deck_and_network_keep_unavailable_reason_after_dashboard_restart(monkeypatch):
-    monkeypatch.setattr(server, '_tmux_session_env', lambda _name, key: '1' if key == 'AGENTSTACK_MAIL_DISABLED' else 'credential_absent')
+    monkeypatch.setattr(server, '_terminal_session_env', lambda _name, key: '1' if key == 'AGENTSTACK_MAIL_DISABLED' else 'credential_absent')
     fields = server._claude_row_mail_fields({'name':NAME, 'program':'claude-code', 'running':True}, category='agent')
     assert fields['mail_reason'] == 'credential_absent' and fields['mail_status'] == 'unavailable'
     assert server._claude_row_mail_fields({'name':NAME,'program':'codex','running':True},category='agent') == {}
 
 
-def test_real_isolated_tmux_reports_conversation_mode_without_per_agent_probes(monkeypatch, tmp_path):
-    import hashlib
-    import shutil
-    tmux = shutil.which('tmux')
-    if not tmux: pytest.skip('tmux unavailable')
-    socket = 'conversation-mode-' + hashlib.sha256(os.fsencode(tmp_path)).hexdigest()[:12]
-    def command(*args):
-        return subprocess.run([tmux, '-L', socket, *args], capture_output=True, text=True, timeout=8)
-    try:
-        created = command('new-session', '-d', '-s', NAME, '-e', 'AGENTSTACK_MAIL_DISABLED=1',
-                          '-e', 'AGENTSTACK_MAIL_DISABLED_REASON=credential_absent', '/bin/sleep 30')
-        assert created.returncode == 0, created.stderr
-        monkeypatch.setattr(server, '_tmux', lambda args: command(*args).stdout)
-        monkeypatch.setattr(server, '_tmux_session_env', lambda *_a: pytest.fail('Per-agent tmux probe'))
-        state = server.tmux_state()[NAME]
+def launch_conversation_terminal(runtime, herdr):
+    herdr.launch(NAME, runtime,
+        ["/bin/bash", "-c",
+         '"$1" "$2" bind-current "$3" --owner-pid "$$" && exec /bin/sleep 30',
+         "fixture", sys.executable, str(ROOT / "bin/lib/herdr_agent_bindings.py"), NAME],
+        env={
+            "AGENTSTACK_HERDR_SOCKET": str(herdr.path),
+            "AGENTSTACK_RUNTIME_DIR": str(runtime),
+            "AGENTSTACK_PROJECT_KEY": "conversation-fixture",
+            "AGENTSTACK_MAIL_DISABLED": "1",
+            "AGENTSTACK_MAIL_DISABLED_REASON": "credential_absent",
+        })
+    wait_until(lambda: server.herdr_state.bindings(runtime, herdr).resolve(NAME))
+
+
+def test_real_isolated_herdr_reports_conversation_mode_without_per_agent_probes(monkeypatch, tmp_path):
+    with running_herdr() as (_, herdr):
+        launch_conversation_terminal(tmp_path, herdr)
+        monkeypatch.setattr(server, "_terminal_session_env", lambda *_a: pytest.fail("Per-agent terminal probe"))
+        state = server.herdr_state.observe(tmp_path, "conversation-fixture", herdr=herdr)[NAME]
         assert state['mail_disabled'] == '1' and state['mail_disabled_reason'] == 'credential_absent'
         row = {'name':NAME,'program':'claude-code','running':True}
         assert server._claude_row_mail_fields(row, category='agent', session_state=state)['mail_status'] == 'unavailable'
-    finally:
-        command('kill-server')
 
 
 def test_jump_missing_credential_resumes_in_one_request_and_reports_mail_status(resume, monkeypatch):
@@ -430,25 +444,20 @@ def test_jump_conversation_browser_only_leaves_mcp_empty(conversation_jump):
 def test_conversation_tools_reach_agents_response(conversation_jump, monkeypatch, tools, expected):
     name, runtime, launches = conversation_jump
     options = {'tools': tools} if tools is not None else {}
-    assert server.do_jump(name, open_terminal=False, **options)['ok']
-    tmux_argv = launches[-1]
-    env = dict(value.split('=', 1) for flag, value in zip(tmux_argv, tmux_argv[1:]) if flag == '-e')
-    session_fields = dict(env, session_name=name, session_id='$71', session_created='171',
-                          session_activity='172', pid='73')
-
-    def tmux(args):
-        command = args[0]
-        if command == 'list-sessions':
-            return server.SEP.join(session_fields.get(field[2:-1], '') for field in args[-1].split(server.SEP))
-        if command == 'list-panes':
-            return server.SEP.join((name, '11', 'claude', '301', f'cwd={runtime}', 'Ready'))
-        if command == 'show-environment' and args[2] == f'={name}':
-            key = args[3]
-            return f'{key}={env[key]}\n' if key in env else ''
-        return ''
-
-    server._card_local_tmux_value.cache_clear()
-    monkeypatch.setattr(server, '_tmux', tmux)
+    result = server.do_jump(name, open_terminal=False, **options)
+    assert result['ok'], result
+    launch = launches[-1]
+    env = dict(value.split('=', 1) for flag, value in zip(launch, launch[1:]) if flag == '-e')
+    state = {
+        "name": name, "session_id": "term_conversation_fixture", "created": 171,
+        "activity": 172, "server_pid": 73, "pane_pid": 301, "identity_pid": 301,
+        "cwd": str(runtime), "cmd": "claude", "title": "Ready", "environment": env,
+        "attached": False, "client_tty": None, "finished": False,
+        "mail_disabled": env["AGENTSTACK_MAIL_DISABLED"],
+        "mail_disabled_reason": env["AGENTSTACK_MAIL_DISABLED_REASON"],
+        "claude_conversation_tools": env.get("AGENTSTACK_CLAUDE_CONVERSATION_TOOLS", ""),
+    }
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {name: state})
     monkeypatch.setattr(server, 'DB_PATH', str(runtime / 'absent.sqlite3'))
     monkeypatch.setattr(server, '_project_key', lambda: None)
     monkeypatch.setattr(server, 'agentmail_state', lambda: ({}, {}))
@@ -487,7 +496,7 @@ def test_jump_conversation_startup_failure_revokes_screen_generation(conversatio
         assert store.list()[0]['computer_use'] == 'control'
         return {'ok': False, 'error': 'fixture startup failure'}
 
-    monkeypatch.setattr(server, '_launch_claude_resume_tmux', launch)
+    monkeypatch.setattr(server, '_launch_terminal_resume', launch)
     result = server.do_jump(name, open_terminal=False,
                             tools={'screen': {'server': 'orrery-screen', 'access': 'operate'}})
     assert not result['ok'] and result['mail_status'] == 'unavailable'
@@ -503,7 +512,7 @@ def test_conversation_startup_failure_keeps_material_and_mail_untouched(legacy, 
     def launch(*args, **kwargs):
         prepared.append(kwargs['replace_husk'])
         return {'ok':False,'error':'fixture failure','rollback_errors':['fixture husk is intact']}
-    monkeypatch.setattr(server, '_launch_claude_resume_tmux', launch)
+    monkeypatch.setattr(server, '_launch_terminal_resume', launch)
     result = server.do_resume(NAME, open_terminal=False, replace_husk=True)
     assert not result['ok'] and prepared == [True] and not calls
     assert result['mail_status'] == 'unavailable' and result['rollback_errors']
@@ -544,7 +553,7 @@ def test_top_level_owner_with_legacy_state_says_why_mail_is_missing_and_how_to_f
     assert 'AGENTSTACK_MAIL_DISABLED_REASON=mail_schema_unsupported' in command
     assert TOKEN not in command + json.dumps(result)
     same_material(before)
-    # Running, the retired owner has no Mail program; the tmux marker still speaks.
+    # Running, the retired owner has no Mail program; the Herdr launch marker still applies.
     running = server._claude_row_mail_fields(
         {'name': NAME, 'program': '', 'running': True}, category='agent',
         session_state={'mail_disabled': '1', 'mail_disabled_reason': 'mail_schema_unsupported'})

@@ -2,9 +2,9 @@
 """Run the deterministic 54-second AgentStack concept-demo timeline.
 
 The reel uses a newly created SQLite database, an isolated dashboard process,
-and exactly three real tmux printer sessions.  All remaining panes are virtual
-inside the demo-only tmux adapter.  Existing AgentStack data, port 8770, and
-unrelated tmux sessions are never read or mutated.
+and deterministic printers on a private Herdr server. The three lead terminals
+retain their presentation labels. Existing AgentStack data and port 8770 are
+never read or mutated.
 """
 
 from __future__ import annotations
@@ -13,8 +13,6 @@ import argparse
 import importlib.util
 import json
 import os
-import shlex
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -28,7 +26,6 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 DOCS_DEMO_PATH = HERE / "dashboard-demo.py"
-PRINTER_SOURCE = HERE / "dashboard-demo-printer.py"
 DEFAULT_INSTALL_DIR = Path("/private/tmp/agentstack-demo-reel")
 DEFAULT_PORT = 8878
 PROFILE = "agentstack-demo-reel-v1"
@@ -59,72 +56,70 @@ AGENTS: dict[str, dict[str, Any]] = {
     "Bright-Curie": {
         "id": 1, "model": "claude-opus-4-7[1m]", "program": "claude-code",
         "task": "Coordinate the fictional orbital observatory launch",
-        "role": "Mission lead", "emoji": "🧭", "group": "Signal Lab", "real": True,
+        "role": "Mission lead", "emoji": "🧭", "group": "Signal Lab",
     },
     "Swift-Noether": {
         "id": 2, "model": "gpt-5.6-sol", "program": "codex-cli",
         "task": "Coordinate fictional telemetry systems",
-        "role": "Systems lead", "emoji": "🎛️", "group": "Orbit Studio", "real": True,
+        "role": "Systems lead", "emoji": "🎛️", "group": "Orbit Studio",
     },
     "Calm-Turing": {
         "id": 3, "model": "claude-sonnet-5", "program": "claude-code",
         "task": "Coordinate the fictional visitor signal map",
-        "role": "Journey lead", "emoji": "🪐", "group": "Lumen Studio", "real": True,
+        "role": "Journey lead", "emoji": "🪐", "group": "Lumen Studio",
     },
     "Warm-Lovelace": {
         "id": 4, "model": "gpt-5.6-terra", "program": "codex-cli",
         "task": "Compose fictional navigation cards",
-        "role": "Navigation designer", "emoji": "🗺️", "group": "Signal Lab", "real": False,
+        "role": "Navigation designer", "emoji": "🗺️", "group": "Signal Lab",
     },
     "Bold-Hopper": {
         "id": 5, "model": "claude-sonnet-5", "program": "claude-code",
         "task": "Build fictional telemetry transforms",
-        "role": "Telemetry engineer", "emoji": "📡", "group": "Orbit Studio", "real": False,
+        "role": "Telemetry engineer", "emoji": "📡", "group": "Orbit Studio",
     },
     "Quiet-Franklin": {
         "id": 6, "model": "gpt-5.6-sol", "program": "codex-cli",
         "task": "Draft fictional constellation labels",
-        "role": "Constellation editor", "emoji": "✨", "group": "Lumen Studio", "real": False,
+        "role": "Constellation editor", "emoji": "✨", "group": "Lumen Studio",
     },
     "Keen-Faraday": {
         "id": 7, "model": "claude-haiku-4-5-20251001", "program": "claude-code",
         "task": "Tune fictional signal relays",
-        "role": "Relay tuner", "emoji": "⚡", "group": "Signal Lab", "real": False,
+        "role": "Relay tuner", "emoji": "⚡", "group": "Signal Lab",
     },
     "Gentle-Lamarr": {
         "id": 8, "model": "gpt-5.6-terra", "program": "codex-cli",
         "task": "Map fictional spectrum channels",
-        "role": "Spectrum mapper", "emoji": "🌈", "group": "Orbit Studio", "real": False,
+        "role": "Spectrum mapper", "emoji": "🌈", "group": "Orbit Studio",
     },
     "Steady-Bose": {
         "id": 9, "model": "claude-opus-4-7[1m]", "program": "claude-code",
         "task": "Balance fictional ambient signals",
-        "role": "Signal composer", "emoji": "🎧", "group": "Lumen Studio", "real": False,
+        "role": "Signal composer", "emoji": "🎧", "group": "Lumen Studio",
     },
     "Soft-Galileo": {
         "id": 10, "model": "gpt-5.6-sol", "program": "codex-cli",
         "task": "Review fictional orbital scale cues",
-        "role": "Scale reviewer", "emoji": "🔭", "group": "Signal Lab", "real": False,
+        "role": "Scale reviewer", "emoji": "🔭", "group": "Signal Lab",
     },
     "Clear-Somerville": {
         "id": 11, "model": "claude-sonnet-5", "program": "claude-code",
         "task": "Validate fictional observation notes",
-        "role": "Observation editor", "emoji": "📝", "group": "Orbit Studio", "real": False,
+        "role": "Observation editor", "emoji": "📝", "group": "Orbit Studio",
     },
     "Vivid-Feynman": {
         "id": 12, "model": "gpt-5.6-terra", "program": "codex-cli",
         "task": "Connect fictional exhibit handoffs",
-        "role": "Handoff designer", "emoji": "🔗", "group": "Lumen Studio", "real": False,
+        "role": "Handoff designer", "emoji": "🔗", "group": "Lumen Studio",
     },
 }
 
-REAL_AGENT_NAMES = tuple(name for name, data in AGENTS.items() if data["real"])
-REAL_SESSION_BY_AGENT = {
+LEAD_TERMINAL_LABELS = {
     "Bright-Curie": f"{SESSION_PREFIX}Curie",
     "Swift-Noether": f"{SESSION_PREFIX}Noether",
     "Calm-Turing": f"{SESSION_PREFIX}Turing",
 }
-REAL_SESSION_NAMES = tuple(REAL_SESSION_BY_AGENT[name] for name in REAL_AGENT_NAMES)
 
 CAPTIONS = (
     {"at": 0.0, "text": "ONE TERMINAL"},
@@ -340,10 +335,6 @@ def _status_path(root: Path) -> Path:
     return root / "runtime" / "reel-status.json"
 
 
-def _session_state_path(root: Path) -> Path:
-    return root / "runtime" / "reel-sessions.json"
-
-
 def _printer_state_path(root: Path, name: str) -> Path:
     return root / "runtime" / "printer-states" / f"{name}.json"
 
@@ -364,72 +355,34 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
 
 
-def _real_tmux() -> str:
-    candidate = shutil.which("tmux")
-    if not candidate:
-        raise RuntimeError("tmux is required for the three demo printers")
-    path = str(Path(candidate).resolve())
-    if path.startswith(str(DEFAULT_INSTALL_DIR)):
-        raise RuntimeError("refusing the demo tmux adapter as the real tmux binary")
-    return path
-
-
-def _tmux_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env["TMUX"] = ""
-    return env
-
-
-def _tmux_run(tmux_bin: str, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [tmux_bin, *args], capture_output=True, text=True, timeout=8,
-        check=check, env=_tmux_env(),
-    )
-
-
-def _has_real_session(tmux_bin: str, name: str) -> bool:
-    return _tmux_run(tmux_bin, ["has-session", "-t", f"={name}"], check=False).returncode == 0
-
-
-def _kill_real_sessions(tmux_bin: str, names: tuple[str, ...] = REAL_SESSION_NAMES) -> None:
-    for name in names:
-        if not name.startswith(SESSION_PREFIX):
-            raise RuntimeError(f"refusing non-demo tmux session name: {name}")
-        if _has_real_session(tmux_bin, name):
-            _tmux_run(tmux_bin, ["kill-session", "-t", f"={name}"])
-
-
 def _state_capture(name: str, act_state: str, ctx_used: int) -> str:
     data = AGENTS[name]
+    codex = str(data["program"]).startswith("codex")
     header = (
         f"AgentStack concept reel · {name}\n"
         f"{data['task']}\n\n"
     )
-    if act_state == "work":
-        activity = "• Working (12s • esc to interrupt)"
-    elif act_state == "question":
-        activity = (
-            "Choose the next coordinated rollout\n"
-            "❯ Cross-project handoff\n"
-            "Enter to select · Esc to cancel"
-        )
-    elif act_state == "ask":
-        activity = (
-            "Do you want to approve the coordinated handoff?\n"
-            "❯ 1. Approve and continue\n"
-            "  2. Keep waiting"
-        )
-    elif act_state == "wait":
-        activity = "Coordination checkpoint ready.\nCrunched for 14s"
-    else:
-        raise ValueError(f"unknown act_state: {act_state}")
-    if str(data["program"]).startswith("codex"):
+    if codex:
         status = f"gpt-5.6-sol xhigh · Context {100 - ctx_used}% left · /demo/orbit"
     else:
         family = "Opus 4.7" if "opus" in str(data["model"]) else "Sonnet 5"
         window = "1M" if "opus" in str(data["model"]) else "200K"
         status = f"| {family} | ctx: {ctx_used}% used | ({window} context)"
-    return header + activity + "\n" + status + "\n"
+    if act_state == "question":
+        return (header + status + "\n\nChoose the next coordinated rollout\n"
+                "❯ 1. Cross-project handoff\nEnter to select · Esc to cancel\n")
+    if act_state == "ask":
+        return (header + status + "\n\nWould you like to approve the coordinated handoff?\n"
+                "› Yes, continue\n  No, keep waiting\nPress enter to confirm or esc to cancel\n")
+    if act_state == "work":
+        activity = ("• Working (12s • esc to interrupt)" if codex
+                    else "✽ Coordinating… (12s · ↓ 1.2k tokens)")
+    elif act_state == "wait":
+        activity = "Coordination checkpoint ready.\nCrunched for 14s"
+    else:
+        raise ValueError(f"unknown act_state: {act_state}")
+    prompt = "›" if codex else "❯"
+    return header + activity + "\n" + prompt + "\n" + status + "\n"
 
 
 def _default_capture(name: str) -> str:
@@ -502,73 +455,11 @@ def _create_runtime(root: Path) -> None:
             "events": TIMELINE,
         },
     )
-    _atomic_json(_session_state_path(root), {"version": 0, "sessions": {}})
     _atomic_json(
         _status_path(root),
         {"profile": PROFILE, "phase": "ready", "elapsed": 0.0,
          "caption": _current_caption(0.0), "applied_events": 0},
     )
-
-
-def _create_tmux_adapter(root: Path, real_tmux: str) -> None:
-    bin_dir = root / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    state_path = str(_session_state_path(root))
-    # Use the current interpreter directly.  The dashboard's intentionally
-    # minimal PATH would otherwise resolve /usr/bin/python3; starting that
-    # interpreter once per capture made a 12-node /api/agents poll exceed 3s.
-    adapter = f'''#!{sys.executable}
-import json
-import subprocess
-import sys
-
-STATE_PATH = {state_path!r}
-REAL_TMUX = {real_tmux!r}
-SEP = chr(31)
-
-try:
-    with open(STATE_PATH, encoding="utf-8") as handle:
-        sessions = json.load(handle).get("sessions", {{}})
-except (OSError, ValueError, TypeError):
-    sessions = {{}}
-
-args = sys.argv[1:]
-command = args[0] if args else ""
-if command == "list-sessions":
-    for name, data in sessions.items():
-        print(SEP.join((name, str(data.get("created", 0)), str(data.get("activity", 0)))))
-elif command == "list-panes":
-    for name, data in sessions.items():
-        print(SEP.join((name, "11", str(data.get("cmd", "zsh")), str(data.get("title", "")))))
-elif command == "list-clients":
-    pass
-elif command in ("capture-pane", "has-session"):
-    target_index = args.index("-t") + 1 if "-t" in args else -1
-    raw_target = args[target_index] if target_index >= 0 else ""
-    exact = raw_target.startswith("=")
-    target = raw_target.lstrip("=")
-    data = sessions.get(target)
-    if data is None:
-        raise SystemExit(1)
-    real_target = str(data.get("real_target") or "")
-    if data.get("real") and real_target:
-        real_args = list(args)
-        real_args[target_index] = ("=" if exact else "") + real_target
-        result = subprocess.run([REAL_TMUX, *real_args])
-        raise SystemExit(result.returncode)
-    if command == "has-session":
-        raise SystemExit(0)
-    print(str(data.get("capture", "")), end="")
-else:
-    raise SystemExit(1)
-'''
-    tmux = bin_dir / "tmux"
-    tmux.write_text(adapter, encoding="utf-8")
-    tmux.chmod(0o755)
-    for command in ("launchctl", "pkill", "ttyd"):
-        shim = bin_dir / command
-        shim.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        shim.chmod(0o755)
 
 
 def _create_reel_server(root: Path) -> Path:
@@ -662,82 +553,30 @@ if __name__ == "__main__":
     return wrapper
 
 
-def _write_printer(root: Path, name: str, capture: str) -> None:
-    _atomic_json(_printer_state_path(root, name), {"agent": name, "capture": capture})
+def _write_printer(root: Path, name: str, capture: str, *, active: bool) -> None:
+    is_codex = str(AGENTS[name]["program"]).startswith("codex")
+    marker = "•" if is_codex else "✻"
+    DEMO._write_printer_state(
+        _printer_state_path(root, name), active=active,
+        title=f"{marker} Coordinating fictional observatory work", capture=capture,
+    )
 
 
-def _start_real_sessions(root: Path, real_tmux: str) -> None:
-    collisions = [name for name in REAL_SESSION_NAMES if _has_real_session(real_tmux, name)]
-    if collisions:
-        raise RuntimeError(f"refusing existing tmux sessions: {', '.join(collisions)}")
-    printer = root / "runtime" / "dashboard-demo-printer.py"
-    shutil.copy2(PRINTER_SOURCE, printer)
-    printer.chmod(0o755)
-    created: list[str] = []
-    try:
-        for name in REAL_AGENT_NAMES:
-            session_name = REAL_SESSION_BY_AGENT[name]
-            _write_printer(root, name, _default_capture(name))
-            command = shlex.join(
-                [sys.executable, "-u", str(printer),
-                 "--state-file", str(_printer_state_path(root, name)), "--agent", name]
-            )
-            # CLAUDECODE=1 is deliberately an explicit tmux server env entry.
-            _tmux_run(
-                real_tmux,
-                ["new-session", "-d", "-e", "CLAUDECODE=1", "-s", session_name, command],
-            )
-            created.append(session_name)
-    except Exception:
-        _kill_real_sessions(real_tmux, tuple(created))
-        raise
+def _start_printers(root: Path, client: DEMO.HerdrClient) -> None:
+    _printer_state_path(root, next(iter(AGENTS))).parent.mkdir()
+    for name, data in AGENTS.items():
+        _write_printer(root, name, _default_capture(name), active=False)
+        provider = "codex" if str(data["program"]).startswith("codex") else "claude"
+        DEMO._launch_printer(
+            root, client, name, _printer_state_path(root, name),
+            provider=provider, label=LEAD_TERMINAL_LABELS.get(name),
+        )
+    DEMO._wait_printers(root, client, set(), total=len(AGENTS))
 
 
 def _annotations(root: Path) -> dict[str, Any]:
     raw = _read_json(root / "runtime" / "annotations.json", {"agents": {}})
     return raw if isinstance(raw, dict) and isinstance(raw.get("agents"), dict) else {"agents": {}}
-
-
-def _sessions(root: Path) -> dict[str, Any]:
-    raw = _read_json(_session_state_path(root), {"version": 0, "sessions": {}})
-    return raw if isinstance(raw, dict) and isinstance(raw.get("sessions"), dict) else {"version": 0, "sessions": {}}
-
-
-def _touch_session(root: Path, name: str, *, capture: str | None = None) -> None:
-    payload = _sessions(root)
-    sessions = payload["sessions"]
-    now = int(time.time())
-    data = AGENTS[name]
-    current = sessions.get(name, {})
-    title = "• Coordinating fictional observatory work" if str(data["program"]).startswith("codex") else "✻ Coordinating fictional observatory work"
-    current.update(
-        {
-            "created": int(current.get("created") or now),
-            "activity": now,
-            "cmd": "zsh" if str(data["program"]).startswith("codex") else "claude",
-            "title": title,
-            "capture": capture if capture is not None else current.get("capture", _default_capture(name)),
-            "real": bool(data["real"]),
-            "real_target": REAL_SESSION_BY_AGENT.get(name),
-        }
-    )
-    sessions[name] = current
-    payload["version"] = int(payload.get("version") or 0) + 1
-    _atomic_json(_session_state_path(root), payload)
-    if data["real"]:
-        _write_printer(root, name, str(current["capture"]))
-        if capture is not None:
-            # tmux keeps the previously visible screen in history even after
-            # xterm's ESC[3J.  Work has parser priority, so a stale "esc to
-            # interrupt" would mask a later question/ask.  Wait for the real
-            # printer to redraw, then clear only this owned pane's history.
-            marker = DEMO._read_marker(root)
-            time.sleep(0.18)
-            _tmux_run(
-                str(marker["real_tmux"]),
-                ["clear-history", "-t", REAL_SESSION_BY_AGENT[name]],
-                check=False,
-            )
 
 
 def _message(
@@ -780,8 +619,6 @@ def _message(
             "UPDATE agents SET last_active_ts = ? WHERE id IN (?, ?)",
             (stamp, sender_id, recipient_id),
         )
-    _touch_session(root, sender)
-    _touch_session(root, recipient)
 
 
 def _event_created(
@@ -839,7 +676,7 @@ def _apply_agent_add_batch(
         }
     _atomic_json(root / "runtime" / "annotations.json", annot)
     for name in names:
-        _touch_session(root, name)
+        _write_printer(root, name, _default_capture(name), active=True)
 
 
 def _apply_event(
@@ -878,25 +715,30 @@ def _apply_event(
         return
     name = str(event["agent"])
     capture = _state_capture(name, str(event["act_state"]), int(event["ctx_used"]))
-    _touch_session(root, name, capture=capture)
+    _write_printer(root, name, capture, active=True)
 
 
-def _reset_story(root: Path, anchor: datetime) -> int:
+def _story_agents(at: float) -> set[str]:
+    return {str(event["agent"]) for event in TIMELINE
+            if event["type"] == "agent_add" and float(event["at"]) <= at}
+
+
+def _reset_story(root: Path, anchor: datetime, client: DEMO.HerdrClient) -> int:
     with sqlite3.connect(root / "mail" / "storage.sqlite3", timeout=4) as con:
         con.execute("PRAGMA busy_timeout=4000")
         con.execute("DELETE FROM message_recipients")
         con.execute("DELETE FROM messages")
         con.execute("DELETE FROM agents")
     _atomic_json(root / "runtime" / "annotations.json", {"agents": {}})
-    _atomic_json(_session_state_path(root), {"version": 0, "sessions": {}})
-    for name in REAL_AGENT_NAMES:
-        _write_printer(root, name, _default_capture(name))
+    for name in AGENTS:
+        _write_printer(root, name, _default_capture(name), active=False)
     applied = 0
     for ordinal, event in enumerate(TIMELINE, start=1):
         if float(event["at"]) > 0:
             break
         _apply_event(root, event, anchor, ordinal)
         applied += 1
+    DEMO._wait_printers(root, client, _story_agents(0), total=len(AGENTS))
     _atomic_json(
         _status_path(root),
         {"profile": PROFILE, "phase": "ready", "elapsed": 0.0,
@@ -940,16 +782,9 @@ def _reel_down(root: Path) -> dict[str, Any]:
         return {"ok": True, "removed": False, "install_dir": str(root)}
     marker = _read_marker(root)
     DEMO._stop_owned_process(root, marker)
-    real_tmux = str(marker.get("real_tmux") or _real_tmux())
-    recorded = tuple(marker.get("real_sessions") or ())
-    if recorded != REAL_SESSION_NAMES:
-        raise RuntimeError("refusing tmux cleanup: ownership marker session list changed")
-    _kill_real_sessions(real_tmux, recorded)
+    DEMO._stop_terminal_server(marker)
     DEMO._remove_owned_entries(root)
-    return {
-        "ok": True, "removed": True, "install_dir": str(root),
-        "removed_tmux_sessions": list(recorded),
-    }
+    return {"ok": True, "removed": True, "install_dir": str(root)}
 
 
 def up(root: Path, port: int) -> dict[str, Any]:
@@ -962,15 +797,10 @@ def up(root: Path, port: int) -> dict[str, Any]:
     else:
         DEMO._reset(root)
     DEMO._assert_port_available(port)
-    real_tmux = _real_tmux()
     root.mkdir(parents=True)
     (root / "home").mkdir()
     marker = DEMO._write_marker(root, port)
-    marker.update(
-        profile=PROFILE, real_tmux=real_tmux,
-        real_sessions=list(REAL_SESSION_NAMES),
-        real_session_by_agent=REAL_SESSION_BY_AGENT,
-    )
+    marker["profile"] = PROFILE
     DEMO._update_marker(root, marker)
     process: subprocess.Popen[bytes] | None = None
     try:
@@ -978,10 +808,11 @@ def up(root: Path, port: int) -> dict[str, Any]:
         (root / "project").mkdir(parents=True, exist_ok=True)
         _create_database(root)
         _create_runtime(root)
-        _create_tmux_adapter(root, real_tmux)
-        _start_real_sessions(root, real_tmux)
+        DEMO._create_command_shims(root)
+        client = DEMO._start_terminal_server(root, marker)
+        _start_printers(root, client)
         anchor = datetime.now(timezone.utc)
-        _reset_story(root, anchor)
+        _reset_story(root, anchor, client)
         wrapper = _create_reel_server(root)
         launcher_log = (root / "runtime" / "launcher.log").open("ab")
         try:
@@ -1000,12 +831,11 @@ def up(root: Path, port: int) -> dict[str, Any]:
         return {
             "ok": True,
             "url": _network_url(port),
-            "terminal_session": REAL_SESSION_BY_AGENT[REAL_AGENT_NAMES[0]],
+            "terminal_session": LEAD_TERMINAL_LABELS["Bright-Curie"],
             "install_dir": str(root),
             "dashboard_url": f"http://127.0.0.1:{port}",
             "orrery_mail_db": str(root / "mail" / "storage.sqlite3"),
-            "real_tmux_sessions": list(REAL_SESSION_NAMES),
-            "tmux_session_by_agent": REAL_SESSION_BY_AGENT,
+            "terminal_workspace_by_agent": LEAD_TERMINAL_LABELS,
             "initial": initial,
             "play": f"{Path(__file__).resolve()} play --install-dir {root}",
             "cleanup": f"{Path(__file__).resolve()} down --install-dir {root}",
@@ -1014,23 +844,16 @@ def up(root: Path, port: int) -> dict[str, Any]:
         if process is not None:
             try:
                 current = DEMO._read_marker(root)
-                DEMO._stop_owned_process(root, current)
+                DEMO._stop_owned_process(root, current, process=process)
+                current["server_pid"] = None
+                DEMO._update_marker(root, current)
             except Exception:
                 pass
         try:
-            _kill_real_sessions(real_tmux)
+            DEMO._stop_terminal_server(marker)
         except Exception:
             pass
         raise
-
-
-def _capture_real(tmux_bin: str, name: str) -> str:
-    result = _tmux_run(
-        # capture-pane takes a pane target; unlike has-session/kill-session it
-        # does not accept tmux's exact-session '=' prefix.
-        tmux_bin, ["capture-pane", "-p", "-J", "-t", name, "-S", "-45"],
-    )
-    return result.stdout
 
 
 def _sample(port: int, since: int) -> tuple[int, set[str], int]:
@@ -1051,7 +874,8 @@ def play(root: Path, port: int | None) -> dict[str, Any]:
     if port is not None and actual_port != int(marker["port"]):
         raise ValueError(f"port mismatch: marker has {marker['port']}, argument has {port}")
     anchor = datetime.now(timezone.utc)
-    applied = _reset_story(root, anchor)
+    client = DEMO._demo_client(marker)
+    applied = _reset_story(root, anchor, client)
     start = time.monotonic()
     since = int(anchor.timestamp()) - 2
     next_sample = start
@@ -1153,7 +977,8 @@ def frame(root: Path, port: int | None, at: float) -> dict[str, Any]:
     marker = _read_marker(root)
     actual_port = DEMO._validate_port(int(port if port is not None else marker["port"]))
     anchor = datetime.now(timezone.utc) - timedelta(seconds=at)
-    applied = _reset_story(root, anchor)
+    client = DEMO._demo_client(marker)
+    applied = _reset_story(root, anchor, client)
     for ordinal, event in enumerate(TIMELINE, start=1):
         offset = float(event["at"])
         if offset <= 0:
@@ -1162,6 +987,7 @@ def frame(root: Path, port: int | None, at: float) -> dict[str, Any]:
             break
         _apply_event(root, event, anchor, ordinal)
         applied += 1
+    DEMO._wait_printers(root, client, _story_agents(at), total=len(AGENTS))
     _atomic_json(
         _status_path(root),
         {"profile": PROFILE, "phase": "frame", "elapsed": round(at, 3),
@@ -1197,24 +1023,29 @@ def _verify_snapshot(root: Path, port: int, *, expect_final: bool) -> dict[str, 
             raise RuntimeError(
                 f"expected {EXPECTED_MESSAGES} comet messages, got {len(messages.get('messages', []))}"
             )
-    real_tmux = str(_read_marker(root)["real_tmux"])
+    client = DEMO._demo_client(_read_marker(root))
+    registry = DEMO.AgentBindings(root / "runtime", client)
     captures: dict[str, int] = {}
-    for name in REAL_AGENT_NAMES:
-        session_name = REAL_SESSION_BY_AGENT[name]
-        if not _has_real_session(real_tmux, session_name):
-            raise RuntimeError(f"real tmux printer is missing: {session_name}")
-        env = _tmux_run(real_tmux, ["show-environment", "-t", f"={session_name}", "CLAUDECODE"])
-        if "CLAUDECODE=1" not in env.stdout:
-            raise RuntimeError(f"CLAUDECODE safety env missing from {session_name}")
-        capture = _capture_real(real_tmux, session_name)
-        if "AgentStack concept reel" not in capture:
-            raise RuntimeError(f"real tmux printer is empty: {session_name}")
+    for name in LEAD_TERMINAL_LABELS:
+        binding_name = name if name in expected_names else f"pending-orrery-resume-demo-{name}"
+        binding = registry.resolve(binding_name)
+        if binding is None:
+            raise RuntimeError(f"Herdr printer is missing: {name}")
+        saved = binding["target"]
+        target = client.target(
+            saved["terminal_id"], pane_hint=saved["pane_id"],
+            expected_pid=saved["pid"], expected_start=saved["process_start"],
+        )
+        # The printer binds itself after checking CLAUDECODE and displaying its frame.
+        capture = client.read(target)
+        if f"AgentStack concept reel · {name}" not in capture:
+            raise RuntimeError(f"Herdr printer is empty: {name}")
         captures[name] = len(capture.rstrip().splitlines())
     return {
         "agent_count": len(agents), "graph_node_count": len(graph_names),
         "spawn_count": len(graph.get("spawn", [])),
         "message_count": len(messages.get("messages", [])),
-        "real_tmux_capture_lines": captures,
+        "herdr_capture_lines": captures,
     }
 
 
@@ -1233,8 +1064,8 @@ def status(root: Path, port: int | None) -> dict[str, Any]:
         "ok": True, "url": _network_url(actual_port),
         "dashboard_url": f"http://127.0.0.1:{actual_port}",
         "orrery_mail_db": str(root / "mail" / "storage.sqlite3"),
-        "terminal_session": REAL_SESSION_BY_AGENT[REAL_AGENT_NAMES[0]],
-        "tmux_session_by_agent": REAL_SESSION_BY_AGENT,
+        "terminal_session": LEAD_TERMINAL_LABELS["Bright-Curie"],
+        "terminal_workspace_by_agent": LEAD_TERMINAL_LABELS,
         "story": DEMO._get_json(actual_port, "/api/demo-reel"),
     }
 
@@ -1245,7 +1076,7 @@ def timeline_payload() -> dict[str, Any]:
         "primitive_types": sorted(EVENT_TYPES),
         "captions": CAPTIONS,
         "events": TIMELINE,
-        "tmux_session_by_agent": REAL_SESSION_BY_AGENT,
+        "terminal_workspace_by_agent": LEAD_TERMINAL_LABELS,
         "max_spawn_depth": MAX_SPAWN_DEPTH,
         "intra_cluster_mail_count": INTRA_CLUSTER_MAILS,
         "cross_cluster_mail_count": CROSS_CLUSTER_MAILS,
@@ -1255,7 +1086,7 @@ def timeline_payload() -> dict[str, Any]:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    up_parser = sub.add_parser("up", help="prepare isolated dashboard, DB, and three tmux printers")
+    up_parser = sub.add_parser("up", help="prepare the isolated dashboard, database, and Herdr printers")
     up_parser.add_argument("--install-dir", default=str(DEFAULT_INSTALL_DIR))
     up_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     play_parser = sub.add_parser("play", help="reset and run the real-time 54-second story")
@@ -1271,7 +1102,7 @@ def _parser() -> argparse.ArgumentParser:
     status_parser = sub.add_parser("status", help="print ORRERY endpoints and current reel state")
     status_parser.add_argument("--install-dir", default=str(DEFAULT_INSTALL_DIR))
     status_parser.add_argument("--port", type=int)
-    down_parser = sub.add_parser("down", help="remove only marker-owned demo data and tmux sessions")
+    down_parser = sub.add_parser("down", help="remove marker-owned demo data and stop its Herdr server")
     down_parser.add_argument("--install-dir", default=str(DEFAULT_INSTALL_DIR))
     sub.add_parser("timeline", help="print the declarative story JSON")
     return parser

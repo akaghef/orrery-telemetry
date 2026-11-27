@@ -349,7 +349,7 @@ class RuntimeDelivery(RuntimeFiles):
             live = any(not row.get('ended') for _, row in self.live_rows(launch_id))
             ready = verified and phase == 'running' and live
             if saved.get('execution'):
-                ready=ready and saved['execution']['outcome']['state']=='pending' and any(self.api['runtime_tmux_api']()['runner_provider'](row,saved,api=self.api) for _,row in self.live_rows(launch_id) if not row.get('ended'))
+                ready=ready and saved['execution']['outcome']['state']=='pending' and any(self.api['runtime_herdr_api']()['runner_provider'](row,saved,api=self.api) for _,row in self.live_rows(launch_id) if not row.get('ended'))
             unknown = phase in ('exec-unknown', 'abandoned') or self.ending_incomplete(saved)
             if saved.get('execution') and phase=='running' and not ready:unknown=True
             ended_execution=(saved.get('execution') or {}).get('outcome',{}).get('state') in ('exited','not-started')
@@ -378,7 +378,7 @@ class RuntimeDelivery(RuntimeFiles):
                 self.fail('CAPABILITY_UNAVAILABLE')
             c.output_plan()
             provider_home = self.directory(c.runtime_dir / 'provider-home' / provider)
-            # Provider availability is checked before window RPC or tmux effects.
+            # Provider availability is checked before window RPC or terminal effects.
             command = os.environ.get('AGENTSTACK_'+provider.upper()+'_BIN') or {'claude':'claude','codex':'codex','gemini':'agy','daemon':sys.executable}[provider]
             if shutil.which(command) is None:
                 self.fail('PROVIDER_UNAVAILABLE')
@@ -416,7 +416,7 @@ class RuntimeDelivery(RuntimeFiles):
             if action not in ('abandon','confirmed-running','confirmed-ended'):
                 self.fail('ARGUMENTS_UNSUPPORTED')
             lives = self.live_rows(row['launch_id'])
-            proved=bool(row.get('execution')) and any(self.api['runtime_tmux_api']()['runner_provider'](live,row,api=self.api) for _,live in lives if not live.get('ended'))
+            proved=bool(row.get('execution')) and any(self.api['runtime_herdr_api']()['runner_provider'](live,row,api=self.api) for _,live in lives if not live.get('ended'))
             provider_present=any(live.get('process_start') not in (None,'absent')
                 and self.api['process_start'](live.get('pid'))==live['process_start'] for _,live in lives if not live.get('ended'))
             if row['phase'] not in ('exec-unknown','abandoned','ended') and not (row['phase']=='running' and row.get('execution') and not proved):self.fail('LAUNCH_OUTCOME_UNKNOWN')
@@ -875,60 +875,52 @@ class RuntimeDelivery(RuntimeFiles):
             args.append(prompt + ('\n\n'+tool_prompt if tool_prompt else ''))
         return args
 
-    def launch_command(self, *args):
-        """Creation and admission always use the same private explicit endpoint."""
-        c=self.client;tmux=self.api['runtime_tmux_api']()
-        path=tmux['global_socket'](Path(c.config['agentstack_home']),c.binding['expected_server_instance_id'],create=True)
-        before=tmux['lstat_if_present'](path)
-        if before is not None:tmux['validate_socket'](path)
-        def invoke(command):
-            return subprocess.run(['tmux','-S',str(path),*command],capture_output=True,text=True,
-                timeout=5,env={k:v for k,v in os.environ.items() if k not in ('TMUX','TMUX_PANE')})
-        stale=False
-        if before is not None and args and args[0]=='new-session':
-            probe=invoke(('list-sessions','-F','#{session_name}'))
-            stale=bool(probe.returncode and tmux['module_api']('legacy_consumer')['server_absent'](probe))
-            if probe.returncode and not stale:self.fail('TMUX_TARGET_UNAVAILABLE')
-            current=tmux['lstat_if_present'](path)
-            if current is None or (before.st_dev,before.st_ino)!=(current.st_dev,current.st_ino):self.fail('TMUX_SOCKET_CHANGED')
-            tmux['validate_socket'](path)
-        result=invoke(args)
-        after=tmux['lstat_if_present'](path)
-        if after is not None:
-            tmux['validate_socket'](path)
-            if before is not None and not stale and (before.st_dev,before.st_ino)!=(after.st_dev,after.st_ino):self.fail('TMUX_SOCKET_CHANGED')
-        elif before is not None:
-            # tmux removes a stale socket when list-sessions confirms there is
-            # no server. This is absence, not replacement of a live endpoint.
-            absent=(args==('list-sessions','-F','#{session_name}') and result.returncode
-                and tmux['module_api']('legacy_consumer')['server_absent'](result))
-            if not absent:self.fail('TMUX_SOCKET_CHANGED')
-        return result
+    def terminal_transport(self, *, create=False):
+        return self.api['runtime_herdr_api']()['client'](self.client.config,create=create)
 
-    def occupied_names(self):
-        reply=self.launch_command('list-sessions','-F','#{session_name}')
-        if reply.returncode:
-            # Only a missing endpoint is absence. Permissions and an existing
-            # unresponsive endpoint never authorize another shell.
-            tmux=self.api['runtime_tmux_api']();c=self.client
-            path=tmux['global_socket'](Path(c.config['agentstack_home']),c.binding['expected_server_instance_id'])
-            if tmux['lstat_if_present'](path) is not None and not tmux['module_api']('legacy_consumer')['server_absent'](reply):self.fail('TMUX_TARGET_UNAVAILABLE')
-            return []
-        return reply.stdout.splitlines()
+    def occupied_names(self, transport=None):
+        if transport is None:
+            c=self.client
+            herdr=self.api['runtime_herdr_api']()
+            path=herdr['global_socket'](c.config['agentstack_home'], c.binding['expected_server_instance_id'])
+            if herdr['lstat_if_present'](path) is None:
+                return []
+            transport=self.terminal_transport()
+        names=[]
+        for workspace in transport.snapshot()['workspaces']:
+            label=workspace.get('label')
+            if label is not None and not isinstance(label,str):
+                self.fail('HERDR_RESPONSE_INVALID')
+            if label:
+                names.append(label)
+        return names
 
     def create_wrapper(self,row,provider_session_id=None):
         args=[sys.executable,str(Path(__file__).with_name('runtime_client.py')),'--context',str(self.client.path),'--',
               'execute-launch',row['launch_id'],row['receipt_nonce']]
-        if provider_session_id:args.append(provider_session_id)
-        try:
-            result=self.launch_command('new-session','-d','-s',self.client.identity['name'],'-c',row['cwd'],'exec '+__import__('shlex').join(args))
-        except (OSError,subprocess.SubprocessError):
-            # Delivery of the command is uncertain. Retain this launch/nonce;
-            # never turn a lost acknowledgement into a fresh launch.
-            self.fail('LAUNCH_OUTCOME_UNKNOWN')
-        if result.returncode:
-            if any(x.casefold()==self.client.identity['name'].casefold() for x in self.occupied_names()):self.fail('TMUX_SESSION_NAME_CONFLICT')
-            self.fail('LAUNCH_OUTCOME_UNKNOWN')
+        if provider_session_id:
+            args.append(provider_session_id)
+        herdr=self.api['runtime_herdr_api']()
+        c=self.client
+        path=herdr['global_socket'](c.config['agentstack_home'],c.binding['expected_server_instance_id'],create=True)
+        mutex=path.parent/'launch.lock'
+        with self.api['operation_inode'](mutex):
+            if self.launch()!=row:
+                self.fail('LAUNCH_RECEIPT_MISMATCH')
+            transport=self.terminal_transport(create=True)
+            name=c.identity['name']
+            if any(other.casefold()==name.casefold() for other in self.occupied_names(transport)):
+                self.fail('HERDR_SESSION_NAME_CONFLICT')
+            if self.launch()!=row:
+                self.fail('LAUNCH_RECEIPT_MISMATCH')
+            try:
+                allowed=('PATH','AGENTSTACK_CLAUDE_BIN','AGENTSTACK_CODEX_BIN','AGENTSTACK_GEMINI_BIN',
+                         'AGENTSTACK_HERDR_BIN')
+                env={key:os.environ[key] for key in allowed if key in os.environ}
+                transport.launch(name,row['cwd'],args,env=env)
+            except (OSError,RuntimeError,subprocess.SubprocessError) as exc:
+                # A missing acknowledgement never authorizes another launch.
+                raise self.error('LAUNCH_OUTCOME_UNKNOWN') from exc
 
     def retry_launch(self,request):
         c=self.client
@@ -937,56 +929,58 @@ class RuntimeDelivery(RuntimeFiles):
             if row['launch_id']!=request['launch_id'] or self.state_digest('launch',row['launch_id'],row)!=request['expected_state_sha256']:
                 self.fail('RESOLUTION_DIGEST_MISMATCH')
             if row['phase'] not in ('planned','gated','running'):self.fail('LAUNCH_OUTCOME_UNKNOWN')
-            names=self.occupied_names();name=c.identity['name']
-            if any(x.casefold()==name.casefold() for x in names):
-                if name not in names:self.fail('TMUX_SESSION_NAME_CONFLICT')
-                live_dir=c.runtime_dir/'live-sessions';found=[]
+            if row.get('tmux_transport'):
+                self.fail('LAUNCH_OUTCOME_UNKNOWN')
+            names=self.occupied_names()
+            name=c.identity['name']
+            if any(value.casefold()==name.casefold() for value in names):
+                if [value for value in names if value.casefold()==name.casefold()] != [name]:
+                    self.fail('HERDR_SESSION_NAME_CONFLICT')
+                live_dir=c.runtime_dir/'live-sessions'
+                found=[]
+                matching_receipt=False
                 if live_dir.exists():
                     self.api['safe_private_directory'](live_dir)
                     for path in live_dir.iterdir():
                         live=self.api['read_json'](path)
                         if live.get('launch_id')!=row['launch_id']:continue
                         if live.get('receipt_nonce')!=row['receipt_nonce']:self.fail('LAUNCH_RECEIPT_MISMATCH')
-                        if live.get('agent_id')!=c.identity['agent_id'] or any(live.get(k)!=v for k,v in c.binding.items()):self.fail('GLOBAL_TARGET_OWNERSHIP_UNKNOWN')
-                        tmux=self.api['runtime_tmux_api']()
-                        path=tmux['global_socket'](Path(c.config['agentstack_home']),c.binding['expected_server_instance_id'])
-                        candidate=tmux['live_target'](live,c.config,row,api=self.api,endpoints=[('global-instance',tmux['Transport'](path,binary='tmux'))])
+                        matching_receipt=True
+                        if live.get('agent_id')!=c.identity['agent_id'] or any(live.get(k)!=v for k,v in c.binding.items()):
+                            self.fail('GLOBAL_TARGET_OWNERSHIP_UNKNOWN')
+                        herdr=self.api['runtime_herdr_api']()
+                        candidate=herdr['live_target'](live,c.config,row,api=self.api)
                         if candidate is not None:found.append(candidate)
+                if not matching_receipt:
+                    self.fail('HERDR_SESSION_NAME_CONFLICT')
                 if len(found)!=1:
-                    for path in live_dir.iterdir() if live_dir.exists() else ():
-                        live=self.read(path)
-                        if live.get('launch_id')!=row['launch_id']:continue
-                        tmux=self.api['runtime_tmux_api']()
-                        path=tmux['global_socket'](Path(c.config['agentstack_home']),c.binding['expected_server_instance_id'])
-                        for transport in [tmux['Transport'](path,binary='tmux')]:
-                            actual=tmux['panes'](transport,pane=live.get('pane_id'))
-                            if any(x['pid']!=tmux['pane_process'](live,row) for x in actual):self.fail('TMUX_SESSION_NAME_CONFLICT')
-                    self.fail('TMUX_TARGET_CHANGED')
+                    self.fail('HERDR_TARGET_CHANGED')
                 return {'ok':True,'launch_id':row['launch_id'],'prepared':True,'runtime_ready':row['phase']=='running','phase':row['phase'],'reason':None}
             if row['phase']=='running' or row.get('execution'):self.fail('LAUNCH_OUTCOME_UNKNOWN')
             self.bind_window()
-            row=self.launch();row.update(phase='gated',tmux_transport='global-instance')
+            row=self.launch();row.update(phase='gated',terminal_transport='global-instance')
             self.save(self.launch_path,row,'launch_intent')
-            self.create_wrapper(row)
-            return {'ok':True,'launch_id':row['launch_id'],'prepared':True,'runtime_ready':False,'phase':'gated','reason':None}
+        self.create_wrapper(row)
+        return {'ok':True,'launch_id':row['launch_id'],'prepared':True,'runtime_ready':False,'phase':'gated','reason':None}
 
     def start(self, provider, cwd, *, detached=False, launch_kind='startup', provider_session_id=None):
         c=self.client
         if provider=='gemini' and (not c.outputs['child'].exists() or not c.outputs['task'].exists()):self.fail('GEMINI_INTERACTIVE_RUNTIME_UNSUPPORTED')
         if provider=='codex':self.codex_trust()
         name=c.identity['name']
-        if detached and (not name or any(x in name for x in ('.',':','\r','\n','\0'))):self.fail('TMUX_TARGET_INPUT_INVALID')
+        if detached and (not name or any(x in name for x in ('.',':','\r','\n','\0'))):self.fail('HERDR_TARGET_INPUT_INVALID')
         row=self.prepare_launch(provider,launch_kind=launch_kind,cwd=cwd)
         self.provider_command(row,provider_session_id)
-        if detached and any(x.casefold()==c.identity['name'].casefold() for x in self.occupied_names()):self.fail('TMUX_SESSION_NAME_CONFLICT')
-        if not detached and os.environ.get('TMUX'):
-            # Never inject a new global identity into an ordinary default pane.
-            path=self.api['runtime_tmux_api']()['global_socket'](Path(c.config['agentstack_home']),c.binding['expected_server_instance_id'])
-            if os.environ['TMUX'].rsplit(',',2)[0]!=str(path):self.fail('GLOBAL_TMUX_REQUIRED')
+        if detached and any(x.casefold()==c.identity['name'].casefold() for x in self.occupied_names()):self.fail('HERDR_SESSION_NAME_CONFLICT')
+        if not detached and os.environ.get('HERDR_PANE_ID'):
+            # The dedicated global instance marker must confirm the actual
+            # terminal before any standalone execution in a pane.
+            self.api['runtime_herdr_api']()['current_terminal'](
+                c.config,os.getpid())
         self.bind_window()
         with c.operation_mutex():
             row=self.launch();row['phase']='gated'
-            if detached:row['tmux_transport']='global-instance'
+            if detached:row['terminal_transport']='global-instance'
             self.save(self.launch_path,row,'launch_intent')
         if detached:self.create_wrapper(row,provider_session_id)
         else:raise SystemExit(self.execute(row['launch_id'],row['receipt_nonce'],provider_session_id))
@@ -997,18 +991,16 @@ class RuntimeDelivery(RuntimeFiles):
         row=self.launch()
         if row['launch_id']!=launch_id or row['receipt_nonce']!=nonce or row['phase']!='gated':
             self.fail('LAUNCH_RECEIPT_MISMATCH')
-        if row.get('tmux_transport')=='global-instance':
-            tmux=self.api['runtime_tmux_api']()
-            path=tmux['global_socket'](Path(c.config['agentstack_home']),c.binding['expected_server_instance_id'])
-            if os.environ.get('TMUX','').rsplit(',',2)[0]!=str(path):self.fail('GLOBAL_TMUX_REQUIRED')
-            channel=tmux['Transport'](path,binary='tmux')
-            panes=tmux['panes'](channel,pane=os.environ.get('TMUX_PANE'))
-            if len(panes)!=1 or panes[0]['pid']!=os.getpid() or panes[0]['session']!=c.identity['name']:self.fail('TMUX_TARGET_CHANGED')
-            # new-session is atomic only for exact spelling. A case alias can
-            # arrive after the parent preflight, before this wrapper executes.
+        if row.get('tmux_transport'):
+            self.fail('GLOBAL_HERDR_REQUIRED')
+        if row.get('terminal_transport')=='global-instance':
+            herdr=self.api['runtime_herdr_api']()
+            if herdr['current_terminal'](c.config,os.getpid()) is None:
+                self.fail('GLOBAL_HERDR_REQUIRED')
             name=c.identity['name']
             occupied=[value for value in self.occupied_names() if value.casefold()==name.casefold()]
-            if occupied!=[name]:self.fail('TMUX_SESSION_NAME_CONFLICT')
+            if occupied!=[name]:
+                self.fail('HERDR_SESSION_NAME_CONFLICT')
         self.launch_task(row,send_mail=True)
         with c.operation_mutex():
             row=self.launch()
@@ -1174,7 +1166,7 @@ class RuntimeDelivery(RuntimeFiles):
                         else self.api['provider_ancestor'](runner_pid=row['execution']['runner']['pid']))
                 pid=int(pid) if str(pid).isdigit() else None
                 evidence={'pid':pid,'process_start':self.api['process_start'](pid)}
-                if not self.api['runtime_tmux_api']()['runner_provider'](evidence,row,api=self.api):self.fail('SESSION_LIVENESS_UNKNOWN')
+                if not self.api['runtime_herdr_api']()['runner_provider'](evidence,row,api=self.api):self.fail('SESSION_LIVENESS_UNKNOWN')
                 payload={**payload,'provider_pid':pid}
             if row['provider']=='codex':
                 if self.provider_header(payload.get('transcript_path','')) != payload.get('session_id'):
@@ -1182,7 +1174,7 @@ class RuntimeDelivery(RuntimeFiles):
             observed = c.call('whois')
             observed.update({k:c.identity[k] for k in ('window_row_id','window_uuid') if k in c.identity})
             c.record_session({**payload,'tool_response':observed})
-            evidence=c.record_live(payload,refresh=True)
+            evidence=c.record_live(payload,refresh=True,launch=row)
             evidence.update(launch_id=row['launch_id'],receipt_nonce=row['receipt_nonce'])
             path=c.runtime_dir/'live-sessions'/(payload['session_id']+'.json')
             self.api['atomic_json'](path,evidence)
@@ -1312,6 +1304,7 @@ class RuntimeDelivery(RuntimeFiles):
                 with c.fence():
                     for name,live in lives:
                         if live.get('receipt_nonce')!=row['receipt_nonce']:self.fail('LAUNCH_RECEIPT_MISMATCH')
+                        matching_receipt=True
                         self.api['atomic_json'](c.runtime_dir/'live-sessions'/name,{**live,'ended':True})
                     term={**term,'phase':'ended'}
                     self.save(self.launch_path,{**row,'phase':'ended','termination':term},'launch_intent')
@@ -1493,16 +1486,17 @@ class RuntimeDelivery(RuntimeFiles):
             return sorted(mids)
         finally:os.close(descriptor)
 
-    def tmux_target(self):
-        row=self.launch()
-        if row['phase']!='running':return None
-        for _,live in reversed(self.live_rows(row['launch_id'])):
-            pane=live.get('pane_id')
-            if not pane or live.get('ended'):continue
-            state, target, _ = self.api['pane_evidence'](live,snapshot={'context':self.client.config,'launch':row})
-            if state == 'live':
-                found=self.api['runtime_tmux_api']()['live_target'](live,self.client.config,row,api=self.api)
-                if found:return found
+    def terminal_target(self):
+        launch=self.launch()
+        if launch['phase']!='running':
+            return None
+        herdr=self.api['runtime_herdr_api']()
+        for _,live in reversed(self.live_rows(launch['launch_id'])):
+            if not live.get('terminal') or live.get('ended'):
+                continue
+            found=herdr['live_target'](live,self.client.config,launch,api=self.api)
+            if found:
+                return (*found,live)
         return None
 
     def deliver_persistent(self, mid):
@@ -1535,18 +1529,26 @@ class RuntimeDelivery(RuntimeFiles):
         except (OSError,ValueError,TypeError):
             return self.callback(mid,prepared['attempt_id'])
 
-    def deliver_tmux(self, mid):
-        matched=self.tmux_target()
-        target=matched[1]['pane_id'] if matched else None
-        prepared=self.prepare(mid,'tmux',admissible=target is not None)
+    def deliver_terminal(self, mid):
+        matched=self.terminal_target()
+        prepared=self.prepare(mid,'herdr',admissible=matched is not None)
         if prepared['state']!='handoff':return prepared
-        transport=matched[0]
+        transport,target,pinned=matched
+        herdr=self.api['runtime_herdr_api']()
         try:
             def admitted():
-                current=self.tmux_target()
-                return bool(current and current[0].path==transport.path and current[1]==matched[1])
-            submit=self.api['runtime_tmux_api']()['module_api']('pane_submission')['submit']
-            result=submit(transport.command,admitted,target,prepared['notification'])
+                launch=self.launch()
+                if (launch['phase']!='running'
+                        or any(launch[key]!=pinned[key] for key in ('launch_id','receipt_nonce'))):
+                    return False
+                # Keep the saved ORRERY identity current before handing even one
+                # operation to the editor. The native editor API separately
+                # checks server epoch, terminal and revision for each write.
+                return (any(live==pinned for _,live in self.live_rows(launch['launch_id']))
+                        and herdr['runner_provider'](pinned,launch,api=self.api))
+            submission=herdr['module_api']('pane_submission')
+            editor=submission['HerdrEditor'](transport,target,admit=admitted)
+            result=submission['submit_terminal'](editor,admitted,prepared['notification'])
             return self.callback(mid,prepared['attempt_id'],confirmed=result=='accepted',known_failure=result=='refused')
         except (OSError,RuntimeError,subprocess.TimeoutExpired):
             return self.callback(mid,prepared['attempt_id'])
@@ -1698,7 +1700,7 @@ def watch_routes(consumer, clients_parent, binding, api, errors):
             for mid in delivery.hints():
                 try:
                     if persistent:delivery.deliver_persistent(mid)
-                    else:delivery.deliver_tmux(mid)
+                    else:delivery.deliver_terminal(mid)
                 except (api['ClientError'],OSError,ValueError,KeyError,TypeError) as exc:delivery.report_error(mid,exc)
             errors.pop(folder.name,None)
         except (api['ClientError'],OSError,ValueError,KeyError,TypeError) as exc:

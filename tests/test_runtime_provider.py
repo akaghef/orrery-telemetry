@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from dashboard.providers.base import ActionResult, RuntimeProvider, RuntimeSnapshot
-from dashboard.providers.tmux import TmuxRuntimeProvider
+from dashboard.providers.herdr import HerdrRuntimeProvider
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "tmux-runtimes.json"
@@ -14,8 +14,8 @@ def _fixture_state() -> dict:
     return json.loads(FIXTURE.read_text(encoding="utf-8"))
 
 
-def test_tmux_provider_satisfies_runtime_contract_without_real_tmux():
-    provider = TmuxRuntimeProvider(state_loader=_fixture_state, action_handlers={})
+def test_herdr_provider_satisfies_runtime_contract():
+    provider = HerdrRuntimeProvider(state_loader=_fixture_state, action_handlers={})
 
     assert isinstance(provider, RuntimeProvider)
     snapshots = provider.list_runtimes()
@@ -31,14 +31,14 @@ def test_tmux_provider_satisfies_runtime_contract_without_real_tmux():
     assert snapshots[0].capabilities == frozenset({"open", "wake", "kill"})
 
 
-def test_tmux_provider_delegates_actions_unchanged():
+def test_herdr_provider_delegates_actions_unchanged():
     calls: list[str] = []
 
     def open_runtime(external_id: str) -> dict:
         calls.append(external_id)
         return {"ok": True, "adapter": "test-terminal"}
 
-    provider = TmuxRuntimeProvider(
+    provider = HerdrRuntimeProvider(
         state_loader=lambda: {},
         action_handlers={"open": open_runtime},
     )
@@ -50,8 +50,8 @@ def test_tmux_provider_delegates_actions_unchanged():
     assert calls == ["sample-agent"]
 
 
-def test_tmux_provider_rejects_unadvertised_action():
-    provider = TmuxRuntimeProvider(state_loader=lambda: {}, action_handlers={})
+def test_herdr_provider_rejects_unadvertised_action():
+    provider = HerdrRuntimeProvider(state_loader=lambda: {}, action_handlers={})
     result = provider.perform("sample-agent", "interrupt")
     assert result.ok is False
-    assert result.error == "unsupported tmux action: interrupt"
+    assert result.error == "unsupported Herdr action: interrupt"

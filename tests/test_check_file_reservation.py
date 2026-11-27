@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -17,6 +18,7 @@ from typing import Any
 
 
 from _installed_client_payload import copy_client_library
+from _herdr_fixture import running_herdr, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "hooks" / "check-file-reservation.sh"
@@ -173,8 +175,9 @@ class ReservationHookTests(unittest.TestCase):
                 "MCP_AGENT_MAIL_TOKEN",
                 "FILE_RESERVATION_RENEW_SECONDS",
                 "FILE_RESERVATION_RETRY_DELAY_SECONDS",
-                "TMUX",
-                "TMUX_PANE",
+                "HERDR_ENV",
+                "HERDR_PANE_ID",
+                "HERDR_SOCKET_PATH",
             }:
                 env.pop(name, None)
         env.update(
@@ -205,16 +208,18 @@ class ReservationHookTests(unittest.TestCase):
         *,
         bearer: str = "",
         agent_name: str | None = "PluckyEinstein",
-        tmux_pane: str | None = None,
-        metadata_agent: str | None = None,
+        terminal_label: str | None = None,
+        terminal_owner: str | None = None,
+        stale_agent: str | None = None,
+        inside_terminal: bool = True,
         install_resolver: bool = False,
         resolver_bytes: bytes | None = None,
-        tmux_session_agent: str | None = None,
         file_path: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        root = root.resolve()
         runtime = root / "runtime"
-        hooks = root / "isolated-hooks"
-        runtime.mkdir(exist_ok=True)
+        hooks = root / ("hooks" if terminal_label is not None else "isolated-hooks")
+        runtime.mkdir(mode=0o700, exist_ok=True)
         hooks.mkdir(exist_ok=True)
         if install_resolver:
             copy_client_library(root)
@@ -225,10 +230,11 @@ class ReservationHookTests(unittest.TestCase):
             "sentinel-owner-token\n", encoding="utf-8"
         )
         env = os.environ.copy()
-        for name in ("AGENT_NAME", "TMUX", "TMUX_PANE"):
+        for name in ("AGENT_NAME", "HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "AGENTSTACK_HERDR_SOCKET"):
             env.pop(name, None)
         env.update(
             {
+                "AGENTSTACK_HOME": str(root),
                 "AGENTSTACK_PROJECT_KEY": str(root),
                 "AGENTSTACK_PROTECTED_ROOTS": str(root),
                 "AGENTSTACK_HOOKS_DIR": str(hooks),
@@ -241,30 +247,51 @@ class ReservationHookTests(unittest.TestCase):
         )
         if agent_name is not None:
             env["AGENT_NAME"] = agent_name
-        if tmux_pane is not None:
-            env["TMUX_PANE"] = tmux_pane
-        if metadata_agent is not None:
-            if tmux_pane is None:
-                raise AssertionError("metadata_agent requires tmux_pane")
-            pane_key = tmux_pane.replace("%", "_")
-            (runtime / f"agent_name_{pane_key}").write_text(
-                metadata_agent + "\n", encoding="utf-8"
-            )
-        if tmux_session_agent is not None:
-            fake_bin = root / "fake-bin"
-            fake_bin.mkdir(exist_ok=True)
-            fake_tmux = fake_bin / "tmux"
-            fake_tmux.write_text(
-                "#!/bin/sh\nprintf '%s\\n' " + tmux_session_agent + "\n",
-                encoding="utf-8",
-            )
-            fake_tmux.chmod(0o755)
-            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        session_id = "reservation-fixture"
+        if stale_agent:
+            index = runtime / "session_index"
+            index.mkdir(mode=0o700)
+            (index / "self.json").write_text(json.dumps({
+                "schema_version": 2, "binding_kind": "self", "session_id": session_id,
+                "registered_by": stale_agent, "agent_name": stale_agent, "project_key": str(root),
+            }), encoding="utf-8")
         payload = json.dumps(
-            {"tool_input": {"file_path": str(file_path or root / "note.md")}}
+            {"session_id": session_id, "tool_input": {"file_path": str(file_path or root / "note.md")}}
         )
+        args = ["/bin/bash", str(HOOK)]
+        if terminal_label is not None:
+            # The hook must be a descendant of the bound owner to use its
+            # identity. Even exact, live Herdr address variables are insufficient.
+            with running_herdr() as (_, client):
+                env.update(AGENTSTACK_HERDR_SOCKET=str(client.path), AGENTSTACK_PYTHON=sys.executable)
+                receipt = root / "terminal-result.json"
+                script = root / "terminal-hook.py"
+                script.write_text(
+                    "import json, os, subprocess, sys, time\nfrom pathlib import Path\n"
+                    f"owner = {terminal_owner!r}\n"
+                    "if owner:\n"
+                    f"    subprocess.run([sys.executable, {str(root / 'bin/lib/herdr_agent_bindings.py')!r}, "
+                    "'bind-current', '--owner-pid', str(os.getpid()), owner], check=True)\n"
+                    f"if {inside_terminal!r}:\n"
+                    f"    result = subprocess.run({args!r}, input={payload!r}, capture_output=True, text=True)\n"
+                    "    outcome = dict(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)\n"
+                    "else:\n"
+                    "    outcome = {}\n"
+                    f"path = Path({str(receipt)!r})\n"
+                    "tmp = path.with_suffix('.tmp')\n"
+                    "tmp.write_text(json.dumps(outcome))\n"
+                    "tmp.rename(path)\n"
+                    "time.sleep(30)\n",
+                    encoding="utf-8",
+                )
+                pane = client.launch(terminal_label, root, [sys.executable, str(script)], env=env)
+                wait_until(receipt.is_file, timeout=15)
+                if inside_terminal:
+                    return subprocess.CompletedProcess(args, **json.loads(receipt.read_text()))
+                env.update(HERDR_ENV="1", HERDR_PANE_ID=pane.pane_id, HERDR_SOCKET_PATH=str(client.path))
+                return subprocess.run(args, input=payload, text=True, capture_output=True, env=env, timeout=10)
         return subprocess.run(
-            ["/bin/bash", str(HOOK)],
+            args,
             input=payload,
             text=True,
             capture_output=True,
@@ -409,7 +436,7 @@ class ReservationHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("became unreachable", result.stderr)
 
-    def test_unresolved_identity_blocks_without_using_ambient_tmux_name(self) -> None:
+    def test_unresolved_identity_cannot_borrow_a_live_terminal_owner(self) -> None:
         with tempfile.TemporaryDirectory() as directory, _Server(
             lambda _count: (200, _mcp_result(1))
         ) as server:
@@ -418,14 +445,16 @@ class ReservationHookTests(unittest.TestCase):
                 Path(directory),
                 agent_name=None,
                 install_resolver=True,
-                tmux_session_agent="WrongAgent",
+                terminal_label="PluckyEinstein",
+                terminal_owner="PluckyEinstein",
+                inside_terminal=False,
             )
 
         self.assertEqual(result.returncode, 2)
-        self.assertIn("AGENT IDENTITY REQUIRED", result.stderr)
+        self.assertIn("UNMANAGED SESSION BLOCKED", result.stderr)
         self.assertEqual(server.requests, [])
 
-    def test_exact_pane_metadata_identity_can_confirm_reservation(self) -> None:
+    def test_exact_herdr_owner_can_confirm_reservation(self) -> None:
         with tempfile.TemporaryDirectory() as directory, _Server(
             lambda _count: (200, _mcp_result(1))
         ) as server:
@@ -433,17 +462,16 @@ class ReservationHookTests(unittest.TestCase):
                 server.url,
                 Path(directory),
                 agent_name=None,
-                tmux_pane="%77",
-                metadata_agent="PluckyEinstein",
+                terminal_label="Unrelated display title",
+                terminal_owner="PluckyEinstein",
                 install_resolver=True,
-                tmux_session_agent="PluckyEinstein",
             )
 
         self.assertEqual(result.returncode, 0, result.stderr)
         arguments = server.requests[0]["json"]["params"]["arguments"]
         self.assertEqual(arguments["agent_name"], "PluckyEinstein")
 
-    def test_stale_pane_metadata_conflict_blocks_without_request(self) -> None:
+    def test_stale_conversation_claim_conflicts_with_herdr_owner_before_request(self) -> None:
         with tempfile.TemporaryDirectory() as directory, _Server(
             lambda _count: (200, _mcp_result(1))
         ) as server:
@@ -451,17 +479,17 @@ class ReservationHookTests(unittest.TestCase):
                 server.url,
                 Path(directory),
                 agent_name=None,
-                tmux_pane="%77",
-                metadata_agent="StaleAgent",
+                terminal_label="PluckyEinstein",
+                terminal_owner="PluckyEinstein",
+                stale_agent="StaleAgent",
                 install_resolver=True,
-                tmux_session_agent="PluckyEinstein",
             )
 
         self.assertEqual(result.returncode, 2)
         self.assertIn("AGENT IDENTITY CONFLICT", result.stderr)
         self.assertEqual(server.requests, [])
 
-    def test_exact_targeted_tmux_session_without_metadata_passes(self) -> None:
+    def test_exact_herdr_label_without_bound_owner_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as directory, _Server(
             lambda _count: (200, _mcp_result(1))
         ) as server:
@@ -469,14 +497,13 @@ class ReservationHookTests(unittest.TestCase):
                 server.url,
                 Path(directory),
                 agent_name=None,
-                tmux_pane="%77",
+                terminal_label="PluckyEinstein",
                 install_resolver=True,
-                tmux_session_agent="PluckyEinstein",
             )
 
-        self.assertEqual(result.returncode, 0, result.stderr)
-        arguments = server.requests[0]["json"]["params"]["arguments"]
-        self.assertEqual(arguments["agent_name"], "PluckyEinstein")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("UNMANAGED SESSION BLOCKED", result.stderr)
+        self.assertEqual(server.requests, [])
 
     def test_placeholder_targeted_session_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as directory, _Server(
@@ -486,13 +513,12 @@ class ReservationHookTests(unittest.TestCase):
                 server.url,
                 Path(directory),
                 agent_name=None,
-                tmux_pane="%77",
+                terminal_label="warm-123",
                 install_resolver=True,
-                tmux_session_agent="warm-123",
             )
 
         self.assertEqual(result.returncode, 2)
-        self.assertIn("AGENT IDENTITY REQUIRED", result.stderr)
+        self.assertIn("UNMANAGED SESSION BLOCKED", result.stderr)
         self.assertEqual(server.requests, [])
 
     def test_all_environment_placeholders_block_before_http(self) -> None:
@@ -548,7 +574,7 @@ class ReservationHookTests(unittest.TestCase):
                 root,
                 agent_name=None,
                 install_resolver=True,
-                tmux_session_agent="WrongAgent",
+                terminal_label="WrongAgent",
                 file_path=root.parent / f"outside-{root.name}.md",
             )
 

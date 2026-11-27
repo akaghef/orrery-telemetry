@@ -7,6 +7,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -23,7 +24,7 @@ from dashboard import server
 from hooks import child_resume
 from _dashboard_http_fixture import dashboard_http_fixture
 
-REAL_CLAUDE_LAUNCH = server._launch_claude_resume_tmux
+REAL_CLAUDE_LAUNCH = server._launch_terminal_resume
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "BlueCurie"
 TOKEN = "fixture-owner-token"
@@ -59,7 +60,9 @@ def resume(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_transcript_cwd", lambda _p: str(tmp_path))
     monkeypatch.setattr(server, "_terminal_adapter", lambda: "fixture")
     launches, calls = [], []
-    monkeypatch.setattr(server, "_launch_claude_resume_tmux", lambda argv, **kw: launches.append(argv) or {"ok": True, "adapter": "fixture"})
+    monkeypatch.setattr(server, "_launch_terminal_resume", lambda cwd, argv, env, **kw: launches.append(
+            [*[argument for key, value in env.items() for argument in ("-e", f"{key}={value}")], *argv]
+        ) or {"ok": True, "adapter": "fixture"})
 
     def call(method, args):
         calls.append((method, args))
@@ -161,7 +164,7 @@ def assert_conversation_only_roster(monkeypatch, launch, project):
                "mail_disabled_reason": environment["AGENTSTACK_MAIL_DISABLED_REASON"]}
     with monkeypatch.context() as roster:
         roster.setattr(server, "_project_key", lambda: project)
-        roster.setattr(server, "tmux_state", lambda: {NAME: session})
+        roster.setattr(server, "terminal_sessions", lambda: {NAME: session})
         roster.setattr(server, "_process_tree_snapshot", lambda: None)
         roster.setattr(server, "_agent_runtime", lambda *_args: {})
         roster.setattr(server, "_provider_stall_view", lambda *_args: None)
@@ -326,7 +329,7 @@ def test_real_mail_cleanup_resume_receive_and_reply(resume, monkeypatch, tmp_pat
         else:
             monkeypatch.setattr(server, "_mcp_call", call)
         if not launch_ok:
-            monkeypatch.setattr(server, "_launch_claude_resume_tmux", lambda *a, **k: {"ok": False, "error": "fixture startup failed"})
+            monkeypatch.setattr(server, "_launch_terminal_resume", lambda *a, **k: {"ok": False, "error": "fixture startup failed"})
         result = server.do_jump(NAME, open_terminal=False) if is_child == "expired" else server.do_resume(NAME)
         assert result["ok"] is launch_ok, result
         if is_child == "expired":
@@ -379,14 +382,17 @@ def test_explicit_purge_can_remove_a_child_with_an_unrestorable_codex_profile(tm
 
 
 @pytest.fixture
-def tmux_resume(resume, monkeypatch):
-    """Stateful disposable tmux boundary: gated CLI and the original shell are observable."""
+def herdr_resume(resume, monkeypatch):
+    """Exercise the dashboard's native staging transaction with controlled failures."""
     from types import SimpleNamespace
-    runtime, registration, launches, calls = resume
-    monkeypatch.setattr(server, '_launch_claude_resume_tmux', REAL_CLAUDE_LAUNCH)
-    sessions = {'$1': NAME}
-    state = {'fail': None, 'started': False, 'active': False, 'commands': [], 'windows': [], 'expect_husk': True}
+
+    runtime, registration, _, calls = resume
+    monkeypatch.setattr(server, '_project_key', lambda: registration["project_key"])
+    monkeypatch.setattr(server, '_launch_terminal_resume', REAL_CLAUDE_LAUNCH)
+    sessions = {'term_old': NAME}
+    state = {'fail': None, 'started': False, 'active': False, 'closed': [], 'windows': [], 'expect_husk': True}
     original_call = server._mcp_call
+
     def mail(method, args):
         if method == 'register_agent':
             registration['retired_at'] = None if state['active'] else '2026-01-01T00:00:00Z'
@@ -397,66 +403,96 @@ def tmux_resume(resume, monkeypatch):
         if method in {'retire_agent', 'unretire_agent'}:
             state['active'] = method == 'unretire_agent'
         return result
+
     monkeypatch.setattr(server, '_mcp_call', mail)
     monkeypatch.setattr(server, '_has_session', lambda name: name in sessions.values())
-    monkeypatch.setattr(server, 'lookup_agent', lambda name, _rows=[{'name': NAME, 'category': 'finished'}]: next((r for r in _rows if r['name'] == name), None))
-    def run(argv, **kw):
-        state['commands'].append(argv)
+    monkeypatch.setattr(server, 'lookup_agent', lambda name: {'name': name, 'category': 'finished'})
+    monkeypatch.setattr(server, 'terminal_sessions', lambda: {})
+    monkeypatch.setattr(server, '_permission_stopped_terminal',
+                        lambda *_: 'term_old|10|19' if sessions.get('term_old') == NAME else None)
+
+    def target(term):
+        return {"terminal_id": term, "pid": 19 if term == "term_old" else 20}
+
+    def record(term, name):
+        return {"name": name, "project_key": registration["project_key"],
+                "created_at": 10, "target": target(term)}
+
+    def resolve(name):
+        return next((record(term, name) for term, owner in sessions.items() if owner == name), None)
+
+    def publish(staging, final, new, old, metadata):
+        assert resolve(staging)["target"] == new
+        assert not state["started"]
+        if old:
+            assert sessions['term_old'] == final
+        if state["fail"] == "publish":
+            raise RuntimeError("fixture publication failed")
+        if old:
+            sessions['term_old'] = None
+        sessions[new["terminal_id"]] = final
+
+    def rollback(final, new, previous):
+        assert resolve(final)["target"] == new and not state["started"]
+        sessions[new["terminal_id"]] = "stage-rolled-back"
+        if previous:
+            sessions[previous["target"]["terminal_id"]] = previous["name"]
+
+    registry = SimpleNamespace(resolve=resolve, retained_terminal=lambda _: None,
+                               publish_staged=publish, rollback_publication=rollback)
+    monkeypatch.setattr(server, "_terminal_bindings", lambda *_: registry)
+
+    def launch(title, cwd, argv, env, **options):
         assert calls and calls[0][0] == 'register_agent'
-        if argv[0] == 'env':
-            assert state['active'] and not state['started']
-            stage = argv[argv.index('-s') + 1]
-            assert 'wait-for' in argv[-1] and '--resume' in argv[-1]
-            if state['fail'] != 'create':
-                sessions['$2'] = stage
-            return SimpleNamespace(returncode=int(state['fail'] == 'create'), stdout='$2\n', stderr='')
-        assert argv[0] == 'tmux', argv
-        assert 'TMUX' not in kw['env'] and 'TMUX_PANE' not in kw['env']
-        command = argv[1]
-        target = argv[argv.index('-t') + 1] if '-t' in argv else None
-        target = next((sid for sid, name in sessions.items() if target == '=' + name), target)
-        status, stdout = 0, ''
-        if command == 'list-sessions':
-            stdout = '\n'.join(name + '\t' + sid for sid, name in sessions.items())
-        elif command == 'rename-session':
-            if target == '$2' and state['fail'] == 'rename':
-                status = 1
-            elif target not in sessions:
-                status = 1
-            else:
-                sessions[target] = argv[-1]
-        elif command == 'kill-session':
-            if target in sessions:
-                sessions.pop(target)
-            else:
-                status = 1
-        elif command == 'wait-for':
-            assert '-S' in argv
-            assert sessions.get('$2') == NAME and state['active']
-            if state['fail'] == 'release':
-                status = 1
-            else:
-                state['started'] = True
-        else:
-            raise AssertionError(argv)
-        return SimpleNamespace(returncode=status, stdout=stdout, stderr='fixture failed' if status else '')
-    monkeypatch.setattr(server.subprocess, 'run', run)
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, runtime.parent, server, run, sessions=sessions)
-    def open_window(argv, **kw):
-        state['windows'].append(argv)
+        assert state['active'] and not state['started']
+        assert '--resume' in argv[-1]
+        if state['fail'] == 'create':
+            raise RuntimeError("fixture launch failed")
+        staging = next(arg for arg in argv if arg.startswith("pending-orrery-resume-"))
+        sessions['term_new'] = staging
+        return SimpleNamespace(terminal_id="term_new", pid=20, as_dict=lambda: target("term_new"))
+
+    def close(bound):
+        state["closed"].append(bound.terminal_id)
+        sessions.pop(bound.terminal_id)
+
+    herdr = SimpleNamespace(path=runtime/"herdr.sock", launch=launch, close=close, close_when_detached=close)
+    monkeypatch.setattr(server.herdr_state, "client", lambda: herdr)
+    monkeypatch.setattr(server.herdr_state, "terminal_capabilities", lambda _: {"close_when_detached": True})
+    monkeypatch.setattr(server.herdr_state, "bound_target", lambda row: SimpleNamespace(**row["target"]))
+
+    def open_window(title, *, target):
+        state['windows'].append(target.terminal_id)
         assert not state['started'] and state['active']
         if state['expect_husk']:
-            assert sessions.get('$1') == NAME  # Original shell is untouched at window creation.
+            assert sessions.get('term_old') == NAME
         return {'ok': state['fail'] != 'window', 'adapter': 'fixture', 'error': 'fixture window failed'}
-    monkeypatch.setattr(server, '_open_terminal_tmux', open_window)
+
+    monkeypatch.setattr(server, '_attach_terminal', open_window)
+
+    class FileOperations:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def replace(self, previous, destination):
+            if isinstance(destination, Path) and destination.name == "committed":
+                assert sessions.get('term_new') == NAME and state['active']
+                if state['fail'] == 'release':
+                    raise OSError("fixture gate release failed")
+                os.replace(previous, destination)
+                state['started'] = True
+                destination.unlink()
+            else:
+                os.replace(previous, destination)
+
+    monkeypatch.setattr(server, "os", FileOperations())
     return runtime, registration, calls, sessions, state
 
 
-@pytest.mark.parametrize('failure', [None, 'unretire', 'create', 'window', 'rename', 'release'])
+@pytest.mark.parametrize('failure', [None, 'unretire', 'create', 'window', 'publish', 'release'])
 @pytest.mark.parametrize('was_active', [False, True])
-def test_resume_launch_failure_preserves_husk_and_original_mail_state(tmux_resume, failure, was_active):
-    runtime, registration, calls, sessions, state = tmux_resume
+def test_resume_launch_failure_preserves_husk_and_original_mail_state(herdr_resume, failure, was_active):
+    runtime, registration, calls, sessions, state = herdr_resume
     child(runtime, registration)
     state.update(fail=failure, active=was_active)
     token_before = (runtime / ('agent_token_' + NAME)).read_bytes()
@@ -465,10 +501,10 @@ def test_resume_launch_failure_preserves_husk_and_original_mail_state(tmux_resum
     assert state['started'] is (failure is None)
     assert state['active'] is (True if failure is None else was_active)
     if failure is None:
-        assert sessions == {'$2': NAME}
+        assert sessions == {'term_new': NAME}
     else:
-        assert sessions == {'$1': NAME}, (result, sessions)
-        assert not any(c[:2] == ['tmux', 'kill-session'] and '$1' in c for c in state['commands'])
+        assert sessions == {'term_old': NAME}, (result, sessions)
+        assert 'term_old' not in state['closed']
         assert child_resume.inspect_retained(runtime, NAME, agent_id=73,
                                              project_key=registration['project_key'], program='claude-code')
     assert (runtime / ('agent_token_' + NAME)).read_bytes() == token_before
@@ -477,8 +513,8 @@ def test_resume_launch_failure_preserves_husk_and_original_mail_state(tmux_resum
 
 
 @pytest.mark.parametrize('was_active', [False, True])
-def test_failed_new_session_restores_mail_without_an_existing_husk(tmux_resume, was_active):
-    _, _, calls, sessions, state = tmux_resume
+def test_failed_new_session_restores_mail_without_an_existing_husk(herdr_resume, was_active):
+    _, _, calls, sessions, state = herdr_resume
     sessions.clear()
     state.update(fail='create', active=was_active)
     result = server.do_jump(NAME, open_terminal=False)
@@ -492,81 +528,63 @@ def test_mail_rollback_failure_is_reported_without_leaking_the_owner_token(resum
     original = server._mcp_call
     monkeypatch.setattr(server, '_mcp_call', lambda method, args:
                         {'ok': False, 'error': TOKEN} if method == 'retire_agent' else original(method, args))
-    monkeypatch.setattr(server, '_launch_claude_resume_tmux', lambda *a, **k: {'ok': False, 'error': 'fixture startup failed'})
+    monkeypatch.setattr(server, '_launch_terminal_resume', lambda *a, **k: {'ok': False, 'error': 'fixture startup failed'})
     result = server.do_resume(NAME)
     assert not result['ok'] and result['rollback_errors'] == ['Claude Mail retirement could not be restored']
     assert TOKEN not in json.dumps(result)
 
 
-def test_failed_startup_gate_never_executes_the_cli(tmux_resume, monkeypatch, tmp_path):
-    _, _, _, _, state = tmux_resume
-    wait = tmp_path / 'failed-tmux-gate'
-    wait.write_text('#!/bin/sh\nexit 1\n')
-    wait.chmod(0o700)
-    monkeypatch.setattr(server.shutil, 'which', lambda _name: str(wait))
-    marker = tmp_path / 'cli-started'
-    Path(server.ABS_CLAUDE).write_text('#!/bin/sh\ntouch ' + str(marker) + '\n')
-    state['fail'] = 'window'
-    result = server.do_jump(NAME, open_terminal=True)
-    assert not result['ok']
-    prepared = next(c for c in state['commands'] if c[0] == 'env')
-    # Run the actual prepared shell string with only a failing disposable gate.
-    # Popen avoids the fixture's mocked run boundary; no real tmux is contacted.
-    process = subprocess.Popen(['/bin/bash', '-c', prepared[-1]], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    stdout, stderr = process.communicate(timeout=5)
-    assert process.returncode == 1, (stdout, stderr)
-    assert not marker.exists()
-
-
 @pytest.mark.parametrize('opens', [False, True])
 @pytest.mark.parametrize('succeeds', [False, True])
-def test_real_isolated_tmux_preserves_husk_until_the_cli_gate_commits(monkeypatch, tmp_path, opens, succeeds):
-    import shutil
+def test_real_isolated_herdr_preserves_husk_until_the_cli_gate_commits(monkeypatch, tmp_path, opens, succeeds):
     import time
-    tmux_binary = shutil.which('tmux')
-    if tmux_binary is None:
-        pytest.skip('tmux is not installed')
-    bindir = tmp_path / 'bin'
-    bindir.mkdir()
-    wrapper = bindir / 'tmux'
-    socket_dir = Path(tempfile.mkdtemp(prefix='resume139-tmux-'))
-    wrapper.write_text('#!/bin/sh\nexec ' + tmux_binary + ' -f /dev/null "$@"\n')
-    wrapper.chmod(0o700)
-    monkeypatch.setenv('TMUX_TMPDIR', str(socket_dir))
-    monkeypatch.setenv('PATH', str(bindir) + ':' + os.environ['PATH'])
-    monkeypatch.delenv('TMUX', raising=False)
-    monkeypatch.delenv('TMUX_PANE', raising=False)
-    marker = tmp_path / 'started'
-    cli = tmp_path / 'fixture-cli'
-    cli.write_text('#!/bin/sh\nprintf started > ' + str(marker) + '\nsleep 30\n')
+
+    marker = tmp_path / "started"
+    cli = tmp_path / "fixture-cli"
+    cli.write_text('#!/bin/sh\nprintf started > ' + shlex.quote(str(marker)) + '\nexec sleep 30\n')
     cli.chmod(0o700)
+    project = str(tmp_path)
     windows = []
-    monkeypatch.setattr(server, '_open_terminal_tmux', lambda *a, **k: windows.append(a) or {'ok': succeeds, 'adapter': 'fixture'})
-    try:
-        old = subprocess.run([str(wrapper), 'new-session', '-d', '-P', '-F', '#{session_id}', '-s', NAME,
-                              '/bin/sh', '-c', 'sleep 30'], capture_output=True, text=True, check=True).stdout.strip()
-        answer = server._launch_claude_resume_tmux(
-            ['tmux', 'new-session', '-A', '-s', NAME, '-c', str(tmp_path), '/bin/bash', '-c', str(cli)],
-            title=NAME, open_terminal=opens, replace_husk=True)
-        # Detached startup cannot fail at the window boundary.
-        expected_success = not opens or succeeds
-        assert answer['ok'] is expected_success, answer
-        assert len(windows) == int(opens)
-        sessions = subprocess.run([str(wrapper), 'list-sessions', '-F', '#{session_id}:#{session_name}'],
-                                  capture_output=True, text=True, check=True).stdout.splitlines()
-        if expected_success:
-            deadline = time.monotonic() + 5
-            while not marker.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert marker.read_text() == 'started'
-            assert len(sessions) == 1 and sessions[0].endswith(':' + NAME)
-            assert not sessions[0].startswith(old + ':')
-        else:
-            assert sessions == [old + ':' + NAME]
-            assert not marker.exists()
-    finally:
-        subprocess.run([str(wrapper), 'kill-server'], capture_output=True, timeout=5)
-        shutil.rmtree(socket_dir, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="oh-stage-", dir="/tmp") as temporary:
+        root = Path(temporary).resolve()
+        runtime = root/"rt"
+        runtime.mkdir(mode=0o700)
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(root/"h"/"api.sock"))
+        monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
+        monkeypatch.setattr(server, "_project_key", lambda: project)
+        monkeypatch.setattr(server, "lookup_agent", lambda *a, **kw: {"category": "finished", "running": False})
+        client = server.herdr_state.client()
+        client.ensure_server()
+        try:
+            env = {"AGENTSTACK_PROJECT_KEY": project}
+            original = server._launch_terminal_resume(
+                str(tmp_path), ["/bin/bash", "--noprofile", "--norc", "-i"], env,
+                title=NAME, open_terminal=False, include_identity=True)
+            assert original["ok"], original
+            old = server._terminal_target(NAME, client)
+            def open_window(name, target):
+                assert server._terminal_target(NAME, client) == old
+                assert not marker.exists()
+                windows.append(target)
+                return {"ok": succeeds, "adapter": "fixture"}
+
+            monkeypatch.setattr(server, "_attach_terminal", open_window)
+            result = server._launch_terminal_resume(
+                str(tmp_path), [str(cli)], env, title=NAME, open_terminal=opens, replace_husk=True)
+            expected_success = not opens or succeeds
+            assert result["ok"] is expected_success, result
+            assert len(windows) == int(opens)
+            if expected_success:
+                deadline = time.monotonic() + 5
+                while not marker.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert marker.read_text() == "started"
+                assert server._terminal_target(NAME, client).terminal_id != old.terminal_id
+            else:
+                assert server._terminal_target(NAME, client) == old
+                assert not marker.exists()
+        finally:
+            client.stop_server()
 
 
 def test_pending_preregistration_cannot_be_resumed_concurrently(resume):
@@ -605,7 +623,7 @@ def test_tools_change_real_resume_auth_and_launch_boundary(resume, monkeypatch, 
             return original(name, args)
         monkeypatch.setattr(server, "_mcp_call", failing_call)
     elif failure == "tmux":
-        monkeypatch.setattr(server, "_launch_claude_resume_tmux",
+        monkeypatch.setattr(server, "_launch_terminal_resume",
             lambda *a, **k: {"ok": False, "error": "fixture startup failure"})
     else:
         # Execute the fixture provider only after launch was accepted. A later CLI exit cannot turn the HTTP acceptance into a

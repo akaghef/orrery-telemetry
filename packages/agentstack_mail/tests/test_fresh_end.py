@@ -39,30 +39,35 @@ def closed_candidate(tmp_path, monkeypatch):
         context_digest=client.context_digest,nonce='fixture-nonce',resume_session_id=None,
         wrapper_root=str(ROOT),cwd=str(tmp_path),**launch.identity(client))
     _write_private(run/'intent.json',intent);_write_private(base/'current.json',dict(launch_id=lid))
-    route = dict(kind='orrery-fresh-tmux-route-v1',launch_id=lid,context_digest=client.context_digest,
-        socket_path=str(tmp_path/'fixture.sock'),socket_identity=[11,22],
-        pane=dict(session_id='$1',pane_id='%2',pid=100),pane_process_start='pane-birth',
+    route = dict(kind=delivery.ROUTE_KIND,launch_id=lid,context_digest=client.context_digest,
+        socket_path=str(tmp_path/'fixture.sock'),socket_identity=[7,8,11,22],server_pid=90,server_start='server-birth',
+        terminal_id='term-fixture',pane=dict(pid=100),pane_process_start='pane-birth',
         runner=dict(pid=101,process_start='runner-birth'),provider=dict(pid=102,process_start='provider-birth'),
         process_observation=dict(kind=end.GROUPS_KIND,groups=[dict(pgid=101,leader_start='runner-birth')],
             members=[dict(pid=101,process_start='runner-birth'),dict(pid=102,process_start='provider-birth'),
                      dict(pid=100,process_start='pane-birth')]),**launch.identity(client))
-    _write_private(run/'tmux.json',route)
-    state = dict(rows={900:(1,os.getuid(),'unrelated-birth',900)},starts={},panes='',commands=[])
+    _write_private(run/delivery.ROUTE_FILE,route)
+    state = dict(rows={900:(1,os.getuid(),'unrelated-birth',900)},starts={},panes=[],commands=[])
     class Refused(RuntimeError):pass
     class Transport:
-        identity=(11,22)
         def __init__(self,path):self.path=Path(path)
-        def command(self,*args,**kwargs):
-            state['commands'].append(args)
-            assert args[0]=='list-panes'
-            return subprocess.CompletedProcess(args,state.get('tmux_rc',0),state['panes'],'')
+        @property
+        def epoch(self):return tuple(state.get('socket_identity',[7,8,11,22])),90,'server-birth'
+        def status(self, **kwargs):
+            return dict(status='running')
+        def call(self,method,**kwargs):
+            assert method=='ping'
+        def snapshot(self,**kwargs):
+            state['commands'].append('snapshot')
+            if state.get('unavailable'):raise Refused()
+            return {'panes':state['panes']}
     api = dict(process_snapshot=lambda **_:state['rows'],
         process_start=lambda pid,**_:state['starts'].get(pid,'absent'))
-    tmux = dict(TargetError=Refused,Transport=Transport,validate_socket=lambda _:tuple(state.get('socket_identity',[11,22])))
-    monkeypatch.setattr(delivery,'helpers',lambda _: (tmux,api,{}))
+    transport = dict(HerdrClient=Transport,default_socket=lambda:Path('/private/tmp/legacy-only.sock'))
+    monkeypatch.setattr(delivery,'helpers',lambda _: (transport,api,{}))
     monkeypatch.setenv('AGENTSTACK_FRESH_LAUNCH_ID',lid)
     monkeypatch.setenv('AGENTSTACK_FRESH_LAUNCH_NONCE','fixture-nonce')
-    return client,run,intent,route,state,api,tmux
+    return client,run,intent,route,state,api,transport
 
 
 def replace(path, value):
@@ -96,6 +101,24 @@ def test_missing_session_resolves_without_invented_exit_and_is_idempotent(closed
     assert not any(word in first.decode() for word in ('fixture-nonce','argv','TOKEN','password'))
 
 
+def test_historical_resolved_run_keeps_its_original_proof(closed_candidate):
+    client,run,_,route,state,*_=closed_candidate
+    assert close(closed_candidate)['end_kind']=='resolved'
+    # This fixture represents an existing resolved record and its old immutable
+    # route digest, not a product operation on its previous terminal server.
+    from agentstack_mail.storage_origin_contract import digest
+    previous=dict(route,kind='orrery-fresh-tmux-route-v1',socket_identity=route['socket_identity'][-2:],
+                  pane=dict(session_id='$1',pane_id='%2',pid=100))
+    for key in ('terminal_id','server_pid','server_start'):previous.pop(key)
+    (run/delivery.ROUTE_FILE).unlink()
+    _write_private(run/'tmux.json',previous)
+    end_path=run/'resolved-ended.json'
+    replace(end_path,dict(_read_private(end_path),route_digest=digest(previous)))
+    closed=end.read_run_end(client,run)
+    assert closed.kind=='resolved' and closed.exit_code is None
+    assert not state['commands']
+
+
 @pytest.mark.parametrize('code',[0,23,-15,143])
 def test_original_normal_format_remains_distinct(closed_candidate,code):
     client,run,*_=closed_candidate
@@ -121,23 +144,23 @@ def test_refusals_leave_current_and_proofs_unchanged(closed_candidate,damage,tmp
     elif damage=='group-child':state['rows'][109]=(1,os.getuid(),'child-birth',101)
     elif damage=='escaped-member':
         route['process_observation']['members'].append(dict(pid=109,process_start='child-birth'))
-        replace(run/'tmux.json',route);state['rows'][109]=(1,os.getuid(),'child-birth',109);state['starts'][109]='child-birth'
+        replace(run/delivery.ROUTE_FILE,route);state['rows'][109]=(1,os.getuid(),'child-birth',109);state['starts'][109]='child-birth'
     elif damage=='snapshot-none':state['rows']=None
     elif damage=='birth-none':state['starts'][102]=None
-    elif damage=='group-missing':route.pop('process_observation');replace(run/'tmux.json',route)
-    elif damage=='group-corrupt':route['process_observation']['groups'][0]['leader_start']='absent';replace(run/'tmux.json',route)
+    elif damage=='group-missing':route.pop('process_observation');replace(run/delivery.ROUTE_FILE,route)
+    elif damage=='group-corrupt':route['process_observation']['groups'][0]['leader_start']='absent';replace(run/delivery.ROUTE_FILE,route)
     elif damage=='wrong-run':replace(run.parent.parent/'current.json',dict(launch_id=str(uuid4())))
     elif damage=='wrong-context':intent['context_digest']='other';replace(run/'intent.json',intent)
     elif damage in {'wrong-I','wrong-A','wrong-generation'}:
         key={'wrong-I':'mail_instance_id','wrong-A':'mail_agent_id','wrong-generation':'credential_generation'}[damage]
         intent[key]='wrong';replace(run/'intent.json',intent)
     elif damage=='wrong-intent-id':intent['launch_id']=str(uuid4());replace(run/'intent.json',intent)
-    elif damage=='wrong-route-id':route['launch_id']=str(uuid4());replace(run/'tmux.json',route)
+    elif damage=='wrong-route-id':route['launch_id']=str(uuid4());replace(run/delivery.ROUTE_FILE,route)
     elif damage=='wrong-root':intent['wrapper_root']=str(tmp_path);replace(run/'intent.json',intent)
     elif damage=='symlink':
-        original=run/'tmux.json';original.rename(run/'saved.json');original.symlink_to(run/'saved.json')
-    elif damage=='unsafe':(run/'tmux.json').chmod(0o644)
-    elif damage=='broken':(run/'tmux.json').write_text('{broken')
+        original=run/delivery.ROUTE_FILE;original.rename(run/'saved.json');original.symlink_to(run/'saved.json')
+    elif damage=='unsafe':(run/delivery.ROUTE_FILE).chmod(0o644)
+    elif damage=='broken':(run/delivery.ROUTE_FILE).write_text('{broken')
     elif damage=='run-symlink':
         original=run;other=tmp_path/'other-run';original.rename(other);original.symlink_to(other,target_is_directory=True)
     before=bytes_before(run);current=(run.parent.parent/'current.json').read_bytes()
@@ -150,23 +173,23 @@ def test_refusals_leave_current_and_proofs_unchanged(closed_candidate,damage,tmp
     assert bytes_before(run)==before and (run.parent.parent/'current.json').read_bytes()==current
 
 
-@pytest.mark.parametrize('damage',['reused-pane','alive-pane','empty-alive','empty-dead','command-error','socket-changed','malformed','dead-pane'])
-def test_pinned_tmux_inventory_never_searches_or_mutates(closed_candidate,damage):
-    client,run,intent,route,state,*_=closed_candidate
+@pytest.mark.parametrize('damage',['same-terminal','moved-terminal','unavailable','socket-changed','malformed','different-terminal','empty'])
+def test_pinned_herdr_inventory_never_searches_or_mutates(closed_candidate,damage):
+    _,run,_,route,state,*_=closed_candidate
     Path(route['socket_path']).touch(mode=0o600)
-    state['panes']='$1\t%2\t100\t1\n'
-    if damage=='reused-pane':state['panes']='$3\t%2\t300\t1\n'
-    if damage=='alive-pane':state['panes']='$1\t%2\t100\t0\n'
-    if damage=='empty-alive':state['panes']='$1\t%2\t\t0\n'
-    if damage=='empty-dead':state['panes']='$1\t%2\t\t1\n'
-    if damage=='command-error':state['tmux_rc']=1
-    if damage=='socket-changed':state['socket_identity']=[11,23]
+    if damage in {'same-terminal','moved-terminal'}:
+        state['panes']=[dict(terminal_id=route['terminal_id'],
+            pane_id='w9:p8' if damage=='moved-terminal' else 'w1:p2')]
+    if damage=='different-terminal':
+        state['panes']=[dict(terminal_id='term-other',pane_id='w1:p2')]
+    if damage=='unavailable':state['unavailable']=True
+    if damage=='socket-changed':state['socket_identity']=[7,8,11,23]
     if damage=='malformed':state['panes']='unrecognised format'
-    if damage in {'dead-pane','empty-dead'}:assert close(closed_candidate)['end_kind']=='resolved'
+    if damage in {'different-terminal','empty'}:assert close(closed_candidate)['end_kind']=='resolved'
     else:
         with pytest.raises(B1Error):close(closed_candidate)
         assert not (run/'resolved-ended.json').exists()
-    assert all(args[0]=='list-panes' for args in state['commands'])
+    assert all(command=='snapshot' for command in state['commands'])
 
 
 @pytest.mark.parametrize('phase',['current','intent','route','alive','snapshot','credential','atomic'])
@@ -178,7 +201,7 @@ def test_final_recheck_and_publication_failure_keep_run_unknown(closed_candidate
         if len(calls)==1:
             if phase=='current':replace(run.parent.parent/'current.json',dict(launch_id=str(uuid4())))
             if phase=='intent':replace(run/'intent.json',dict(intent,nonce='changed'))
-            if phase=='route':replace(run/'tmux.json',dict(route,socket_identity=[2,3]))
+            if phase=='route':replace(run/delivery.ROUTE_FILE,dict(route,socket_identity=[2,3]))
         if len(calls)==2:
             if phase=='alive':state['rows'][102]=(1,os.getuid(),'provider-birth',101);state['starts'][102]='provider-birth'
             if phase=='snapshot':return None
@@ -203,7 +226,7 @@ def test_corrupt_or_rebound_resolution_is_not_an_end(closed_candidate,damage):
     if damage=='intent-digest':value['intent_digest']='wrong'
     if damage=='context':value['context_digest']='other'
     if damage=='generation':value['credential_generation']=3
-    if damage=='route':route['provider']['pid']=10000;replace(run/'tmux.json',route)
+    if damage=='route':route['provider']['pid']=10000;replace(run/delivery.ROUTE_FILE,route)
     if damage=='observation':value['observation']['processes']=[]
     if damage=='both':_write_private(run/'ended.json',dict(launch_id=run.name,exit_code=0))
     replace(run/'resolved-ended.json',value)
@@ -213,7 +236,7 @@ def test_corrupt_or_rebound_resolution_is_not_an_end(closed_candidate,damage):
 def test_resolved_run_is_excluded_before_session_read_by_routes_and_session_gate(closed_candidate):
     client,run,*_=closed_candidate
     close(closed_candidate)
-    with pytest.raises(B1Error,match='FRESH_TMUX_TARGET_ENDED'):delivery.route(client)
+    with pytest.raises(B1Error,match='FRESH_TERMINAL_TARGET_ENDED'):delivery.route(client)
     with pytest.raises(B1Error,match='FRESH_LAUNCH_RECEIPT_MISMATCH'):
         launch.session_state(client,dict(session_id=str(uuid4())))
     with pytest.raises(B1Error,match='FRESH_LAUNCH_RECEIPT_MISMATCH'):
@@ -263,7 +286,7 @@ def actual_candidate(client, fixture):
     base=launch.layout(client);run=base/'runs'/old.name;run.mkdir(mode=0o700)
     intent=dict(intent,context_digest=client.context_digest,**launch.identity(client))
     route=dict(route,context_digest=client.context_digest,**launch.identity(client))
-    _write_private(run/'intent.json',intent);_write_private(run/'tmux.json',route)
+    _write_private(run/'intent.json',intent);_write_private(run/delivery.ROUTE_FILE,route)
     _write_private(base/'current.json',dict(launch_id=run.name))
     return run,intent,route
 
@@ -319,7 +342,6 @@ def test_child_explicit_launch_after_resolution_keeps_one_shot_exec_and_original
     from test_fresh_guard import live
     from test_fresh_proxy import environment
     from agentstack_mail.fresh_child import handoff,family,status
-    import shlex
     async def check():
         async with live(tmp_path) as (_,_,parent,_):
             home,binary=binary_for_child(parent,provider,tmp_path)
@@ -327,12 +349,12 @@ def test_child_explicit_launch_after_resolution_keeps_one_shot_exec_and_original
             child,work,task,_=await prepared_task(parent,binary,provider,tmp_path)
             class Transport:
                 identity=(1,1);path=tmp_path/'child-fixture.sock';calls=[]
-                def command(self,*args):
-                    self.calls.append(args);return subprocess.CompletedProcess(args,0,'','')
+                def launch(self,name,cwd,argv,*,env):
+                    self.calls.append((name,cwd,argv,env))
             transport=Transport()
             await handoff(parent,ROOT,slot='worker',cwd=work,task=task.read_text(),resources=['note.py'],transport=transport)
-            argv=shlex.split(transport.calls[0][-1])
-            env=dict(os.environ);env.pop('TMUX',None);env.pop('TMUX_PANE',None)
+            _,_,argv,launch_env=transport.calls[0]
+            env=dict(os.environ,**launch_env);env.pop('HERDR_PANE_ID',None)
             first=await asyncio.to_thread(subprocess.run,argv,env=env,cwd=work,stdin=subprocess.DEVNULL,
                 capture_output=True,text=True,timeout=60)
             assert first.returncode==0,first.stderr
@@ -343,7 +365,7 @@ def test_child_explicit_launch_after_resolution_keeps_one_shot_exec_and_original
             # The fixture alone removes the known wait receipt from consideration.
             (run/'ended.json').rename(run/'fixture-original-ended.json')
             route=dict(closed_candidate[3],launch_id=lid,context_digest=child.context_digest,**launch.identity(child))
-            _write_private(run/'tmux.json',route)
+            _write_private(run/delivery.ROUTE_FILE,route)
             before=bytes_before(run)
             result=await asyncio.to_thread(end.resolve_ended,child,ROOT,lid,confirm_ended=True)
             assert result['end_kind']=='resolved'
@@ -353,7 +375,7 @@ def test_child_explicit_launch_after_resolution_keeps_one_shot_exec_and_original
                 capture_output=True,text=True,timeout=20)
             assert duplicate.returncode==2 and 'FRESH_CHILD_LAUNCH_OUTCOME_UNKNOWN' in duplicate.stderr
             ordinary=environment(child,**{'AGENTSTACK_'+provider.upper()+'_BIN':str(binary)})
-            ordinary.pop('TMUX',None);ordinary.pop('TMUX_PANE',None)
+            ordinary.pop('HERDR_PANE_ID',None)
             again=await asyncio.to_thread(subprocess.run,['/bin/bash',str(ROOT/'bin/agentstack-runtime-client'),
                 'launch',provider,str(work)],env=ordinary,cwd=work,stdin=subprocess.DEVNULL,
                 capture_output=True,text=True,timeout=60)
@@ -450,7 +472,7 @@ def test_captured_descendant_that_leaves_group_blocks_resolution(closed_candidat
     if grandchild:state['rows'][108]=(102,uid,'middle-birth',101)
     # Persist the product's output, without inserting a child into members by hand.
     route['process_observation']=end.capture_groups(api,route)
-    replace(run/'tmux.json',route)
+    replace(run/delivery.ROUTE_FILE,route)
     state['rows']={109:(1,uid,'child-birth',109)}
     state['starts']={109:'child-birth'}
     before=bytes_before(run)
@@ -476,18 +498,6 @@ def test_capture_cannot_silently_drop_unrecordable_descendants(closed_candidate,
     assert bytes_before(run)==before
 
 
-@pytest.mark.parametrize('with_command',[False,True])
-@pytest.mark.parametrize('pid,dead,valid',[('100','0',True),('100','1',True),('','1',True),
-    ('','0',False),('0','1',False),('-1','1',False),('100','?',False)])
-def test_shared_pane_parser_retains_only_dead_empty_pid(with_command,pid,dead,valid):
-    raw=f'$1\t%2\t{pid}\t{dead}'+('\tpython' if with_command else '')+'\n'
-    if valid:
-        row,=delivery.parse_panes(raw,with_command=with_command)
-        assert row['pid']==(int(pid) if pid else None) and row['dead']==(dead=='1')
-    else:
-        with pytest.raises(ValueError):delivery.parse_panes(raw,with_command=with_command)
-
-
 def test_capture_member_bound_is_not_truncated_and_gone_children_allow_close(closed_candidate):
     _,run,_,route,state,api,_=closed_candidate
     uid=os.getuid()
@@ -496,7 +506,7 @@ def test_capture_member_bound_is_not_truncated_and_gone_children_allow_close(clo
     state['rows'].update({pid:(102,uid,'child-birth',pid) for pid in range(200,261)})
     value=end.capture_groups(api,route)
     assert len(value['members'])==64
-    route['process_observation']=value;replace(run/'tmux.json',route)
+    route['process_observation']=value;replace(run/delivery.ROUTE_FILE,route)
     state['rows']={999:(1,uid,'other-birth',999)}
     assert close(closed_candidate)['end_kind']=='resolved'
 

@@ -149,7 +149,7 @@ class InputClient:
         if operation=='capability':
             if (set(value)!={'contract','api','epoch','enabled','supported','ack'} or type(value['api']) is not int
                     or (value['api'],value['supported']) not in {(31,'legacy-managed-pane'),(34,'fresh-managed-pane')}
-                    or type(value['enabled']) is not bool or value['ack']!='tmux-command-accepted'):
+                    or type(value['enabled']) is not bool or value['ack']!='terminal-command-accepted'):
                 raise InputUnavailable('input_capability_incompatible')
             self.fresh=value['api']==34
             return value

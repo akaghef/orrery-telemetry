@@ -1,10 +1,9 @@
-"""Regression coverage for session-scoped tmux runtime attributes."""
+"""Regression coverage for terminal-generation runtime attributes."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from time import perf_counter
 
 import pytest
@@ -16,21 +15,23 @@ import dashboard.server as server
 def test_runtime_keeps_attributes_but_not_live_state_across_failed_scrape(
     monkeypatch,
 ):
-    captures = iter([
-        SimpleNamespace(
-            returncode=0,
-            stdout=(
-                "Model: Default (Opus 5 with 1M context enabled)\n"
-                "ctx: 42% used\n"
-                "✽ Stewing… (7s · ↓ 1.2k tokens)\n"
-            ),
-        ),
-        SimpleNamespace(returncode=1, stdout=""),
-        SimpleNamespace(returncode=1, stdout=""),
-    ])
+    captures = iter((
+        "Model: Default (Opus 5 with 1M context enabled)\n"
+        "ctx: 42% used\n"
+        "✽ Stewing… (7s · ↓ 1.2k tokens)\n",
+        None,
+        None,
+    ))
+
+    def capture(*args, **kwargs):
+        result = next(captures)
+        if result is None:
+            raise RuntimeError("HERDR_TARGET_UNAVAILABLE")
+        return result
+
     ticks = iter((0.0, 10.0, 20.0))
     monkeypatch.setattr(server.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(server, "_tmux_run", lambda *args, **kwargs: next(captures))
+    monkeypatch.setattr(server, "_terminal_capture", capture)
     server._rt_cache.clear()
 
     first = server._agent_runtime(
@@ -56,8 +57,7 @@ def test_runtime_keeps_attributes_but_not_live_state_across_failed_scrape(
     assert missing["work_secs"] is None
     assert missing["work_disp"] is None
 
-    # tmux timestamps are second-resolution. session_id must still distinguish a
-    # kill/recreate cycle that happens within the same second.
+    # The terminal identity must distinguish replacements created in the same second.
     restarted = server._agent_runtime(
         "TestAgent", session_created=101, session_id="$2"
     )
@@ -451,12 +451,12 @@ def test_missing_or_quoted_narrow_work_is_wait(text):
 
 def test_runtime_clears_narrow_work_time_after_current_status_disappears(monkeypatch):
     captures = iter([
-        SimpleNamespace(returncode=0, stdout='• Working (11m 57s • esc to…\n' + _codex_input_at_width(28)),
-        SimpleNamespace(returncode=0, stdout='• Working (11m 57s • esc to…\n• Finished.\n' + _codex_input_at_width(28)),
+        '• Working (11m 57s • esc to…\n' + _codex_input_at_width(28),
+        '• Working (11m 57s • esc to…\n• Finished.\n' + _codex_input_at_width(28),
     ])
     ticks = iter((0.0, 10.0))
     monkeypatch.setattr(server.time, 'monotonic', lambda: next(ticks))
-    monkeypatch.setattr(server, '_tmux_run', lambda *args, **kwargs: next(captures))
+    monkeypatch.setattr(server, '_terminal_capture', lambda *args, **kwargs: next(captures))
     monkeypatch.setattr(server, '_rt_cache', {})
     monkeypatch.setattr(server, '_provider_captures', {})
     first = server._agent_runtime('FixtureAgent', session_created=101, session_id='$1')
@@ -643,7 +643,7 @@ def test_newest_indented_work_label_owns_the_elapsed_time():
 
 
 def test_question_footer_before_numbered_options_remains_question():
-    # Preserve the existing literal in test_runtime_tmux_target.py.
+    # Preserve the existing literal in test_runtime_herdr_target.py.
     parsed = server._parse_runtime("Enter to select · Esc to cancel\n❯ 1. Option")
     assert parsed["act_state"] == "question"
     assert parsed["work_disp"] is None

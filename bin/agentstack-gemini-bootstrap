@@ -2,7 +2,7 @@
 # agentstack-gemini-bootstrap — register a Google Antigravity CLI session with
 # ORRERY Mail before launching `agy`.
 #
-# USAGE: source this script inside the target tmux session, before exec'ing agy:
+# USAGE: source this script inside the target Herdr terminal, before exec'ing agy:
 #   source agentstack-gemini-bootstrap [WORK_DIR]
 #
 # Env (normally provided by ~/.agentstack/env.sh):
@@ -51,12 +51,7 @@ fi
 # shellcheck source=lib/agentstack-register.sh
 . "$SCRIPT_DIR/lib/agentstack-register.sh"
 
-TMUX_BIN="$(command -v tmux 2>/dev/null || true)"
-if [[ -z "$TMUX_BIN" ]]; then
-  for _c in /opt/homebrew/bin/tmux /usr/local/bin/tmux; do
-    [[ -x "$_c" ]] && { TMUX_BIN="$_c"; break; }
-  done
-fi
+. "$SCRIPT_DIR/lib/agentstack-launch.sh"
 
 CANDIDATE_AGENT_NAME=""
 REGISTER_MODE="candidate"
@@ -71,48 +66,31 @@ if [[ -n "$CANDIDATE_AGENT_NAME" ]]; then
   export AGENT_NAME
 fi
 
-TMUX_PREFLIGHT_CONFLICT=0
-if [[ -n "${TMUX:-}" && -n "$TMUX_BIN" && -n "${AGENT_NAME:-}" ]]; then
-  CURRENT_TMUX_SESSION="$("$TMUX_BIN" display-message -p '#S' 2>/dev/null || true)"
-  if [[ "$CURRENT_TMUX_SESSION" != "$AGENT_NAME" ]] && \
-     "$TMUX_BIN" has-session -t "=$AGENT_NAME" 2>/dev/null; then
-    TMUX_PREFLIGHT_CONFLICT=1
-    echo "warning: refusing identity registration: current tmux session '${CURRENT_TMUX_SESSION:-unknown}', target '$AGENT_NAME' already exists." >&2
-  fi
+# Confirm an existing name has not been bound to a different live
+# terminal or process. The Mail identity is reconciled in the same pane
+# after the server returns the canonical name.
+HERDR_PREFLIGHT_CONFLICT=0
+if [[ -n "${HERDR_PANE_ID:-}" && -n "${AGENT_NAME:-}" ]] &&
+   ! ags_herdr_bindings check-current-name "$AGENT_NAME"; then
+  HERDR_PREFLIGHT_CONFLICT=1
 fi
 
-TMUX_IDENTITY_MATCHED=0
+HERDR_IDENTITY_MATCHED=0
 finalize_agent_name() {
-  local current_session="" renamed_session=""
-  if [[ -n "${TMUX:-}" && -n "$TMUX_BIN" && -n "${AGENT_NAME:-}" ]]; then
-    current_session="$("$TMUX_BIN" display-message -p '#S' 2>/dev/null || true)"
-    if [[ "$current_session" == "$AGENT_NAME" ]]; then
-      TMUX_IDENTITY_MATCHED=1
-    elif "$TMUX_BIN" rename-session "$AGENT_NAME" 2>/dev/null; then
-      renamed_session="$("$TMUX_BIN" display-message -p '#S' 2>/dev/null || true)"
-      if [[ "$renamed_session" == "$AGENT_NAME" ]]; then
-        TMUX_IDENTITY_MATCHED=1
-      else
-        echo "warning: tmux rename-session reported success, but current session is '${renamed_session:-unknown}' instead of '$AGENT_NAME'." >&2
-      fi
-    else
-      echo "warning: tmux rename-session failed: current session '${current_session:-unknown}', target '$AGENT_NAME'." >&2
-    fi
-  elif [[ -n "${AGENT_NAME:-}" ]]; then
-    echo "warning: cannot verify tmux session name for agent identity '$AGENT_NAME'." >&2
-  fi
-  if [[ "$TMUX_IDENTITY_MATCHED" == "1" ]]; then
-    ags_record_managed_agent "$MANAGED_FILE" "${AGENT_NAME:-}"
-  fi
   export AGENT_NAME="${AGENT_NAME:-}"
   [[ -n "${CHILD_REGISTRATION_TOKEN:-}" ]] && export CHILD_REGISTRATION_TOKEN
+  if [[ -n "${HERDR_PANE_ID:-}" && -n "$AGENT_NAME" ]] &&
+     ags_herdr_bindings bind-current --owner-pid "$$" "$AGENT_NAME"; then
+    HERDR_IDENTITY_MATCHED=1
+    ags_record_managed_agent "$MANAGED_FILE" "$AGENT_NAME"
+  fi
   return 0
 }
 
 if [[ -z "$PROJECT_KEY" ]]; then
   echo "warning: AGENTSTACK_PROJECT_KEY unset; launching Antigravity with preselected AGENT_NAME=${AGENT_NAME:-}." >&2
   finalize_agent_name
-  if [[ -n "${TMUX:-}" && -n "${AGENT_NAME:-}" && "$TMUX_IDENTITY_MATCHED" != "1" ]]; then
+  if [[ -n "${HERDR_PANE_ID:-}" && -n "${AGENT_NAME:-}" && "$HERDR_IDENTITY_MATCHED" != "1" ]]; then
     return 1 2>/dev/null || exit 1
   fi
   return 0 2>/dev/null || exit 0
@@ -122,17 +100,17 @@ ags_mail_load_token
 if ! ags_mcp_call "health_check" >/dev/null 2>&1; then
   echo "warning: ORRERY Mail unreachable at $MCP_URL; launching Antigravity with preselected AGENT_NAME=${AGENT_NAME:-}." >&2
   finalize_agent_name
-  if [[ -n "${TMUX:-}" && -n "${AGENT_NAME:-}" && "$TMUX_IDENTITY_MATCHED" != "1" ]]; then
+  if [[ -n "${HERDR_PANE_ID:-}" && -n "${AGENT_NAME:-}" && "$HERDR_IDENTITY_MATCHED" != "1" ]]; then
     return 1 2>/dev/null || exit 1
   fi
   return 0 2>/dev/null || exit 0
 fi
 
-ags_start_mail_watcher "$TMUX_BIN" "$HOOKS_DIR"
+ags_start_mail_watcher "$HOOKS_DIR"
 
 REGISTERED_AGENT_NAME=""
 REGISTER_STATUS=1
-if [[ "$TMUX_PREFLIGHT_CONFLICT" != "1" ]]; then
+if [[ "$HERDR_PREFLIGHT_CONFLICT" != "1" ]]; then
   if ags_register_session "$PROJECT_KEY" "antigravity" "$GEMINI_MODEL" "agy" "$WORK_DIR" "$CANDIDATE_AGENT_NAME" "$REGISTER_MODE" >/dev/null 2>&1; then
     REGISTER_STATUS=0
     REGISTERED_AGENT_NAME="${AGS_REGISTERED_AGENT_NAME:-}"
@@ -149,10 +127,10 @@ fi
 if [[ -n "$REGISTERED_AGENT_NAME" ]]; then
   AGENT_NAME="$REGISTERED_AGENT_NAME"
   if [[ "${AGS_AGENT_NAME_SUBSTITUTED:-0}" == "1" ]]; then
-    echo "warning: ORRERY Mail changed requested identity '${AGS_REQUESTED_AGENT_NAME:-$CANDIDATE_AGENT_NAME}' to '$REGISTERED_AGENT_NAME'; reconciling tmux session name." >&2
+    echo "warning: ORRERY Mail changed requested identity '${AGS_REQUESTED_AGENT_NAME:-$CANDIDATE_AGENT_NAME}' to '$REGISTERED_AGENT_NAME'; reconciling Herdr terminal name." >&2
   fi
-elif [[ "$TMUX_PREFLIGHT_CONFLICT" == "1" ]]; then
-  echo "warning: agent registration skipped because the target tmux session name is already in use." >&2
+elif [[ "$HERDR_PREFLIGHT_CONFLICT" == "1" ]]; then
+  echo "warning: agent registration skipped because the target Herdr terminal name is already in use." >&2
 else
   echo "warning: agent registration failed; launching Antigravity with preselected AGENT_NAME=${AGENT_NAME:-}." >&2
 fi
@@ -162,23 +140,23 @@ IDENTITY_POLICY="$HOOKS_DIR/session-identity-policy.sh"
 . "$IDENTITY_POLICY"
 ags_require_launch_identity || { return 2 2>/dev/null || exit 2; }
 finalize_agent_name
-if [[ -n "$REGISTERED_AGENT_NAME" && "$TMUX_IDENTITY_MATCHED" == "1" ]]; then
+if [[ -n "$REGISTERED_AGENT_NAME" && "$HERDR_IDENTITY_MATCHED" == "1" ]]; then
   echo "ORRERY Mail registered: $AGENT_NAME"
 elif [[ -n "$REGISTERED_AGENT_NAME" ]]; then
-  echo "warning: ORRERY Mail registered as $AGENT_NAME, but tmux session name is not synchronized." >&2
+  echo "warning: ORRERY Mail registered as $AGENT_NAME, but Herdr terminal name is not synchronized." >&2
 else
   echo "ORRERY Mail not registered; AGENT_NAME preselected: ${AGENT_NAME:-}"
 fi
-if [[ -n "${TMUX:-}" && -n "${AGENT_NAME:-}" && "$TMUX_IDENTITY_MATCHED" != "1" ]]; then
+if [[ -n "${HERDR_PANE_ID:-}" && -n "${AGENT_NAME:-}" && "$HERDR_IDENTITY_MATCHED" != "1" ]]; then
   return 1 2>/dev/null || exit 1
 fi
 
-# Only a verified registration in this tmux session can issue a Reader receipt.
+# Only a verified registration in this Herdr terminal can issue a Reader receipt.
 _ags_agy_history="$SCRIPT_DIR/../dashboard/agy_history.py"
-if [[ -n "$REGISTERED_AGENT_NAME" && "$TMUX_IDENTITY_MATCHED" == 1 && -n "${TMUX_PANE:-}" &&
+if [[ -n "$REGISTERED_AGENT_NAME" && "$HERDR_IDENTITY_MATCHED" == 1 && -n "${HERDR_PANE_ID:-}" &&
       -n "${AGS_REGISTERED_AGENT_ID:-}" && -f "$_ags_agy_history" ]]; then
-  if _ags_agy_tmux="$("$TMUX_BIN" display-message -p -t "$TMUX_PANE" '#{session_name}|#{session_id}|#{session_created}|#{pid}')" &&
-      AGENTSTACK_AGY_HISTORY_LAUNCH="$("${AGENTSTACK_PYTHON:-python3}" "$_ags_agy_history" prepare "$AGS_REGISTERED_AGENT_ID" "$_ags_agy_tmux")"; then
+  if _ags_agy_terminal="$(ags_herdr_bindings current-identity)" &&
+      AGENTSTACK_AGY_HISTORY_LAUNCH="$("${AGENTSTACK_PYTHON:-python3}" "$_ags_agy_history" prepare "$AGS_REGISTERED_AGENT_ID" "$_ags_agy_terminal")"; then
     export AGENTSTACK_AGY_HISTORY_LAUNCH
   fi
 fi

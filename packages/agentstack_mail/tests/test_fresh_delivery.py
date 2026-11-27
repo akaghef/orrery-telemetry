@@ -1,8 +1,4 @@
-"""Mocked OS unit boundaries and separately selected real-platform acceptance.
-
-The real_tmux tests require the parent outside the Codex ps/tmux sandbox.
-Unit transport observations are not evidence of actual process ownership.
-"""
+"""Scripted editor unit cases and real Herdr/PTY integration fixtures."""
 from __future__ import annotations
 
 import asyncio
@@ -12,10 +8,9 @@ import os
 from pathlib import Path
 import runpy
 import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
+from types import SimpleNamespace
 import time
 from uuid import uuid4
 
@@ -43,36 +38,98 @@ async def prepared_route(client, tmp_path, monkeypatch):
     await record_session(client, event)
     base = layout(client);launch_id = json.loads((base/'current.json').read_text())['launch_id']
     run = base/'runs'/launch_id
-    value = dict(kind='orrery-fresh-tmux-route-v1',context_digest=client.context_digest,
-        launch_id=launch_id,socket_path='/private/tmp/fixture-only.sock',socket_identity=[11,22],
-        pane=dict(session_id='$1',pane_id='%2',pid=100),pane_process_start='pane-birth',
+    value = dict(kind=delivery.ROUTE_KIND,context_digest=client.context_digest,
+        launch_id=launch_id,socket_path='/private/tmp/fixture-only.sock',socket_identity=[7,8,11,22],server_pid=90,server_start='server-birth',
+        terminal_id='term-fixture',pane=dict(pid=100),pane_process_start='pane-birth',
         runner=dict(pid=101,process_start='runner-birth'),provider=dict(pid=102,process_start='provider-birth'),
         **identity(client))
-    _write_private(run/'tmux.json',value)
+    _write_private(run/delivery.ROUTE_FILE,value)
     return run,value
 
 
 def mocked_os(monkeypatch, *, phase=None, change=None, screen='❯ '):
     commands=[]
-    terminal=runpy.run_path(str(ROOT/'dashboard/terminal_state.py'))
     api=runpy.run_path(str(ROOT/'bin/lib/runtime_delivery.py'))
     class Refused(RuntimeError):pass
+    class Target(SimpleNamespace):
+        def as_dict(self):
+            return vars(self).copy()
     class Transport:
-        identity=(11,22)
+        epoch=((7,8,11,22),90,'server-birth')
         def __init__(self,path):self.path=Path(path)
-        def command(self,*args,**kwargs):
-            commands.append((args,kwargs))
-            if args[0]=='capture-pane':return subprocess.CompletedProcess(args,0,screen,'')
-            if args[0]=='load-buffer' and change:change()
-            return subprocess.CompletedProcess(args,1 if args[0]==phase else 0,'','')
+        def status(self, **kwargs):
+            return dict(status='running')
+        def call(self,method,**kwargs):
+            assert method=='ping'
+        def target(self,terminal_id,*,expected_pid=None,expected_start=None,**kwargs):
+            if (terminal_id,expected_pid,expected_start)!=('term-fixture',100,'pane-birth'):
+                raise Refused()
+            return Target(terminal_id=terminal_id,pane_id='w1:p2',workspace_id='w1',tab_id='w1:t1',
+                pid=100,process_start='pane-birth',shell_pid=100,shell_start='pane-birth',
+                server_pid=90,server_start='server-birth',socket_identity=self.epoch[0])
+        def read(self,target,**kwargs):
+            commands.append((('read',),kwargs))
+            return screen
+        def attach_argv(self,target):
+            commands.append((('attach',target.terminal_id),{}))
+            return ['/fixture/herdr','terminal','attach',target.terminal_id]
+        def attach_env(self):
+            return {'HERDR_SOCKET_PATH':str(self.path)}
+        def launch(self,name,cwd,argv,*,env):
+            commands.append((('launch',name,cwd,argv),{'env':env}))
+
+    shared=runpy.run_path(str(ROOT/'bin/lib/pane_submission.py'))
+    submit=shared['submit_terminal']
+    frame=shared['Frame']
+    # This is a staged unit fixture. Herdr byte transmission and provider
+    # rendering are independent integration checks.
+    monkeypatch.setitem(submit.__globals__,'try_lock',lambda _:os.open(os.devnull,os.O_RDWR))
+    class Editor:
+        def __init__(self,transport,target,*,admit):
+            self.draft=''
+        def capture(self):
+            return frame(Path('/private/tmp/fixture-only.sock'),90,'w1:p2',100,self.draft,
+                False,bracketed=True,foreground_command='claude',editor='claude')
+        def prepare(self,text):
+            commands.append((('prepare',),{}))
+            if change:change()
+            return phase!='prepare'
+        def paste(self,text):
+            commands.append((('paste',),{}))
+            if phase=='paste':return False
+            self.draft=text
+            return True
+        def press_key(self,key):
+            commands.append(((key,),{}))
+            if phase=='enter':return False
+            self.draft=''
+            return True
+        def discard(self):
+            pass
+    monkeypatch.setattr(delivery,'submission',lambda root:{'HerdrEditor':Editor,'submit_terminal':submit})
     processes=dict(process_start=lambda pid,**kw:{100:'pane-birth',101:'runner-birth',102:'provider-birth'}.get(pid),
                    belongs_to=lambda child,parent,uid,**kw:(child,parent) in {(101,100),(102,101)})
     processes['process_snapshot']=lambda **kw:{100:(1,os.getuid(),'pane-birth'),101:(100,os.getuid(),'runner-birth'),102:(101,os.getuid(),'provider-birth')}
     processes['snapshot_belongs_to']=runpy.run_path(str(ROOT/'bin/lib/process_observation.py'))['snapshot_belongs_to']
-    tmux=dict(Transport=Transport,TargetError=Refused,panes=lambda *a,**kw:[dict(session_id='$1',session='mutable-name',pane_id='%2',pid=100)],
-              compact_readiness=terminal['compact_readiness'])
-    monkeypatch.setattr(delivery,'helpers',lambda root:(tmux,processes,api))
-    return commands,tmux,processes
+    transport=dict(HerdrClient=Transport,default_socket=lambda:Path('/private/tmp/legacy-only.sock'))
+    monkeypatch.setattr(delivery,'helpers',lambda root:(transport,processes,api))
+    return commands,transport,processes
+
+
+
+@pytest.mark.parametrize('explicit',[False,True])
+def test_fresh_terminal_refuses_legacy_endpoint_before_opening(tmp_path,monkeypatch,explicit):
+    home=tmp_path/'install'
+    monkeypatch.setenv('AGENTSTACK_HOME',str(home))
+    monkeypatch.delenv('AGENTSTACK_RUNTIME_DIR',raising=False)
+    if explicit:
+        socket=tmp_path/'legacy.sock'
+        monkeypatch.setenv('AGENTSTACK_HERDR_SOCKET',str(socket))
+    else:
+        monkeypatch.delenv('AGENTSTACK_HERDR_SOCKET',raising=False)
+        socket=home/'runtime/herdr/herdr.sock'
+    with pytest.raises(B1Error,match='FRESH_LEGACY_TERMINAL_REFUSED'):
+        delivery.terminal_client(ROOT,socket)
 
 
 def test_process_snapshot_checks_births_and_same_uid_ancestry(monkeypatch):
@@ -103,13 +160,13 @@ def test_changed_birth_between_observations_refuses_target(tmp_path, monkeypatch
             def changed():
                 calls.append(True)
                 rows = original()
-                if len(calls) >= 3:
+                if len(calls) >= 2:
                     rows[102] = (101, os.getuid(), 'replacement-birth')
                 return rows
             processes['process_snapshot'] = changed
-            with pytest.raises(B1Error, match='FRESH_TMUX_TARGET_CHANGED'):
+            with pytest.raises(B1Error, match='FRESH_TERMINAL_TARGET_CHANGED'):
                 delivery.target(client, ROOT)
-            assert len(calls) == 3
+            assert len(calls) == 2
     asyncio.run(run())
 
 
@@ -122,7 +179,7 @@ def test_mocked_os_delivery_completes_only_after_submit_and_does_not_set_read_ac
                 auth=people[1]['auth'],recipients=[{'target_name':'Alpha'}]))
             assert (await delivery.deliver(client,ROOT))['completed']==1
             names=[args[0] for args,kw in commands]
-            assert names.index('load-buffer')<names.index('paste-buffer')<names.index('send-keys')
+            assert names.index('prepare')<names.index('paste')<names.index('enter')
             assert await delivery.deliver(client,ROOT)==dict(status='ok',completed=0)
             facts,pairs=await rows(runtime)
             assert facts[0]['completed_ts'] and pairs==[(sent['message_id'],people[0]['agent_id'],None,None)]
@@ -159,20 +216,20 @@ def test_resume_keeps_pending_for_normal_watch_once_admission_and_wake(tmp_path,
             if admission in {'idle','work'}:
                 assert result == dict(ok=True,routes=[dict(status='ok',completed=1,mail_agent_id=aid)])
                 names = [args[0] for args,_ in commands]
-                assert names.index('load-buffer') < names.index('paste-buffer') < names.index('send-keys')
-                assert sum(name == 'send-keys' for name in names) == 1
+                assert names.index('prepare') < names.index('paste') < names.index('enter')
+                assert sum(name == 'enter' for name in names) == 1
                 again = await delivery.watch_once(runtime.root/'config.json',ROOT)
                 assert again == dict(ok=True,routes=[dict(status='ok',completed=0,mail_agent_id=aid)])
-                assert sum(args[0] == 'send-keys' for args,_ in commands) == 1
+                assert sum(args[0] == 'enter' for args,_ in commands) == 1
                 facts,pairs = await rows(runtime)
                 assert facts[0]['completed_ts'] and pairs == [(sent['message_id'],aid,None,None)]
             else:
                 if admission == 'not-ready':
-                    assert result == dict(ok=False,routes=[dict(mail_agent_id=aid,reason='FRESH_TMUX_TARGET_NOT_READY')])
+                    assert result == dict(ok=False,routes=[dict(mail_agent_id=aid,reason='FRESH_TERMINAL_TARGET_NOT_READY')])
                 else:
                     assert result == dict(ok=True,routes=[dict(status=admission,completed=0,mail_agent_id=aid)])
                 assert await rows(runtime) == before
-                assert not any(args[0] in {'load-buffer','paste-buffer','send-keys'} for args,_ in commands)
+                assert not any(args[0] in {'prepare','paste','enter'} for args,_ in commands)
                 assert (runtime.root/'signals/agents'/str(aid)/(str(sent['message_id'])+'.signal')).is_file()
     asyncio.run(run())
 
@@ -196,16 +253,16 @@ def test_resume_post_and_normal_watcher_share_one_notification_handoff(tmp_path,
             if order == 'watcher-first':callbacks.reverse()
             await asyncio.gather(notifications.hook(client,event,ROOT,output=resumed),*callbacks)
             assert resumed.getvalue() == ''
-            assert int(bool(post.getvalue())) + sum(args[0] == 'send-keys' for args,_ in commands) == 1
+            assert int(bool(post.getvalue())) + sum(args[0] == 'enter' for args,_ in commands) == 1
             facts,pairs = await rows(runtime)
             assert facts[0]['completed_ts'] and pairs[0][2:] == (None,None)
             again = await delivery.watch_once(runtime.root/'config.json',ROOT)
             assert again['routes'] == [dict(status='ok',completed=0,mail_agent_id=people[0]['agent_id'])]
-            assert int(bool(post.getvalue())) + sum(args[0] == 'send-keys' for args,_ in commands) == 1
+            assert int(bool(post.getvalue())) + sum(args[0] == 'enter' for args,_ in commands) == 1
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('phase',['load-buffer','paste-buffer','send-keys'])
+@pytest.mark.parametrize('phase',['prepare','paste','enter'])
 def test_mocked_os_external_failure_keeps_pending_and_retries_wait_for_existing_policy(tmp_path,monkeypatch,phase):
     async def run():
         async with live(tmp_path) as (runtime,people,client,_):
@@ -216,9 +273,14 @@ def test_mocked_os_external_failure_keeps_pending_and_retries_wait_for_existing_
             with pytest.raises(B1Error):await delivery.deliver(client,ROOT)
             facts,pairs=await rows(runtime)
             assert facts[0]['completed_ts'] is None and pairs[0][2:]==(None,None)
-            before=len([row for row in commands if row[0][0]=='load-buffer'])
-            assert (await delivery.deliver(client,ROOT))['completed']==0
-            assert len([row for row in commands if row[0][0]=='load-buffer'])==before
+            before=len([row for row in commands if row[0][0]=='prepare'])
+            if phase=='prepare':
+                with pytest.raises(B1Error):await delivery.deliver(client,ROOT)
+                assert len([row for row in commands if row[0][0]=='prepare'])==before+1
+                assert not any(row[0][0]=='paste' for row in commands)
+            else:
+                assert (await delivery.deliver(client,ROOT))['completed']==0
+                assert len([row for row in commands if row[0][0]=='prepare'])==before
     asyncio.run(run())
 
 
@@ -238,13 +300,13 @@ def test_mocked_os_changed_proof_never_hands_off_or_consumes(tmp_path,monkeypatc
                 p=run_path/'session.json';v=json.loads(p.read_text());v['native_session_id']=str(uuid4());p.write_text(canonical(v))
             elif damage=='provider-birth':row['provider']=dict(row['provider'],process_start='other')
             elif damage=='pane-birth':row['pane_process_start']='other'
-            elif damage=='pane':row['pane']=dict(row['pane'],pane_id='%999')
+            elif damage=='pane':row['terminal_id']='term-replacement'
             elif damage=='socket':row['socket_identity']=[99,99]
             elif damage=='ended':_write_private(run_path/'ended.json',dict(exit_code=0,launch_id=original['launch_id']))
-            (run_path/'tmux.json').write_text(canonical(row))
+            (run_path/delivery.ROUTE_FILE).write_text(canonical(row))
             before=await snapshot(runtime)
             with pytest.raises(B1Error):await delivery.deliver(client,ROOT)
-            assert not any(args[0] in {'load-buffer','paste-buffer','send-keys'} for args,kw in commands)
+            assert not any(args[0] in {'prepare','paste','enter'} for args,kw in commands)
             assert await snapshot(runtime)==before
     asyncio.run(run())
 
@@ -254,12 +316,12 @@ def test_mocked_os_changed_target_after_load_never_pastes(tmp_path,monkeypatch):
         async with live(tmp_path) as (runtime,people,client,_):
             run_path,original=await prepared_route(client,tmp_path,monkeypatch)
             def change():
-                p=run_path/'tmux.json';v=json.loads(p.read_text());v['pane']['pane_id']='%999';p.write_text(canonical(v))
+                p=run_path/delivery.ROUTE_FILE;v=json.loads(p.read_text());v['terminal_id']='term-replacement';p.write_text(canonical(v))
             commands,_,_=mocked_os(monkeypatch,change=change)
             await runtime.core.write_message('send',**send_args(runtime,people,
                 auth=people[1]['auth'],recipients=[{'target_name':'Alpha'}]))
             with pytest.raises(B1Error):await delivery.deliver(client,ROOT)
-            assert not any(args[0] in {'paste-buffer','send-keys'} for args,kw in commands)
+            assert not any(args[0] in {'paste','enter'} for args,kw in commands)
             assert (await rows(runtime))[0][0]['completed_ts'] is None
     asyncio.run(run())
 
@@ -289,7 +351,6 @@ def test_watcher_explicit_fresh_does_not_fall_back_to_legacy_on_missing_or_mixed
         assert result.returncode==2 and 'FRESH_' in result.stderr and result.stdout==''
 
 
-# Real platform cases below are selected by ProOpus, not the Codex sandbox.
 NATIVE=r'''
 import json,os,pathlib,select,subprocess,sys,termios,time,tty,uuid
 provider=os.environ['TEST_PROVIDER'];args=sys.argv[1:]
@@ -307,21 +368,69 @@ result=subprocess.run(command,input=json.dumps(event),capture_output=True,text=T
 trace=pathlib.Path(os.environ['TEST_TRACE'])
 trace.write_text(json.dumps(dict(session=session,returncode=result.returncode,stdout=result.stdout,stderr=result.stderr)))
 if result.returncode:sys.exit(17)
-tty.setraw(0);sys.stdout.write('\x1b[?2004h');sys.stdout.flush()
-control=pathlib.Path(os.environ['TEST_CONTROL']);received=pathlib.Path(os.environ['TEST_RECEIVED'])
-glyph='›' if provider=='codex' else '❯';last=None;raw=b''
+program=provider
+default_style='busy'
+
+'''
+
+
+# On the real PTY, render a draft only after a complete bracketed paste and
+# record submission only after a distinct Enter outside the paste.
+TTY_EDITOR=r'''
+import select,termios,tty
+tty.setraw(0)
+control=pathlib.Path(os.environ['TEST_CONTROL'])
+received=pathlib.Path(os.environ['TEST_RECEIVED'])
+raw=b'';draft=None;last=None
+
+def redraw(style):
+    import unicodedata
+    if style in ('bare','unknown'):
+        lines=['$ '];cursor=1
+    else:
+        border='────────────'
+        if program=='claude':
+            lines=(['✳ Working…'] if style=='busy' else [])+[border,'❯ '+('[Pasted text #1]' if draft else ''),border]
+            cursor=len(lines)-1
+        elif program=='codex':
+            shown=f'\x1b[36m[PastedContent{len(draft)}chars]\x1b[39m' if draft else ''
+            lines=(['• Working (1 s)'] if style=='busy' else [])+['› '+shown,'? for shortcuts']
+            cursor=len(lines)-1
+        elif program=='dsh':
+            shown=f'▸ 1 lines・{len(draft.encode("utf-16-le"))//2} chars・{draft[:20]}…・hover to peek' if draft else ''
+            lines=['╭────────────╮','⌸ ❯ '+('typed' if style=='typed' else shown)+' ⛶',
+                   '╰────────────╯','ctx 19.5% (12.5k/64k)','? for shortcuts']
+            cursor=2
+        else:
+            shown='[Pasted text #1: 1 lines → /tmp/fixture/pastes/paste_1_000001.txt]' if draft else ''
+            lines=['☤ fixture',border,'❯ '+('typed' if style=='typed' else shown),border]
+            cursor=3
+    visible=lines[cursor-1].split('\x1b[39m')[0].replace('\x1b[36m','').removesuffix(' ⛶')
+    column=1+sum(2 if unicodedata.east_asian_width(c) in ('W','F') else 1 for c in visible)
+    sys.stdout.write('\x1b[?2004h\x1b[2J\x1b[H'+'\r\n'.join(lines)+f'\x1b[{cursor};{column}H')
+    sys.stdout.flush()
+
+style=control.read_text() if control.exists() else default_style
+redraw(style);last=(style,draft)
 pathlib.Path(os.environ['TEST_READY']).write_text(session)
 while True:
- style=control.read_text() if control.exists() else 'busy'
- if style=='stop':break
- if style!=last:
-  sys.stdout.write('\x1b[2J\x1b[H'+('$ ' if style=='bare' else ('• Working (1 s)\r\n' if style=='busy' else '')+glyph+' '));sys.stdout.flush();last=style
- if select.select([sys.stdin],[],[],.05)[0]:
-  raw+=os.read(0,65536)
-  if b'\r' in raw or b'\n' in raw:
-   with received.open('a') as stream:stream.write(json.dumps(dict(session=session,text=raw.decode('utf-8',errors='replace')))+'\n')
-   raw=b''
+    style=control.read_text() if control.exists() else default_style
+    if style=='stop':break
+    if (style,draft)!=last:
+        redraw(style);last=(style,draft)
+    if not select.select([sys.stdin],[],[],.05)[0]:continue
+    raw+=os.read(0,65536)
+    if raw.startswith(b'\x1b[200~'):
+        end=raw.find(b'\x1b[201~',6)
+        if end<0:continue
+        draft=raw[6:end].decode('utf-8',errors='strict')
+        raw=raw[end+6:]
+    if draft is not None and raw.startswith((b'\r',b'\n')):
+        with received.open('a') as stream:
+            stream.write(json.dumps(dict(session=session,text=draft))+'\n')
+        draft=None;raw=raw[1:]
 '''
+NATIVE += TTY_EDITOR
 
 
 def delivery_launch_command(entry, cwd, provider, binary, context):
@@ -371,94 +480,65 @@ def test_delivery_codex_preflight_does_not_run_session_start(tmp_path):
 
 
 @pytest.mark.parametrize('provider',['claude','codex'])
-def test_real_tmux_watcher_uses_only_bound_native_and_rejects_respawn(tmp_path,provider):
-    """External-only: actual private socket, native entry, ps and real watcher."""
+def test_real_herdr_watcher_uses_only_bound_native_and_rejects_replacement(tmp_path,provider):
+    """Real Herdr/PTY/events, real fresh entry/watcher, scripted native provider."""
+    from test_fresh_child import private_herdr
     async def run():
         async with live(tmp_path) as (runtime,people,client,_):
-            home,binary=prepare(client,provider,tmp_path)
+            _,binary=prepare(client,provider,tmp_path)
             binary.write_text('#!'+sys.executable+'\n'+NATIVE)
-            private=Path(tempfile.mkdtemp(prefix='o213-owned-tmux-',dir='/private/tmp'))
-            socket=private/'notify.sock'
             control=tmp_path/'control';control.write_text('busy')
             received,ready=tmp_path/'received.jsonl',tmp_path/'native.ready'
-            launch_stderr=tmp_path/'launcher.stderr'
-            env=environment(client,AGENTSTACK_RUNTIME_MODE='fresh',**{'AGENTSTACK_'+provider.upper()+'_BIN':str(binary)},
+            env=environment(client,AGENTSTACK_RUNTIME_MODE='fresh',AGENTSTACK_PYTHON=sys.executable,
+                **{'AGENTSTACK_'+provider.upper()+'_BIN':str(binary)},
                 TEST_PROVIDER=provider,TEST_TRACE=str(tmp_path/'native-trace.json'),TEST_CONTROL=str(control),
                 TEST_RECEIVED=str(received),TEST_READY=str(ready),LC_ALL='en_US.UTF-8')
-            tmux=shutil.which('tmux');assert tmux,'tmux unavailable'
-            log=[]
-            async def command(*args,check=True):
-                result=await asyncio.to_thread(subprocess.run,[tmux,'-u','-S',str(socket),*args],
-                    env=env,capture_output=True,text=True,timeout=15)
-                log.append(dict(args=list(args),returncode=result.returncode,stdout=result.stdout,stderr=result.stderr))
-                (tmp_path/'tmux-commands.json').write_text(canonical(log))
-                if check:assert result.returncode==0,result.stderr
-                return result
-            # This server and every pane belong exclusively to this fixture.
-            created=False
-            try:
+            with private_herdr() as transport:
                 entry=ROOT/('bin/agent-start-codex' if provider=='codex' else 'bin/agent-start')
-                started=await command('new-session','-d','-s','fixture','-P','-F','#{pane_id}',
-                    # A user's default tmux shell may source env.sh at startup.
-                    # Keep the fixture interpreter after that shell has started.
-                    delivery_launch_command(entry,tmp_path,provider,binary,client.path)
-                    +' 2>'+shlex.quote(str(launch_stderr)));created=True
-                pane=started.stdout.strip()
-                other=(await command('new-window','-d','-t','fixture','-P','-F','#{pane_id}','exec /bin/cat')).stdout.strip()
+                pane=await asyncio.to_thread(transport.launch,'fresh-watcher-owner',tmp_path,
+                    ['/bin/bash',str(entry),str(tmp_path)],env)
+                other=await asyncio.to_thread(transport.launch,'fresh-watcher-neighbor',tmp_path,['/bin/cat'])
                 deadline=time.monotonic()+40
                 while not ready.exists():
-                    assert time.monotonic()<deadline, (tmp_path/'native-trace.json').read_text() if (tmp_path/'native-trace.json').exists() else canonical(dict(
-                        tmux=log, launcher_stderr=launch_stderr.read_text() if launch_stderr.exists() else 'not created'))
+                    assert time.monotonic()<deadline, (tmp_path/'native-trace.json').read_text() if (tmp_path/'native-trace.json').exists() else transport.read(pane)
                     await asyncio.sleep(.1)
-                # Launch observation publication can follow native SessionStart.
                 base=client.path.parent/'launch'
                 current=json.loads((base/'current.json').read_text())['launch_id']
                 run_path=base/'runs'/current
-                while not (run_path/'tmux.json').exists():
+                while not (run_path/delivery.ROUTE_FILE).exists():
                     assert time.monotonic()<deadline;await asyncio.sleep(.05)
                 native=json.loads((run_path/'session.json').read_text())
-                assert native['native_session_id']==ready.read_text()
-                observed=json.loads((run_path/'tmux.json').read_text())
-                assert observed['pane']['pane_id']==pane
-                sent=await runtime.core.write_message('send',**send_args(runtime,people,
+                observed=json.loads((run_path/delivery.ROUTE_FILE).read_text())
+                assert native['native_session_id']==ready.read_text() and observed['terminal_id']==pane.terminal_id
+                await runtime.core.write_message('send',**send_args(runtime,people,
                     auth=people[1]['auth'],recipients=[{'target_name':'Alpha'}],subject='owned-pane-only'))
                 async def once():
                     watcher_env=dict(env)
                     watcher_env.pop('AGENTSTACK_FRESH_CLIENT_CONTEXT',None)
-                    result=await asyncio.to_thread(subprocess.run,['/bin/bash',str(WATCHER),'--fresh-config',
+                    return await asyncio.to_thread(subprocess.run,['/bin/bash',str(WATCHER),'--fresh-config',
                         str(runtime.root/'config.json'),'--once'],env=watcher_env,capture_output=True,text=True,timeout=60)
-                    with (tmp_path/'watcher-output.jsonl').open('a') as stream:
-                        stream.write(canonical(dict(returncode=result.returncode,stdout=result.stdout,stderr=result.stderr))+'\n')
-                    return result
-                first=await once();assert first.returncode==0,first.stdout+first.stderr
+                first=await once()
+                assert first.returncode==0,(first.stdout,repr(transport.read(pane)))
                 assert json.loads(first.stdout)['routes']==[dict(status='ok',completed=1,mail_agent_id=people[0]['agent_id'])]
                 while not received.exists():
                     assert time.monotonic()<deadline;await asyncio.sleep(.05)
                 messages=[json.loads(s) for s in received.read_text().splitlines()]
                 assert len(messages)==1 and 'owned-pane-only' in messages[0]['text'] and messages[0]['session']==native['native_session_id']
-                assert 'owned-pane-only' not in (await command('capture-pane','-p','-t',other)).stdout
+                assert 'owned-pane-only' not in transport.read(other)
                 again=await once();assert again.returncode==0 and json.loads(again.stdout)['routes'][0]['completed']==0
                 facts,pairs=await rows(runtime)
                 assert facts[0]['completed_ts'] and pairs[0][2:]==(None,None)
-                # Keep a second message pending while proving terminal refusal.
-                second=await runtime.core.write_message('send',**send_args(runtime,people,request_id='second',
+                await runtime.core.write_message('send',**send_args(runtime,people,request_id='second',
                     auth=people[1]['auth'],recipients=[{'target_name':'Alpha'}],subject='must-stay-pending'))
                 control.write_text('bare');await asyncio.sleep(.2)
-                bare=await once();assert bare.returncode==1 and 'FRESH_TMUX_TARGET_NOT_READY' in bare.stdout
+                bare=await once();assert bare.returncode==1 and 'FRESH_TERMINAL_TARGET_NOT_READY' in bare.stdout
                 assert len(received.read_text().splitlines())==1
-                # Reusing the same pane ID with a new process must not admit cat.
-                await command('respawn-pane','-k','-t',pane,'exec /bin/cat')
+                await asyncio.to_thread(transport.close,pane)
+                replacement=await asyncio.to_thread(transport.launch,'fresh-watcher-owner',tmp_path,['/bin/cat'])
+                assert replacement.terminal_id != pane.terminal_id
                 stale=await once();assert stale.returncode in (0,1)
                 assert not any(row.get('completed') for row in json.loads(stale.stdout)['routes'])
-                assert 'must-stay-pending' not in (await command('capture-pane','-p','-t',pane)).stdout
+                assert 'must-stay-pending' not in transport.read(replacement)
                 facts,pairs=await rows(runtime)
                 assert facts[1]['completed_ts'] is None and all(r[2:] == (None,None) for r in pairs)
-            finally:
-                if created:
-                    stopped=await command('kill-server',check=False)
-                    assert stopped.returncode==0,stopped.stderr
-                    (tmp_path/'tmux-cleanup.json').write_text(canonical(dict(socket=str(socket),stopped=True)))
-                    # No socket outside this owned private root is ever removed.
-                    if socket.exists():socket.unlink()
-                shutil.rmtree(private)
     asyncio.run(run())

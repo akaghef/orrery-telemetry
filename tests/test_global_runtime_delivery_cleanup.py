@@ -15,16 +15,16 @@ from test_global_runtime_delivery_recovery import app_fixture
 def test_unsafe_intent_directory_does_not_hide_other_message(server,launch,monkeypatch,consumer):
     client,delivery,row=launch
     bad,good=send(server),send(server)
-    delivery.prepare(bad,'tmux')
+    delivery.prepare(bad,'herdr')
     directory=delivery.consumer_agent()/'messages'/str(bad)
     directory.chmod(0o755)
     monkeypatch.setattr(type(delivery),'hints',lambda self:[bad,good])
     delivered=[]
     def complete(self,mid):
-        item=self.prepare(mid,'tmux')
+        item=self.prepare(mid,'herdr')
         if item['state']=='handoff':
             self.callback(mid,item['attempt_id'],confirmed=True);delivered.append(mid)
-    monkeypatch.setattr(type(delivery),'deliver_tmux',complete)
+    monkeypatch.setattr(type(delivery),'deliver_terminal',complete)
     try:
         if consumer=='hook':
             notices=delivery.hook_notifications('claude-hook')

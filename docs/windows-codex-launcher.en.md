@@ -1,8 +1,8 @@
-Community-maintained / experimental. Validation environment: Windows 11 build 26200, CPython 3.12.10, Windows PowerShell 5.1, Codex 0.153.4, and WinGet `arndawg.tmux-windows` version `3.6a-win32.7` (binary `tmux3.6a-win32`).
+Community-maintained / experimental. The Herdr path has not yet been run on native Windows.
 
 # Windows Codex child launcher (PR1)
 
-PR1 for [Issue #14](https://github.com/gyroid-eth/orrery-telemetry/issues/14) is an experimental boundary for starting a pre-registered Codex child in its own native-Windows tmux server.
+PR1 for [Issue #14](https://github.com/gyroid-eth/orrery-telemetry/issues/14) is an experimental boundary for starting a pre-registered Codex child in its own native Windows Herdr server.
 Native Windows is not a supported ORRERY Telemetry environment.
 WSL2 is the Windows path maintained for verification.
 Dashboard NEW AGENT / SPAWN stays disabled, and this launcher does not enable Dashboard SPAWN.
@@ -12,8 +12,7 @@ The parent agent uses ORRERY Mail to pre-register the child identity, prepare co
 
 ## Before launch
 
-- Install native tmux separately.
-  The validation environment used `arndawg.tmux-windows` `3.6a-win32.7` and the `tmux3.6a-win32` binary.
+- Install [native Herdr](https://herdr.dev/tui/docs/windows-beta/) separately. Pass its absolute executable as `AGENTSTACK_HERDR_BIN` when it is outside `PATH`.
 - `--codex-home` must already be an existing child-specific private directory.
   Its ACL must allow access only to the current user SID.
   Do not put your own `config.toml` in this directory; the launcher creates and owns a child-specific file for each run.
@@ -68,23 +67,28 @@ The main arguments are:
 | `--approval` | `never`, `on-request`, or `untrusted`; default `never`. |
 | `--ready-timeout` | Seconds to wait for a recognized prompt; default 90 seconds. |
 
-The launcher starts its own tmux server and records that server's PID, creation time, and executable before issuing a client command.
+The launcher starts its own Herdr server and records that server's PID, creation time, and executable before issuing a client command.
 If the server exits before its named pipe is ready, the launcher fails without creating a second server.
 If the child never reaches a recognized prompt, the pane is saved in private state and no task is sent.
 When Codex asks whether to trust `--cwd`, an interactive PowerShell launch shows that decision in the window which started it.
 Type `yes` to choose Codex's **Yes, continue** option; any other input cancels the launch and cleans up its state.
 The launcher never confirms directory trust by itself.
 When the caller has no interactive console (for example, a future Dashboard caller), the launcher returns `status=trust_required` with the state, socket, and session instead of waiting on hidden input.
-Attach to the recorded session, choose **Yes, continue**, and run the `resume` action with the returned state directory:
+Open the verified, dedicated Herdr server in a separate PowerShell window. Choose **Yes, continue** there, detach with `Ctrl+B`, then `Q`, and run `resume` with the recorded state directory.
 
 ```powershell
-tmux -S '<tmux_socket>' attach-session -t '<session>'
+$env:HERDR_CONFIG_PATH = '<herdr_config>'
+$env:HERDR_SOCKET_PATH = '<herdr_socket>'
+$env:XDG_CONFIG_HOME = Split-Path -Parent $env:HERDR_CONFIG_PATH
+$env:XDG_STATE_HOME = $env:XDG_CONFIG_HOME
+$env:XDG_CACHE_HOME = $env:XDG_CONFIG_HOME
+& '<herdr_bin>'
 
 $State = 'C:\path\to\private-launch-state\<state-directory-returned-by-launch>'
 & $Python -X utf8 $Launcher resume --state-directory $State
 ```
 
-Use the exact `tmux_socket` and `session` values from the launch result / stderr.
+Use the exact `herdr_socket`, `herdr_config`, and `herdr_bin` values from the launch result or stderr.
 Use `-S`, not `-L`, for the socket.
 
 ## Token and state boundaries

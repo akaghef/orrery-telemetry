@@ -2,7 +2,13 @@
 
 This directory is the source of truth for the optional Codex App bridge. It
 keeps experimental app-server control isolated from ORRERY Mail identities and
-from the dashboard's tmux runtime path.
+from the dashboard's Herdr runtime path.
+
+Fresh Desktop can launch external children on an operator-prepared Herdr
+server. Set `AGENTSTACK_CODEX_APP_CHILD_SOCKET` to its private, absolute API
+socket before the bridge starts, following the [fresh configuration guide](../../docs/fresh-global-update.en.md).
+The launcher verifies this endpoint before handoff. A missing or unreachable
+endpoint leaves preparation available and stops execution.
 
 With an explicit global client context, the bridge uses the common client's fixed layout, stable agent IDs, shared proxy, and S2b notification facts. It opens no legacy identity or delivery database. See [global delivery client](../../docs/global-delivery-client.en.md) ([日本語](../../docs/global-delivery-client.md)) for configuration, unknown outcomes, operator recovery and fixture-only App cold-wake verification. The existing default remains legacy mode; activation is false.
 
@@ -45,7 +51,7 @@ The legacy implementation provides:
   blocked child delivery exposes only its parent root external ID for a future
   count-only escalation path;
 - injectable ORRERY Mail transport and a Codex App runtime provider;
-- fake-server protocol tests that do not start Codex or require tmux.
+- fake-server protocol tests that do not start Codex or require a terminal service.
 
 ## Identity lifecycle
 

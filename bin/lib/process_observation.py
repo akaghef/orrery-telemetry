@@ -57,14 +57,23 @@ def process_start(pid, *, deadline=None):
         return None
 
 
-def process_snapshot(*, deadline=None, include_groups=False):
+def process_snapshot(*, deadline=None, include_groups=False, pids=None):
     """One ephemeral PID/parent/UID/birth observation; never cache it."""
     try:
         fields = 'pid=,ppid=,uid=,pgid=,lstart=' if include_groups else 'pid=,ppid=,uid=,lstart='
-        result = subprocess.run(['ps', '-axo', fields],
-                                capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'),
-                                timeout=remaining(deadline))
+        if pids is None:
+            command = ['ps', '-axo', fields]
+        else:
+            selected = tuple(dict.fromkeys(pids))
+            if not selected or any(type(pid) is not int or pid <= 0 for pid in selected):
+                raise ValueError('invalid process IDs')
+            command = ['ps', '-p', ','.join(str(pid) for pid in selected), '-o', fields]
+        result = subprocess.run(command, capture_output=True, text=True,
+                                env=dict(os.environ, LC_ALL='C'), timeout=remaining(deadline))
         if result.returncode:
+            if (pids is not None and result.returncode == 1
+                    and not result.stdout.strip() and not result.stderr.strip()):
+                return {}
             return None
         rows = {}
         for line in result.stdout.splitlines():
@@ -77,7 +86,7 @@ def process_snapshot(*, deadline=None, include_groups=False):
                 return None
             rows[pid] = (parent, owner, parts[count].strip())
             if include_groups:rows[pid] += (int(parts[3]),)
-        return rows or None
+        return rows if pids is not None else rows or None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 

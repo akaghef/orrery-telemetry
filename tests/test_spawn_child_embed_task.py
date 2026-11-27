@@ -5,6 +5,8 @@ import json
 import os
 import pathlib
 import stat
+import shutil
+import tempfile
 import subprocess
 import sys
 
@@ -24,60 +26,59 @@ def _executable(path: pathlib.Path, text: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
+@pytest.fixture(autouse=True)
+def isolated_herdr_socket(monkeypatch):
+    with tempfile.TemporaryDirectory(prefix="ot-embed-", dir=pathlib.Path("/tmp").resolve()) as directory:
+        socket = pathlib.Path(directory) / "herdr.sock"
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(socket))
+        yield
+        if socket.exists():
+            subprocess.run([sys.executable, str(ROOT / "bin/agentstack-herdr"), "stop-server"],
+                           capture_output=True, text=True, timeout=10, check=True)
+
+
 def _fake_launch_env(
     tmp_path: pathlib.Path, *, codex: bool,
 ) -> tuple[dict[str, str], pathlib.Path]:
+    assert shutil.which("herdr"), "embedded-task integration requires real Herdr"
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    tmux_log = tmp_path / "tmux.log"
-    tmux_alive = tmp_path / "tmux.alive"
+    provider_record = tmp_path / "provider.json"
+    for program in ("codex", "claude"):
+        fixture = f"""#!{sys.executable}
+import json
+import os
+from pathlib import Path
+import select
+import sys
+import time
 
-    _executable(
-        bindir / "tmux",
-        "#!/bin/bash\n"
-        "{ printf 'CALL'; for arg in \"$@\"; do printf '\\034%s' \"$arg\"; done; "
-        "printf '\\035\\n'; } >> \"$FAKE_TMUX_LOG\"\n"
-        "case \"${1:-}\" in\n"
-        # A Codex child reads its task from the 0600 file named in its env
-        # (the argv path); record what it would have received.
-        "  new-session) : > \"$FAKE_TMUX_ALIVE\"\n"
-        "    for arg in \"$@\"; do case \"$arg\" in AGENTSTACK_CODEX_PROMPT_FILE=*)\n"
-        "      printf 'ARGV_TASK\\034' >> \"$FAKE_TMUX_LOG\"; cat \"${arg#*=}\" >> \"$FAKE_TMUX_LOG\"\n"
-        # Codex then shows the task it was started with, as the real one does.
-        "      { printf '› '; cat \"${arg#*=}\"; printf '\\n'; } > \"$FAKE_TMUX_LOG.screen\" ;;\n"
-        # A Claude child reads its first prompt from the file named in its env
-        # (the launch argument); record what it would have received and its mode.
-        "      CLAUDE_CHILD_PROMPT_FILE=*) printf 'ARGV_TASK\\034%s\\034' \"$(stat -c %a \"${arg#*=}\" 2>/dev/null || stat -f %Lp \"${arg#*=}\")\" >> \"$FAKE_TMUX_LOG\"\n"
-        "      cat \"${arg#*=}\" >> \"$FAKE_TMUX_LOG\" ;; esac; done ;;\n"
-        "  capture-pane)\n"
-        "    if [[ \"${FAKE_CODEX:-0}\" == 1 ]]; then\n"
-        "      [[ -f \"$FAKE_TMUX_LOG.screen\" ]] && cat \"$FAKE_TMUX_LOG.screen\"\n"
-        "      printf '\\ngpt-5.5 xhigh · ~/workspace\\n'\n"
-        "      [[ \"${FAKE_CODEX_START_RUNNING:-0}\" == 1 ]] && printf '• Working (1s • esc to interrupt)\\n'\n"
-        "    else\n"
-        "      printf '\\n❯ \\n'\n"
-        "    fi; exit 0 ;;\n"
-        "  has-session) [[ -f \"$FAKE_TMUX_ALIVE\" ]] ;;\n"
-        "  kill-session) rm -f \"$FAKE_TMUX_ALIVE\" ;;\n"
-        "  load-buffer) cat \"$4\" >> \"$FAKE_TMUX_LOG\" ;;\n"
-        "  display-message)\n"
-        "    if [[ -f \"$FAKE_TMUX_LOG.warm-name\" ]]; then\n"
-        "      name=$(cat \"$FAKE_TMUX_LOG.warm-name\")\n"
-        "      if [[ \"$*\" == *\"-t =$name\"* && \"$*\" == *'#{pane_id}'* ]]; then printf '%s\\n' '%warm-fixture'; exit 0; fi\n"
-        "      if [[ \"$*\" == *'-t %warm-fixture'* ]]; then printf '%s\\n' \"${FAKE_WARM_IDENTITY_OVERRIDE:-$name}\"; exit 0; fi\n"
-        "    fi\n"
-        "    printf 'ParentAgent\\n' ;;\n"
-        "esac\n",
-    )
+if sys.argv[1:2] == ["--help"]:
+    print("  --ask-for-approval <POLICY>")
+    raise SystemExit(0)
+if sys.argv[1:2] == ["--version"]:
+    print({"codex-cli 0.160.0" if program == "codex" else "2.1.300 (Claude Code)"!r})
+    raise SystemExit(0)
+log = Path({str(provider_record)!r})
+temp = log.with_suffix(".tmp")
+temp.write_text(json.dumps({{"argv": sys.argv[1:],
+    "permission_flags": os.environ.get("AGENTSTACK_CODEX_PERMISSION_FLAGS", ""),
+    "provider": {program!r},
+    "observer_policy": os.environ.get("AGENTSTACK_AUTO_OPEN_CHILD")}}))
+temp.replace(log)
+if {program!r} == "codex":
+    print("gpt-5.5 xhigh · ~/workspace\\n• Working (1s • esc to interrupt)", flush=True)
+else:
+    print("❯ ", flush=True)
+events, _, _ = select.select([sys.stdin], [], [], 120)
+if events:
+    log.with_suffix(".input").write_text(sys.stdin.readline())
+time.sleep(120)
+"""
+        _executable(bindir / program, fixture)
+    # The launcher readiness budgets count polling intervals, so keep tests
+    # deterministic and short. The provider fixture uses its own process wait.
     _executable(bindir / "sleep", "#!/bin/bash\nexit 0\n")
-    _executable(
-        bindir / "codex",
-        "#!/bin/bash\n"
-        "if [[ \"${1:-}\" == --help ]]; then\n"
-        "  printf '%s\\n' '  --ask-for-approval <POLICY>'\n"
-        "fi\n",
-    )
-    _executable(bindir / "claude", "#!/bin/bash\nexit 0\n")
 
     home = tmp_path / "home"
     home.mkdir()
@@ -104,12 +105,12 @@ def _fake_launch_env(
         # fixture reach a Mail that happens to run on the default port.
         "AGENTSTACK_MCP_URL": "http://127.0.0.1:9/mcp",
         "AGENTSTACK_TERMINAL": "none",
-        "FAKE_TMUX_LOG": str(tmux_log),
-        "FAKE_TMUX_ALIVE": str(tmux_alive),
-        "FAKE_CODEX": "1" if codex else "0",
+        "PROVIDER_RECORD": str(provider_record),
+        "AGENTSTACK_CLAUDE_BIN": str(bindir / "claude"),
+        "AGENTSTACK_CODEX_BIN": str(bindir / "codex"),
+        "AGENTSTACK_CHILD_START_CHECK": "0",
+        "SHELL": "/bin/bash",
     })
-    from _fake_tmux_transport import add_transport_evidence
-    add_transport_evidence(bindir,env)
     return env, workdir
 
 
@@ -223,10 +224,8 @@ def test_orrery_only_stops_before_cli_when_profile_home_cannot_be_built(
 
     assert result.returncode != 0
     assert "could not create the requested Codex MCP profile" in result.stderr
-    tmux_log = pathlib.Path(env["FAKE_TMUX_LOG"])
-    assert not tmux_log.exists() or "new-session" not in tmux_log.read_text(
-        encoding="utf-8"
-    )
+    assert not pathlib.Path(env["PROVIDER_RECORD"]).exists()
+    assert not pathlib.Path(env["AGENTSTACK_HERDR_SOCKET"]).exists()
 
 
 @pytest.mark.parametrize("prompt_path,approval_override,sandbox,full_access,expected_flags", [
@@ -282,14 +281,16 @@ def test_orrery_only_notice_reaches_each_preregistered_codex_prompt(
     )
 
     assert result.returncode == 0, result.stderr
-    injected = pathlib.Path(env["FAKE_TMUX_LOG"]).read_text(encoding="utf-8")
-    assert f"\034AGENTSTACK_CODEX_PERMISSION_FLAGS={expected_flags}\034" in injected
+    record_path = pathlib.Path(env["PROVIDER_RECORD"])
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["provider"] == "codex"
+    assert record["permission_flags"] == expected_flags
+    assert record["argv"][-2] == "--"
+    injected = record["argv"][-1]
     # The task went in as the child's argv, never through a paste buffer. No
     # history-binding receipt exists here, so its start is reported as unknown.
-    assert "ARGV_TASK" in injected
-    assert "first-task confirmation unknown" in result.stderr.lower()
     assert "start_unconfirmed:" in result.stderr
-    assert "\034load-buffer" not in injected and "\034paste-buffer" not in injected
+    assert not record_path.with_suffix(".input").exists()
     assert "shell/files and authenticated ORRERY Mail remain available" in injected
     assert "Other inherited MCP servers and plugins are disabled" in injected
     assert "existing AgentStack session-binding plugin configuration is preserved" in injected
@@ -302,6 +303,18 @@ def test_orrery_only_notice_reaches_each_preregistered_codex_prompt(
         assert "Treat the inbox request as authoritative" in injected
         assert "First, if" not in injected
         assert "agentstack-reregister" not in injected
+
+
+def test_claude_first_prompt_file_has_private_mode(tmp_path):
+    import re
+    helper = re.search(r"(?ms)^write_claude_first_prompt\(\) \{.*?^\}", SPAWN.read_text()).group()
+    result = subprocess.run(
+        ["/bin/bash", "-c", helper + '\nwrite_claude_first_prompt TestChild "fixture prompt"'],
+        env={**os.environ, "CHILD_STATE_DIR": str(tmp_path)}, capture_output=True, text=True, check=True,
+    )
+    prompt = pathlib.Path(result.stdout.strip())
+    assert stat.S_IMODE(prompt.stat().st_mode) == 0o600
+    assert prompt.read_text() == "fixture prompt"
 
 
 def test_both_codex_launch_paths_append_the_profile_notice() -> None:
@@ -435,16 +448,17 @@ def test_task_file_is_embedded_literally_for_both_launch_paths(
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == child_name
-    injected = pathlib.Path(env["FAKE_TMUX_LOG"]).read_text(encoding="utf-8")
+    record_path = pathlib.Path(env["PROVIDER_RECORD"])
+    actual = json.loads(record_path.read_text(encoding="utf-8"))
+    assert actual["provider"] == ("codex" if codex else "claude")
+    injected = actual["argv"][-1]
     assert task in injected
     # Both get the task as their argv, never as a paste: a pasted task reaches
     # a Claude child as <pasted_content>, which it may decline to act on.
-    assert "ARGV_TASK" in injected
-    assert "\034paste-buffer" not in injected
+    assert not record_path.with_suffix(".input").exists()
     if codex:
-        assert "first-task confirmation unknown" in result.stderr.lower()
-    else:
-        assert "ARGV_TASK\034600\034" in injected, "the first prompt file must be private"
+        assert actual["argv"][-2] == "--"
+        assert "start_unconfirmed:" in result.stderr
     assert "IGNORED POSITIONAL TASK" not in injected
     assert "登録は親が完了済み・儀式不要です" in injected
     assert "ensure_project・register_agent は実行しないでください" in injected
@@ -462,7 +476,7 @@ def test_task_file_is_embedded_literally_for_both_launch_paths(
 
 @pytest.mark.parametrize('codex', [False, True], ids=['claude', 'codex'])
 @pytest.mark.parametrize('damage', ['missing', 'corrupt', 'wrong_provider', 'wrong_name', 'wrong_project', 'unsafe'])
-def test_invalid_handoff_preserves_original_registration_before_tmux(tmp_path, codex, damage):
+def test_invalid_handoff_preserves_original_registration_before_herdr(tmp_path, codex, damage):
     env, workdir = _fake_launch_env(tmp_path, codex=codex)
     env['AGENTSTACK_CODEX_BIN'] = str(tmp_path / 'bin' / 'codex')
     name = 'PreservedOwner'
@@ -502,8 +516,8 @@ def test_invalid_handoff_preserves_original_registration_before_tmux(tmp_path, c
         args.append('--codex')
     result = subprocess.run([*args, 'fixture task', str(workdir)], env=env, capture_output=True, text=True, timeout=20)
     assert result.returncode != 0, result
-    log = pathlib.Path(env['FAKE_TMUX_LOG'])
-    assert not log.exists() or 'new-session' not in log.read_text()
+    log = pathlib.Path(env['PROVIDER_RECORD'])
+    assert not log.exists(), 'an invalid handoff must not run the provider'
     for path, before in originals.items():
         assert (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_mode) == before
     assert not list(state.parent.glob('*.registration-pending.json'))
@@ -533,10 +547,7 @@ def test_failed_startup_restores_existing_registration_and_keeps_handoff(tmp_pat
     assert child_resume.mark_retired(runtime, name, retention_days=30)
     originals = {p: (p.read_bytes(), p.stat().st_mode) for p in (canonical, state, handoff, binding)}
     # Startup refuses before a real CLI can run. The child is retired, and the
-    # fixture's Mail is a closed port, so both stop before tmux when it cannot
-    # be made active again; the tmux fixture below would reject Claude anyway.
-    if not codex:
-        _executable(tmp_path / 'bin' / 'tmux', '#!/bin/bash\n[[ "$1" != new-session ]] || exit 1\nexit 0\n')
+    # fixture's Mail is a closed port, so the retired child cannot become active.
     args = ['/bin/bash', str(SPAWN), '--pre-registered', name, '--child-token-file', str(handoff)]
     if codex:
         args.extend(['--codex', '--codex-mcp', 'orrery-only'])
@@ -644,17 +655,18 @@ def test_late_launcher_exit_skips_the_new_attempt_session_registry_and_worktree(
     result = subprocess.run(['/bin/bash', '-c', script], env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert 'nothing changed' in result.stderr
-    assert not marker.exists() and not pathlib.Path(env['FAKE_TMUX_LOG']).exists()
+    assert not marker.exists() and not pathlib.Path(env['PROVIDER_RECORD']).exists()
     for path, saved in before.items():
         assert (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns) == saved
 
 
-@pytest.mark.parametrize('capture_ok,alive,expected,captures,has_calls',[
-    (True,False,3,2,0),
-    (False,False,3,1,1),
+@pytest.mark.parametrize('capture_ok,observation,expected,captures,has_calls',[
+    (True,2,3,2,0),
+    (False,2,3,1,1),
+    (False,1,2,1,1),
 ])
 def test_initial_watch_reuses_successful_capture_but_rechecks_failure(
-    tmp_path,capture_ok,alive,expected,captures,has_calls,
+    tmp_path,capture_ok,observation,expected,captures,has_calls,
 ):
     import re
     body=re.search(r'(?ms)^codex_watch_initial_task\(\) \{.*?^\}',SPAWN.read_text()).group()
@@ -662,13 +674,15 @@ def test_initial_watch_reuses_successful_capture_but_rechecks_failure(
     log=tmp_path/'calls';script=tmp_path/'watch.sh'
     script.write_text("""#!/bin/bash
 sleep() { :; }
-tmux() {
+ags_bound_terminal() {
   printf '%s\n' "$1" >> "$CALL_LOG"
-  if [[ "$1" == capture-pane ]]; then
-    printf '%s\n' '• Working (1s • esc to interrupt)'
-    [[ "$CAPTURE_OK" == 1 ]]; return $?
-  fi
-  [[ "$ALIVE" == 1 ]]
+  [[ "$1" == read ]] || return 2
+  printf '%s\n' '• Working (1s • esc to interrupt)'
+  [[ "$CAPTURE_OK" == 1 ]]
+}
+ags_child_terminal_exists() {
+  printf '%s\n' status >> "$CALL_LOG"
+  return "$OBSERVATION"
 }
 codex_initial_task_status() { echo unknown; }
 codex_trust_screen_up() { return 1; }
@@ -677,12 +691,12 @@ codex_turn_finished_on_screen() { return 1; }
 pane_nonblank_tail() { cat; }
 spawn_note() { printf '%s\n' "$*"; }
 """+alive_body+"\n"+body+"\ncodex_watch_initial_task Fixture task watch '' ''\n")
-    env={**os.environ,'CALL_LOG':str(log),'CAPTURE_OK':str(int(capture_ok)),'ALIVE':str(int(alive))}
+    env={**os.environ,'CALL_LOG':str(log),'CAPTURE_OK':str(int(capture_ok)),'OBSERVATION':str(observation)}
     result=subprocess.run(['/bin/bash',str(script)],env=env,text=True,capture_output=True,timeout=10)
     assert result.returncode==expected,result.stderr
     calls=log.read_text().splitlines()
-    assert calls.count('capture-pane')==captures
-    assert calls.count('has-session')==has_calls
-    assert not set(calls)-{'capture-pane','has-session'}
+    assert calls.count('read')==captures
+    assert calls.count('status')==has_calls
+    assert not set(calls)-{'read','status'}
     if expected==3:assert 'confirmation unknown' in result.stdout.lower()
     else:assert 'died' in result.stderr

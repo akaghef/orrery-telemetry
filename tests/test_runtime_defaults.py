@@ -344,12 +344,14 @@ def test_user_facing_runtime_defaults_target_orrery_mail():
         assert marker in text, relative
 
 
-def test_existing_tmux_launch_paths_export_claudecode_guard():
-    for relative in ("bin/agent-start", "bin/agent-start-codex"):
+def test_launching_in_an_existing_herdr_terminal_exports_claudecode_guard():
+    for relative, runner in (("bin/agent-start", "RUN_CLAUDE"), ("bin/agent-start-codex", "RUN_CODEX")):
         text = (ROOT / relative).read_text(encoding="utf-8")
-        branch = text[text.index('if [[ -n "${TMUX:-}" ]]'):]
+        invocation = text.split(f"{runner}='\n", 1)[1].split("\n'\n", 1)[0]
+        branch = text[text.index('if [[ -n "${HERDR_PANE_ID:-}" ]] && ags_herdr_bindings current-available; then'):]
         branch = branch[:branch.index("\nfi\n")]
-        assert "export CLAUDECODE=1" in branch, relative
+        assert f'exec /bin/bash -c "${runner}"' in branch, relative
+        assert "export CLAUDECODE=1" in invocation, relative
 
 
 def test_tcc_guard_accepts_documented_colon_separated_paths(tmp_path):

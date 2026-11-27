@@ -499,7 +499,7 @@ def test_input_client_checks_adapter_contract_and_never_retries_lost_commit(case
             calls.append((self.path,dict(self.headers),payload))
             value=dict(contract='other' if case=='wrong_contract' else CONTRACT,
                        api=30 if case=='old_api' else 31,epoch='a'*32,enabled=True,
-                       supported='legacy-managed-pane',ack='tmux-command-accepted')
+                       supported='legacy-managed-pane',ack='terminal-command-accepted')
             data=json.dumps(value).encode()
             if case=='duplicate_json':data=data[:-1]+b',"api":31}'
             if case=='oversize':data=b'x'*16385
@@ -624,7 +624,7 @@ def test_input_profiles_keep_identity_selectors_separate_and_targets_exact(api,s
     ref=dict(mail_instance_id='a'*32,mail_agent_id=7)
     def post(operation,data):
         calls.append((operation,json.loads(data)))
-        if operation=='capability':return dict(contract=CONTRACT,api=api,supported=supported,ack='tmux-command-accepted',epoch='b'*32,enabled=True)
+        if operation=='capability':return dict(contract=CONTRACT,api=api,supported=supported,ack='terminal-command-accepted',epoch='b'*32,enabled=True)
         return dict(contract=CONTRACT,epoch='b'*32,truncated=False,targets=[dict(name='Alpha',pane_label='Window 0 · pane 0',choice='c'*64,**(ref if api==34 else {}))])
     client._post=post
     if not valid:
@@ -676,7 +676,7 @@ const context={document:doc,console,TextEncoder,AbortController,MutationObserver
  setTimeout(fn){timers.set(++timer,fn);return timer;},clearTimeout(id){timers.delete(id);},
  fetch:async(url,options)=>{const operation=url.split('/').pop(),payload=options.body?JSON.parse(options.body):null;calls.push({operation,payload});
  let value={contract:'orrery-mobile-pane-v1',epoch:'b'.repeat(32)};
- if(!payload)value={...value,api:kind==='legacy'?31:34,supported:kind==='legacy'?'legacy-managed-pane':'fresh-managed-pane',enabled:true,ack:'tmux-command-accepted'};
+ if(!payload)value={...value,api:kind==='legacy'?31:34,supported:kind==='legacy'?'legacy-managed-pane':'fresh-managed-pane',enabled:true,ack:'terminal-command-accepted'};
  else if(operation==='targets')value={...value,targets:[target()],truncated:false};
  else if(operation==='preview')value={...value,target:{...target(),...(kind==='changed-id'?{mail_agent_id:8}:{})},text:'selected terminal',observed_at:1};
  else value={...value,target:target(),intent:'e'.repeat(64),state:operation==='prepare'?'prepared':kind==='unknown'?'unknown':'accepted',

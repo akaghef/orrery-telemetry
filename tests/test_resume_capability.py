@@ -247,8 +247,8 @@ def test_finished_husk_is_preserved_when_resume_is_not_ready(monkeypatch):
         raise AssertionError("an unavailable resume must not kill or attach to the husk")
 
     monkeypatch.setattr(server.subprocess, "run", forbidden)
-    monkeypatch.setattr(server, "_focus_existing_terminal", forbidden)
-    monkeypatch.setattr(server, "_open_terminal_tmux", forbidden)
+    monkeypatch.setattr(server, "_launch_terminal_resume", forbidden)
+    monkeypatch.setattr(server, "_open_terminal", forbidden)
     result = server.do_jump(AGENT)
 
     assert result["ok"] is False
@@ -310,7 +310,7 @@ def test_row_capability_cache_deduplicates_independent_view_polls(monkeypatch):
 def _patch_roster(monkeypatch):
     monkeypatch.setattr(
         server,
-        "tmux_state",
+        "terminal_sessions",
         lambda: {
             AGENT: {
                 "name": AGENT,
@@ -459,8 +459,7 @@ def test_claude_display_defers_scan_then_reuses_mtime_keyed_result(
         "run",
         lambda *_args, **_kwargs: SimpleNamespace(returncode=1, stdout=""),
     )
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, tmp_path, server, lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {})
     server._TPATH_CACHE.clear()
     server._TPATH_OWNER.clear()
     server._RESUME_CAPABILITY_CACHE.clear()
@@ -560,8 +559,7 @@ def test_claude_failed_full_verification_is_cached_as_no_history(
         "run",
         lambda *_args, **_kwargs: SimpleNamespace(returncode=1, stdout=""),
     )
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, tmp_path, server, lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {})
     server._TPATH_CACHE.clear()
     server._TPATH_OWNER.clear()
     server._RESUME_CAPABILITY_CACHE.clear()
@@ -633,7 +631,7 @@ def _large_retired_claude_roster(
     monkeypatch.setattr(target, "CLAUDE_PROJECTS", str(tmp_path / "claude-projects"))
     monkeypatch.setattr(target, "SESSION_INDEX_DIR", str(tmp_path / "session-index"))
     monkeypatch.setattr(target, "ABS_CLAUDE", str(claude))
-    monkeypatch.setattr(target, "tmux_state", lambda: {})
+    monkeypatch.setattr(target, "terminal_sessions", lambda: {})
     monkeypatch.setattr(target, "_codex_app_runtimes", lambda: {})
     monkeypatch.setattr(target, "_deliverables_index", lambda: {})
     monkeypatch.setattr(target, "_name_substitutions", lambda: {})

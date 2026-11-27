@@ -1,4 +1,4 @@
-"""Legacy tmux provider-stop observation; never resumes or types into agents."""
+"""Legacy Herdr provider-stop observation; never resumes or types into agents."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -297,7 +297,7 @@ class Monitor:
             # A replacement generation is positive evidence. Mere absence or a
             # long dashboard outage must never rearm the same stopped session.
             current = {(row["project_key"], row["agent_id"]): row["generation"] for row in samples}
-            # Only query definitive tmux inventory for rows past the expiry.
+            # Only query definitive Herdr inventory for rows past the expiry.
             expired = any(now - row["last_seen"] >= 30 * 86400 for row in self._rows.values())
             names = self._session_names() if expired and self._session_names else None
             for key, value in list(self._rows.items()):

@@ -1,5 +1,4 @@
 """Pinned native UI vocabulary, active-footer boundaries and one-capture wiring."""
-from types import SimpleNamespace
 from pathlib import Path
 import json
 import textwrap
@@ -86,28 +85,31 @@ def test_one_capture_cache_generation_and_unknown_transition(monkeypatch, progra
     clock, text, calls = [100.0], [working], []
     monkeypatch.setattr(server.time, 'monotonic', lambda: clock[0])
 
-    def capture(argv, **kwargs):
-        calls.append(argv)
-        assert argv == ['capture-pane', '-p', '-J', '-t', '=ExampleAgent:', '-S', '-45']
-        return SimpleNamespace(returncode=0, stdout=text[0])
+    def capture(name, *, terminal_id, source, lines):
+        calls.append(terminal_id)
+        assert (name, source, lines) == ('ExampleAgent', 'recent-unwrapped', 45)
+        return text[0]
 
-    monkeypatch.setattr(server, '_tmux_run', capture)
-    value = server._native_context_runtime('ExampleAgent', 1, '$1', program)
+    monkeypatch.setattr(server, '_terminal_capture', capture)
+    value = server._native_context_runtime('ExampleAgent', 1, 'term_first', program)
     # dsh also reports the effort from its footer; Hermes does not.
     extra = {'dsh_card_effort': None} if program == 'dsh' else {}
     assert value == {'ctx_used': 19, 'ctx_window': '128K', 'act_state': 'work', **extra}
-    assert server._native_context_runtime('ExampleAgent', 1, '$1', program) == value
+    assert server._native_context_runtime('ExampleAgent', 1, 'term_first', program) == value
     assert len(calls) == 1
     text[0] = 'status hidden'
     # Same session name, new generation: never reuse the old work observation.
-    assert server._native_context_runtime('ExampleAgent', 2, '$2', program) == {
+    assert server._native_context_runtime('ExampleAgent', 2, 'term_second', program) == {
         'ctx_used': None, 'ctx_window': None, 'act_state': None, **extra}
     text[0] = working
     clock[0] += server._RT_TTL + 1
-    assert server._native_context_runtime('ExampleAgent', 2, '$2', program)['act_state'] == 'work'
+    assert server._native_context_runtime('ExampleAgent', 2, 'term_second', program)['act_state'] == 'work'
     clock[0] += server._RT_TTL + 1
-    monkeypatch.setattr(server, '_tmux_run', lambda *a, **k: SimpleNamespace(returncode=1))
-    assert server._native_context_runtime('ExampleAgent', 2, '$2', program) == {
+    def unavailable(*_args, **_kwargs):
+        raise OSError("fixture Herdr endpoint unavailable")
+
+    monkeypatch.setattr(server, '_terminal_capture', unavailable)
+    assert server._native_context_runtime('ExampleAgent', 2, 'term_second', program) == {
         'ctx_used': None, 'ctx_window': None, 'act_state': None}
 
 

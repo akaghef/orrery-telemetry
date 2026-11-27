@@ -158,7 +158,7 @@ if [ -z "$AGENT" ]; then
         fi
     fi
     echo "AGENT IDENTITY REQUIRED: cannot verify a reservation for $FILE_PATH" >&2
-    echo "Set AGENT_NAME or restore exact TMUX_PANE identity metadata before editing." >&2
+    echo "Set AGENT_NAME or restore the verified Herdr binding before editing." >&2
     exit 2
 fi
 

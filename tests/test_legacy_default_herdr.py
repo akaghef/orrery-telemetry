@@ -1,50 +1,51 @@
-"""Ordinary legacy callers use the real isolated default tmux endpoint."""
+"""Ordinary legacy callers use their real isolated default Herdr endpoint."""
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
-import time
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+from _herdr_fixture import ROOT, HerdrClient, wait_until
 
 
 @pytest.fixture
-def native_default(tmp_path, monkeypatch):
-    binary = shutil.which('tmux')
-    if not binary:
-        pytest.skip('tmux unavailable')
-    with tempfile.TemporaryDirectory(prefix='r263default-', dir='/private/tmp' if Path('/private/tmp').is_dir() else None) as directory:
+def native_default(monkeypatch):
+    with tempfile.TemporaryDirectory(prefix='r2-default-', dir='/tmp') as directory:
         base = Path(directory).resolve()
-        home = tmp_path / 'home'
-        home.mkdir()
-        stack = tmp_path / 'stack'
+        home = base / 'home'
+        home.mkdir(mode=0o700)
+        stack = base / 'stack'
         stack.mkdir(mode=0o700)
+        runtime = stack / 'runtime'
+        runtime.mkdir(mode=0o700)
         monkeypatch.setenv('HOME', str(home))
         monkeypatch.setenv('AGENTSTACK_HOME', str(stack))
-        monkeypatch.setenv('AGENTSTACK_RUNTIME_DIR', str(stack / 'runtime'))
+        monkeypatch.setenv('AGENTSTACK_RUNTIME_DIR', str(runtime))
+        monkeypatch.setenv('AGENTSTACK_PYTHON', sys.executable)
         monkeypatch.setenv('AGENTSTACK_LABEL_PREFIX', 'org.agentstack.test.native-legacy')
         monkeypatch.setenv('AGENTSTACK_MCP_URL', 'http://127.0.0.1:9/mcp')
-        monkeypatch.setenv('TMUX_TMPDIR', str(base))
-        monkeypatch.delenv('TMUX', raising=False)
-        monkeypatch.delenv('TMUX_PANE', raising=False)
-        path = base / ('tmux-' + str(os.getuid())) / 'default'
+        for key in ('AGENTSTACK_HERDR_SOCKET', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID',
+                    'AGENTSTACK_GLOBAL_SERVER_CONFIG', 'AGENTSTACK_CLIENT_CONFIG'):
+            monkeypatch.delenv(key, raising=False)
+        client = HerdrClient()
+        assert client.path == runtime / 'herdr/herdr.sock'
         try:
-            yield binary, path, home, stack
+            yield client, home, runtime
         finally:
-            subprocess.run([binary, '-S', str(path), 'kill-server'], capture_output=True, timeout=5)
+            if client.path.exists():
+                client.stop_server()
+                wait_until(lambda: not client.path.exists())
 
 
 def test_actual_legacy_spawn_keeps_provider_argv_on_native_default(native_default, tmp_path, monkeypatch):
-    binary, path, home, stack = native_default
+    client, home, _ = native_default
     fake = tmp_path / 'fixture-bin'
     fake.mkdir()
     provider = fake / 'claude'
     argv_file = tmp_path / 'provider-argv.json'
-    import sys
     provider.write_text('#!' + sys.executable + '\nimport json,sys,time\n'
                         'from pathlib import Path\n'
                         f'Path({str(argv_file)!r}).write_text(json.dumps(sys.argv[1:]))\n'
@@ -70,12 +71,12 @@ def test_actual_legacy_spawn_keeps_provider_argv_on_native_default(native_defaul
     task.write_text('Read this synthetic task without contacting any service.')
     work = tmp_path / 'work'
     work.mkdir()
+    assert not client.path.exists()
     result = subprocess.run(['/bin/bash', str(ROOT / 'hooks/spawn_child.sh'), '--pre-registered', 'FixtureLegacy', '--child-token-file', str(token), '--embed-task', '--task-file', str(task), str(work)],
                             env=os.environ.copy(), capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    sessions = subprocess.run([binary, '-S', str(path), 'list-sessions', '-F', '#{session_name}'], capture_output=True, text=True, check=True)
-    assert sessions.stdout.splitlines() == ['FixtureLegacy']
-    argv = json.loads(argv_file.read_text())
+    assert [workspace['label'] for workspace in client.snapshot()['workspaces']] == ['FixtureLegacy']
+    argv = json.loads(wait_until(lambda: argv_file.read_text() if argv_file.is_file() else None))
     assert argv[argv.index('--model') + 1] == 'claude-opus-5-5'
     assert argv[-1].endswith(task.read_text())
     assert '--chrome' not in argv
@@ -83,18 +84,25 @@ def test_actual_legacy_spawn_keeps_provider_argv_on_native_default(native_defaul
 
 def test_actual_legacy_resume_keeps_native_default_replacement(native_default, tmp_path, monkeypatch):
     from dashboard import server
-    binary, path, _, _ = native_default
+    client, _, runtime = native_default
+    name = 'FixtureResume'
+    project = str(tmp_path)
     monkeypatch.setattr(server, 'HOOKS_DIR', str(ROOT / 'hooks'))
-    monkeypatch.setattr(server, '_open_terminal_tmux', lambda *a, **kw: {'ok': True, 'adapter': 'fixture'})
-    old = subprocess.run([binary, 'new-session', '-d', '-P', '-F', '#{session_id}', '-s', 'FixtureResume', '/bin/sleep', '90'], capture_output=True, text=True, check=True).stdout.strip()
-    marker = tmp_path / 'started'
-    command = 'printf started > ' + str(marker) + '; /bin/sleep 90'
-    reply = server._launch_claude_resume_tmux(['tmux', 'new-session', '-A', '-s', 'FixtureResume', '-c', str(tmp_path), '/bin/bash', '-c', command], title='FixtureResume', open_terminal=False, replace_husk=True)
+    monkeypatch.setattr(server, 'RUNTIME_DIR', str(runtime))
+    monkeypatch.setattr(server, '_project_key', lambda: project)
+    monkeypatch.setattr(server, 'lookup_agent', lambda *args, **kwargs: {'category': 'finished', 'running': False})
+    env = {'AGENTSTACK_PROJECT_KEY': project}
+    client.ensure_server()
+    original = server._launch_terminal_resume(project, ['/bin/bash', '--noprofile', '--norc', '-i'], env,
+                                             title=name, open_terminal=False, include_identity=True)
+    assert original['ok'], original
+    old = server._terminal_target(name, client)
+    reply = server._launch_terminal_resume(project,
+        [sys.executable, '-c', 'from pathlib import Path; import time; Path("started").touch(); time.sleep(90)'],
+        env, title=name, open_terminal=False, replace_husk=True)
     assert reply['ok'], reply
-    deadline = time.monotonic() + 5
-    while not marker.exists() and time.monotonic() < deadline:
-        time.sleep(.02)
-    assert marker.read_text() == 'started'
-    sessions = subprocess.run([binary, '-S', str(path), 'list-sessions', '-F', '#{session_id}:#{session_name}'], capture_output=True, text=True, check=True).stdout.splitlines()
-    assert len(sessions) == 1 and sessions[0].endswith(':FixtureResume')
-    assert not sessions[0].startswith(old + ':')
+    wait_until((tmp_path / 'started').is_file)
+    assert server._terminal_target(name, client).terminal_id != old.terminal_id
+    snapshot = client.snapshot()
+    assert [workspace['label'] for workspace in snapshot['workspaces']] == [name]
+    assert all(pane['terminal_id'] != old.terminal_id for pane in snapshot['panes'])

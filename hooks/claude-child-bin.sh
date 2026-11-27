@@ -3,7 +3,7 @@
 # ~/.local/bin is first on PATH (claude_child_launch_command in spawn_child.sh
 # runs exactly this path). The launcher sources this file; the dashboard runs
 # it before it turns an omitted model into a formal ID, so both check versions
-# against the same binary. Read-only: no registration, tmux or application
+# against the same binary. Read-only: no registration, terminal or application
 # launch. Prints nothing when no usable claude is found.
 
 claude_child_shell() {

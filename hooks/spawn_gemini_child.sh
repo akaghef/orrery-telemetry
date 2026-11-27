@@ -3,6 +3,7 @@
 # Decide explicit global context before loading any legacy environment/state.
 _ags_global_loader="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin/lib" && pwd)/global-client-loader.sh"
 . "$_ags_global_loader" || exit 2
+. "$(dirname "$_ags_global_loader")/agentstack-launch.sh" || exit 2
 if declare -F ags_client_entry >/dev/null; then
   if ags_client_entry spawn-child "$@"; then exit 0; else _ags_global_rc=$?; fi
   if [[ "$_ags_global_rc" != 125 ]]; then
@@ -132,7 +133,6 @@ if [[ ${#GEMINI_TOOLS[@]} -gt 0 ]]; then
   "$PYTHON_BIN" "$HOOKS_DIR/child_tools.py" parse --provider gemini "${GEMINI_TOOLS[@]}" >/dev/null || exit 2
 fi
 
-command -v tmux >/dev/null 2>&1 || { echo "$PROG: tmux not found" >&2; exit 1; }
 command -v "$GEMINI_BIN" >/dev/null 2>&1 || { echo "$PROG: Antigravity CLI (agy) not found on PATH. See https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md" >&2; exit 1; }
 command -v "$PYTHON_BIN" >/dev/null 2>&1 || [[ -x "$PYTHON_BIN" ]] || { echo "$PROG: selected Python is unavailable: $PYTHON_BIN" >&2; exit 1; }
 [[ -x "$PREREGISTER" ]] || { echo "$PROG: missing $PREREGISTER" >&2; exit 1; }
@@ -142,12 +142,12 @@ command -v "$PYTHON_BIN" >/dev/null 2>&1 || [[ -x "$PYTHON_BIN" ]] || { echo "$P
 
 if [[ -n "${PARENT_AGENT:-}" ]]; then
   PARENT_NAME="$PARENT_AGENT"
-elif [[ -n "${TMUX:-}" ]]; then
-  PARENT_NAME="$(tmux display-message -p '#S' 2>/dev/null || true)"
+elif [[ -n "${HERDR_PANE_ID:-}" ]]; then
+  PARENT_NAME="$(ags_current_agent_name 2>/dev/null || true)"
 else
   PARENT_NAME=""
 fi
-[[ -n "$PARENT_NAME" ]] || { echo "$PROG: parent agent is unknown; set PARENT_AGENT or run inside tmux" >&2; exit 1; }
+[[ -n "$PARENT_NAME" ]] || { echo "$PROG: parent agent is unknown; set PARENT_AGENT or run inside a bound Herdr terminal" >&2; exit 1; }
 
 agentstack_apply_workspace_context "$WORK_DIR" "$PROJECT_KEY" || exit 1
 WORK_DIR="$AGENTSTACK_PROJECT_WORK_DIR"
@@ -176,7 +176,8 @@ BRANCH_NAME=""
 PREREGISTERED=false
 RESERVED=false
 WORKTREE_CREATED=false
-TMUX_STARTED=false
+TERMINAL_STARTED=false
+TERMINAL_START_PENDING=false
 
 mail_helper() {
   AGENTSTACK_HOME="$AGENTSTACK_HOME_DIR" \
@@ -204,9 +205,19 @@ PY
 cleanup_failure() {
   status=$?
   if [[ $status -ne 0 ]]; then
-    if [[ "$TMUX_STARTED" == true && -n "$CHILD_NAME" ]]; then
-      tmux kill-session -t "=$CHILD_NAME" >/dev/null 2>&1 || true
-      TMUX_STARTED=false
+    if [[ "$TERMINAL_START_PENDING" == true ]]; then
+      echo "$PROG: Herdr launch was not confirmed; the worktree and credentials are retained." >&2
+      return "$status"
+    fi
+    if [[ "$TERMINAL_STARTED" == true && -n "$CHILD_NAME" ]]; then
+      local live=0
+      ags_child_terminal_exists "$CHILD_NAME" || live=$?
+      if [[ "$live" == 0 ]]; then
+        ags_bound_terminal close "$CHILD_NAME" || return "$status"
+        ags_child_terminal_exists "$CHILD_NAME" || live=$?
+      fi
+      [[ "$live" == 1 ]] || return "$status"
+      TERMINAL_STARTED=false
     fi
     if [[ "$RESERVED" == true && -n "$CHILD_NAME" && -f "$TOKEN_FILE" && -n "$RESOURCES" ]]; then
       mail_helper release --project-key "$PROJECT_KEY" --agent-name "$CHILD_NAME" \
@@ -478,11 +489,14 @@ exit "\$child_status"
 EOF
 chmod 700 "$RUNNER_FILE"
 
-tmux new-session -d -s "$CHILD_NAME" -c "$WORKTREE_DIR" \
-  -e "AGENT_NAME=$CHILD_NAME" -e "PARENT_AGENT=$PARENT_NAME" \
-  -e "AGENTSTACK_RESERVED_IDENTITY=1" \
+TERMINAL_START_PENDING=true
+ags_child_terminal_launch "$CHILD_NAME" "$WORKTREE_DIR" \
+  --env "AGENT_NAME=$CHILD_NAME" --env "PARENT_AGENT=$PARENT_NAME" \
+  --env "AGENTSTACK_PROJECT_KEY=$PROJECT_KEY" --env "AGENTSTACK_HOME=$AGENTSTACK_HOME_DIR" \
+  --env "AGENTSTACK_RESERVED_IDENTITY=1" \
   "/bin/bash $(printf '%q' "$RUNNER_FILE")"
-TMUX_STARTED=true
+TERMINAL_START_PENDING=false
+TERMINAL_STARTED=true
 
 mkdir -p "$(dirname "$MANAGED_FILE")"
 if ! grep -qxF "$CHILD_NAME" "$MANAGED_FILE" 2>/dev/null; then

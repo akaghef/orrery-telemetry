@@ -222,20 +222,21 @@ unhealthy な、または無関係な listener が握っている stale な PID 
 
 ### watcher も 1 つの service
 
-tmux への配信は `hooks/watch_agent_mail_signals.sh` が行い、Mail server
-とは別の長時間稼働 process です。2026-09-07 以降、installer はこれを
-`org.agentstack.mail-watcher`（launchd、`KeepAlive`）または
-`org.agentstack.mail-watcher.service`（systemd user unit、
-`Restart=always`）として登録し、`~/.agentstack/runtime/mail-watcher.log`
-へ log します。それ以前は `agent-start` と Codex bootstrap だけが、
-detached な tmux session としてこれを起動していたため、agent がすべて
-dashboard から spawn された host では signal が溜まる一方で何も配信され
-ませんでした（`wsl --shutdown` 後の WSL2 で確認）。watcher は
-single-instance lock を保持するため、`agent-start` の tmux fallback は
-service がすでに動いている場合は手を引くようになりました。installer は
-unit を登録する際、残っていた `mail-watcher` tmux session も退役させます。
-`/api/mail-watcher-health` は `watcher_mode` として `launchd`、
-`systemd-user`、`pidfile` のいずれかを報告します。
+watcher は Mail server から独立して動きます。installer は
+`hooks/watch_agent_mail_signals.sh` を `org.agentstack.mail-watcher`
+（launchd、`KeepAlive`）または `org.agentstack.mail-watcher.service`
+（systemd user unit、`Restart=always`）に登録し、
+`~/.agentstack/runtime/mail-watcher.log` に記録します。legacy launcher
+からは同じ watcher をバックグラウンドプロセスとして起動できます。どちらも
+同じインストールの PID file と singleton lock を使います。更新時、既存の
+managed watcher はサービスマネージャーから再起動します。standalone watcher
+が lock を保持している場合は、そのプロセスを停止してから更新します。
+
+legacy watcher は一致する project と稼働中の Herdr terminal binding を解決し、
+Herdr の editor snapshot と検証付きの paste・Enter を使います。同じ editor が
+通知を受理したと確認してから signal を削除します。
+`/api/mail-watcher-health` の `watcher_mode` は `launchd`、`systemd-user`、
+`pidfile` のいずれかです。
 
 ## upstream からの手動 migration
 
@@ -284,10 +285,8 @@ ORRERY Mail は、message ごとに 1 つの signal を
 書き込みます。bundled の `hooks/watch_agent_mail_signals.sh` はこの
 layout を再帰的に発見し、入れ子になった `message` の metadata を抽出し、
 notification を注入し、正常に配信できた message 単位の signal だけを
-削除します。Repository installer の regression test は、隔離された
-signals/runtime root と fake tmux boundary の中で、まさにこの
-producer-shaped な path を検証します。live の watcher や port には
-一切触れません。
+削除します。installer の回帰テストは、隔離した signals/runtime root、
+専用の Herdr サーバー、決まった挙動をする端末エディターでこの path を検証します。
 
 File-reservation の activity probe は upstream #240 の one-pathspec な
 Git walk に収束させたうえで、process-global な concurrency limit 8、
@@ -463,11 +462,14 @@ python3 scripts/measure_mail_notice.py collect \
   --fifo "$MEASURE_DIR/notice.fifo" --out "$MEASURE_DIR/receiver.jsonl" --seconds 390
 ```
 
-collectorがfile/FIFOを作った後、正しい受信者名の測定用tmux session内でsinkを起動します。
-sessionとconsumerの設定は正規の配送先に合わせます。新しいwatcherを起動する手順ではありません。
+collector が file/FIFO を作った後、既存 watcher と同じ Herdr endpoint、runtime directory、
+project key を使う測定専用の pane で実行します。
+`orrery_install` と `orrery_python` はインストールに使った絶対パスです。
 
 ```sh
-python3 scripts/measure_mail_notice.py sink \
+"$orrery_python" "$orrery_install/bin/lib/herdr_agent_bindings.py" \
+  bind-current "$MEASURE_RECIPIENT" --owner-pid "$$" && \
+exec "$orrery_python" scripts/measure_mail_notice.py sink \
   --run-id "$MEASURE_RUN" --clock-id "$MEASURE_CLOCK" \
   --sender "$MEASURE_SENDER" --recipient "$MEASURE_RECIPIENT" \
   --event-fifo "$MEASURE_DIR/notice.fifo"
@@ -477,8 +479,8 @@ python3 scripts/measure_mail_notice.py sink \
 貼り付けが完了したら本文の代わりに `[Pasted text #1]` を表示します。watcher はこの表示を
 確認して Enter を送り、計測器は閉じた paste frame の後の CR で到達を記録して入力欄を空にします。
 通知本文は画面に出さず、画面stdoutとevent FDを分離しています。
-`--event-fd` は既に継承できている専用pipe用です。tmux clientのFDがpaneへ自動継承されるとは
-仮定しないでください。collectorのready eventを確認してから送信します。
+`--event-fd` は既に継承した専用 pipe 用です。別プロセスの collector とは
+上記の FIFO を使います。collector の ready event を確認してから送信します。
 
 ```sh
 python3 scripts/measure_mail_notice.py send \

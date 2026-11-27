@@ -4,10 +4,11 @@ On macOS the dashboard's jump/resume actions open Ghostty / iTerm / Terminal.
 On Linux they used to answer "terminal jump unsupported" (documented as the
 WSL2 gap). Inside WSL2, Windows Terminal is reachable through interop as
 `wt.exe`, so the dashboard now opens a new tab there that runs
-`wsl.exe -d <distro> --exec … tmux attach …` back inside the distro.
+`wsl.exe -d <distro> --exec … Herdr attach …` back inside the distro.
 """
 from __future__ import annotations
 
+import shlex
 import subprocess
 
 import pytest
@@ -65,11 +66,9 @@ def test_jump_opens_a_tab_that_attaches_inside_the_distro(monkeypatch, tmp_path,
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(server.subprocess, "run", fake_run)
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, tmp_path, server, fake_run)
-    out = server._open_terminal_tmux(
-        ["tmux", "attach", "-d", "-t", "=SwiftBohr"], title="SwiftBohr"
-    )
+    argv = ["/fixtures/bin/agentstack-herdr", "--socket", "/fixtures/socket",
+            "attach", "term_swift", "--expected-pid", "321", "--expected-start", "start stamp"]
+    out = server._open_terminal(argv, title="SwiftBohr")
     assert out == {"ok": True, "adapter": "wt"}
     script = str(tmp_path / "wt-launch" / "SwiftBohr.sh")
     assert seen == [[
@@ -77,10 +76,7 @@ def test_jump_opens_a_tab_that_attaches_inside_the_distro(monkeypatch, tmp_path,
         "wsl.exe", "-d", "Ubuntu-24.04", "--exec", "bash", script,
     ]]
     body = open(script, encoding="utf-8").read()
-    # The script is run by bash explicitly, and bash has no EQUALS expansion,
-    # so a bare `=SwiftBohr` is exactly what tmux receives.
-    assert body.endswith("runtime_tmux_consumer.py attach -d -t =SwiftBohr\n"), body
-    assert "TMUX=" in body and "AGENTSTACK_HOME=" in body
+    assert shlex.split(body.splitlines()[-1]) == ["exec", *argv]
 
 
 def test_resume_line_with_semicolons_never_reaches_the_windows_command_line(
@@ -94,19 +90,14 @@ def test_resume_line_with_semicolons_never_reaches_the_windows_command_line(
         server.subprocess, "run",
         lambda cmd, **kw: (seen.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "", ""))[1],
     )
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, tmp_path, server, lambda *a, **kw: subprocess.CompletedProcess([], 0, "", ""))
     inner = 'export PATH="$HOME/.local/bin:$PATH"; export AGENT_NAME=X; exec claude --resume abc -n X'
-    out = server._open_terminal_tmux(
-        ["tmux", "new-session", "-A", "-s", "X", "-c", "/tmp/p", "bash", "-lic", inner], title="X"
-    )
+    argv = ["/bin/bash", "-lc", inner]
+    out = server._open_terminal(argv, title="X")
     assert out == {"ok": True, "adapter": "wt"}
     (cmd,) = seen
     assert not any(";" in a or '"' in a or " " in a for a in cmd[cmd.index("--exec"):]), cmd
     body = open(cmd[-1], encoding="utf-8").read()
-    # The script hands the exact argv to tmux, shell-quoted for bash.
-    assert "runtime_tmux_consumer.py new-session -A -s X -c /tmp/p bash -lic " in body
-    assert "exec claude --resume abc -n X" in body
+    assert shlex.split(body.splitlines()[-1]) == ["exec", *argv]
     assert body.startswith("#!/bin/bash\n") and "rm -f" in body
 
 
@@ -118,9 +109,7 @@ def test_wt_failure_is_reported_not_swallowed(monkeypatch, tmp_path, verified_wi
         return subprocess.CompletedProcess(cmd, 1, "", "wt: no window")
 
     monkeypatch.setattr(server.subprocess, "run", fake_run)
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, tmp_path, server, lambda *a, **kw: subprocess.CompletedProcess([], 0, "", ""))
-    out = server._open_terminal_tmux(["tmux", "attach", "-t", "=X"], title="X")
+    out = server._open_terminal(["/fixtures/bin/agentstack-herdr", "attach", "term_x"], title="X")
     assert out["ok"] is False and "wt: no window" in out["error"]
 
 

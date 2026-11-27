@@ -123,7 +123,7 @@ def test_app_real_desktop_metadata_and_snapshot_never_prove_provider_live(ui,mon
     from dashboard.providers.codex_app import CodexAppRuntimeProvider
     provider=CodexAppRuntimeProvider(snapshot)
     assert provider.list_runtimes()[0].live==''
-    def forbidden(*args,**kwargs):raise AssertionError('App must not use bridge PID or tmux as provider proof')
+    def forbidden(*args,**kwargs):raise AssertionError('App must not use bridge PID or terminal state as provider proof')
     monkeypatch.setitem(OBS,'pane_evidence',forbidden)
     before=(transcript.read_bytes(),snapshot.read_bytes())
     row=observe(ui)[0]
@@ -219,18 +219,25 @@ def test_request_deadline_bounds_remaining_agents(ui,monkeypatch):
 
 
 def test_record_live_refresh_preserves_only_matching_current_launch_proof(launch,monkeypatch):
-    client,delivery,row=launch
-    old=put_live(client,launch_id=row['launch_id'],receipt_nonce=row['receipt_nonce'])
-    monkeypatch.setenv('AGENTSTACK_PROVIDER_PID',str(old['pid']))
-    monkeypatch.setenv('TMUX_PANE',old['pane_id'])
-    monkeypatch.setitem(client.record_live.__globals__,'process_start',lambda pid:old['process_start'])
-    client.record_live({'session_id':'fixture-session'})
-    current=api['read_json'](client.runtime_dir/'live-sessions/fixture-session.json')
-    assert current['launch_id']==row['launch_id'] and current['receipt_nonce']==row['receipt_nonce']
-    row['launch_id']=str(__import__('uuid').uuid4())
-    api['atomic_json'](client.outputs['launch'],row)
-    client.record_live({'session_id':'fixture-session'})
-    assert 'launch_id' not in api['read_json'](client.runtime_dir/'live-sessions/fixture-session.json')
+    from _herdr_global import instance
+    client,_,row=launch
+    with instance(api,client) as transport:
+        pane=transport.launch(client.identity['name'],client.isolation,['/bin/sleep','90'])
+        terminal=api['runtime_herdr_api']()['terminal_ref'](pane)
+        put_live(client,pid=pane.pid,process_start=pane.process_start,pane_id=None,terminal=terminal,
+                 launch_id=row['launch_id'],receipt_nonce=row['receipt_nonce'])
+        monkeypatch.setenv('AGENTSTACK_PROVIDER_PID',str(pane.pid))
+        monkeypatch.setenv('HERDR_ENV','1')
+        monkeypatch.setenv('HERDR_SOCKET_PATH',str(transport.path))
+        monkeypatch.setenv('HERDR_PANE_ID',pane.pane_id)
+        current=client.record_live({'session_id':'fixture-session'})
+        assert current['launch_id']==row['launch_id'] and current['receipt_nonce']==row['receipt_nonce']
+        assert current['terminal']==terminal
+        row['launch_id']=str(__import__('uuid').uuid4())
+        api['atomic_json'](client.outputs['launch'],row)
+        current=client.record_live({'session_id':'fixture-session'})
+        assert 'launch_id' not in current and 'receipt_nonce' not in current
+        assert current['terminal']==terminal
 
 
 def test_network_adapter_preserves_literal_states_and_does_not_default_unknown_to_wait():
@@ -256,30 +263,18 @@ assert.deepEqual([result.get(5).state,result.get(5).running,result.get(5).annot.
     assert result.returncode==0,result.stderr
 
 
-def test_actual_tmux_projection_uses_provider_process_start_and_own_socket(ui,monkeypatch):
-    import shutil,shlex,uuid
-    if shutil.which('tmux') is None:pytest.skip('tmux unavailable')
+def test_actual_herdr_projection_uses_provider_process_birth_and_own_socket(ui):
+    from _herdr_global import instance, wait_for_screen
     client=context(ui[0],window=False)
     worker=client.isolation/'observation-provider.py'
     worker.write_text('import time\nprint("ctx: 42% used",flush=True)\nprint("✻ Working…",flush=True)\ntime.sleep(30)\n')
-    name='fixture-6r-'+uuid.uuid4().hex[:10]
-    monkeypatch.setenv('TMUX_TMPDIR',str(client.isolation))
-    def tmux(*args):
-        return subprocess.run(['tmux','-L',name,*args],capture_output=True,text=True,check=True,timeout=10)
-    tmux('new-session','-d','-s','fixture',shlex.join([sys.executable,str(worker)]))
-    try:
-        pane,pid,socket,server_pid=tmux('display-message','-p','-t','fixture','#{pane_id} #{pane_pid} #{socket_path} #{pid}').stdout.strip().split()
-        monkeypatch.setenv('TMUX',socket+','+server_pid+',0')
-        start=api['process_start'](int(pid))
-        assert start and start!='absent','actual ps proof requires sandbox-external execution'
-        put_live(client,pid=int(pid),process_start=start,pane_id=pane)
-        deadline=time.monotonic()+5
-        while '✻ Working…' not in tmux('capture-pane','-p','-t',pane).stdout:
-            assert time.monotonic()<deadline
-            time.sleep(.03)
+    with instance(api,client) as transport:
+        terminal=transport.launch(client.identity['name'],client.isolation,[sys.executable,str(worker)])
+        reference=api['runtime_herdr_api']()['terminal_ref'](terminal)
+        put_live(client,pid=terminal.pid,process_start=terminal.process_start,terminal=reference,pane_id=None)
+        wait_for_screen(transport,terminal,lambda screen:'✻ Working…' in screen)
         row=observe(ui)[0]
         assert (row['liveness'],row['act_state'],row['ctx_used'],row['session_count'])==('live','work',42,1)
-    finally:tmux('kill-server')
 
 
 @pytest.mark.parametrize('change',['symlink','hardlink','mode','replace'])

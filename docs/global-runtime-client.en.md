@@ -8,7 +8,7 @@ PR4a connects a shared client and registration, recovery and await entrypoints t
 
 ## Isolated context
 
-Explicitly select an owned 0600 JSON with `AGENTSTACK_CLIENT_CONFIG`. Cwd, inherited project variables and tmux names cannot select the recipient. Without that variable the wrapper checks its own root's `runtime-client.json`, then uses the unchanged legacy path if absent. An explicit missing, invalid or fenced context never falls back.
+Explicitly select an owned 0600 JSON with `AGENTSTACK_CLIENT_CONFIG`. Cwd, inherited project variables and Herdr workspace names cannot select the recipient. Without that variable the wrapper checks its own root's `runtime-client.json`, then uses the unchanged legacy path if absent. An explicit missing, invalid or fenced context never falls back.
 
 Use kind `orrery-runtime-client-s1`, mode `global`, `activation_enabled=false` and the helper's checkout/install `wrapper_root`. `isolation_root` is a dedicated private 0700 temporary directory. Include:
 
@@ -43,7 +43,7 @@ A single preflight plan checks this entire output set before network calls. It r
 
 `agentstack-reregister` reconnects by stored ID/token and displays the canonical server name. Deprecated name arguments do not route. Explicit program/model arguments, environment settings and provider models are honored and saved after success in private `client_root/runtime/registration-metadata.json` (`orrery-global-registration-metadata-v1`). Context stays unchanged, so another process can reregister without stopping an awaiting client. Old context `registration_metadata` remains read-compatible only. An unspecified reconnect resends these saved values. Without saved metadata, S1 whois cannot supply program/model: reconnect does not call register, returns `reconnect_mode=observe-only` / `registration_verified=false`, and preserves the server row. This reregister path prints `observed ... (registration not refreshed; pass program/model)` and exits 3. Only an actual register with explicit or saved metadata prints `registered` and exits 0. Contact policy is called only when advertised; S1 has no such capability. `agentstack-await-reply` reads the bound owner's inbox and retains sender/after-ID/timeout semantics, without read/ack mutation or signal clearing in S1. Transient `TRANSPORT_FAILED` retries until timeout; authority changes fail immediately.
 
-Sourced provider bootstraps export the canonical identity. Explicit global `agent-start`, `agent-start-codex` and `agent-start-gemini` register through the context and execute in the current terminal; this preparation path does not create a new tmux session. Legacy picker/tmux startup remains unchanged. Tests use shell provider stubs, never actual model processes.
+Sourced provider bootstraps export the canonical identity. Explicit global `agent-start`, `agent-start-codex` and `agent-start-gemini` register through the context and execute in the current terminal. The separate detached launch path uses a dedicated Herdr endpoint. Legacy launchers can select a directory and open a terminal using their legacy Herdr endpoint. Tests use shell provider stubs.
 
 Name resolution and session policy validate the same context. New session records use schema 3 / `global-self` with instance, stable agent ID, credential generation and authority epoch. The context identity alone stores window binding; old extra window fields in global credentials, profiles and sessions remain readable and are omitted on the next regular write. A foreign registration response cannot bind the current session. Legacy schema 2 remains on its existing path. Against S1, read-only inspect reports mapped windows as `window_verification=local-only-server-unverified`, without ready=true. Reconnect with explicit or saved program/model verifies them through S1 register and reports `server-verified-by-register`. Observe-only reconnect leaves them server-unverified. S2a and later servers provide read-only window verification and registration refresh that preserves program/model; their server verification result remains explicit.
 
@@ -71,12 +71,12 @@ S2 message/contact/reservation tools, child lifecycle and the common proxy use a
 
 ## Verification
 
-Use a fresh checkout and [development venv](../CONTRIBUTING.md#test-environment). `tests/test_global_runtime_client.py` reuses S1's canonical fixture: PR3 migrates a synthetic legacy DB into a candidate, then real HTTP/socket tests run with a dedicated HOME and free port. No installed DB input is needed. Finally every server receives TERM, then kill if needed, and its socket/root are removed.
+Use a fresh checkout and [development venv](../CONTRIBUTING.md#test-environment). Terminal fixtures use the build described in [Herdr setup](runtime-herdr.en.md). `tests/test_global_runtime_client.py` reuses S1's canonical fixture: PR3 migrates a synthetic legacy DB into a candidate, then real HTTP/socket tests run with a dedicated HOME and free port. No installed DB input is needed. Finally every server receives TERM, then kill if needed, and its socket/root are removed.
 
 ```sh
 check_root=$(mktemp -d)
-mkdir -m 700 "$check_root/home" "$check_root/tmux"
-HOME="$check_root/home" TMUX_TMPDIR="$check_root/tmux" \
+mkdir -m 700 "$check_root/home"
+HOME="$check_root/home" \
   PYTHONPATH=.:packages/agentstack_mail/src .venv/bin/python -m pytest -q \
   tests/test_global_runtime_client.py tests/test_await_reply.py \
   tests/test_reregister_diagnostics.py tests/test_persistent_agents.py
@@ -100,7 +100,7 @@ private_home = tempfile.TemporaryDirectory(prefix='client-check-home-')
 fixture = None
 try:
     for key in list(os.environ):
-        if key.startswith(('AGENTSTACK_', 'AGS_')) or key in {'TMUX', 'TMUX_PANE', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'}:
+        if key.startswith(('AGENTSTACK_', 'AGS_')) or key in {'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'}:
             patch.delenv(key, raising=False)
     patch.setenv('HOME', private_home.name)
     patch.setenv('AGENTSTACK_MAIL_ENV_FILE', str(Path(private_home.name) / 'absent.env'))

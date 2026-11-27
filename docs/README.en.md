@@ -8,7 +8,7 @@
 - [Hooks and operational helpers](hooks.en.md)
 - [ORRERY Mail extraction](agentstack-mail.en.md)
 - [Canonical bindings and notifications for deterministic daemons](daemon-agents.en.md)
-- [Shared boundary for tmux consumers](runtime-tmux.en.md)
+- [Herdr terminal runtime and target verification](runtime-herdr.en.md)
 - [ローカル HTTP の信頼境界 (Japanese)](local-http-security.md)
 - [Embedded interaction notifications](embedded-tour-events.md)
 - [Native context and helper models](native-capabilities.md)
@@ -29,6 +29,7 @@
 - [Project removal contract and migration plan (PR1)](project-removal-plan.en.md)
 - [R2-Tb v3: 起動・終了 lifecycle と red fixture (Japanese)](r2-tb-lifecycle-plan-v3.md)
 - [Storage-origin B1 (unpublished)](storage-origin-b1.en.md)
+- [Previous tmux runtime boundary](runtime-tmux.en.md)
 
 ## Design and provenance
 

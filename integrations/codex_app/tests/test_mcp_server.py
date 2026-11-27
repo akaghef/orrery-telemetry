@@ -143,8 +143,8 @@ def test_bridge_binding_wins_over_misleading_shell_identity(tmp_path):
             "AGENTSTACK_MCP_URL": "http://agent-mail.invalid/api/",
             "AGENTSTACK_RUNTIME_DIR": str(tmp_path),
             "AGENT_NAME": "CocoaPasteur",
-            "TMUX": "/tmp/tmux/default,1,0",
-            "TMUX_PANE": "%99",
+            "HERDR_SOCKET_PATH": "/tmp/unrelated-herdr/herdr.sock",
+            "HERDR_PANE_ID": "w1:p99",
         }
     )
     proxy, _ = _proxy(tmp_path)

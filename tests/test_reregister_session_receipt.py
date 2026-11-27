@@ -4,12 +4,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 import pytest
 
+from _herdr_fixture import bound_hook_terminal
 from dashboard.claude_history import ReceiptIndex, history_binding
-from test_reregister_diagnostics import AGENT_NAME, REREGISTER, ROOT, _fixture_env, _write_executable
+from test_reregister_diagnostics import AGENT_NAME, REREGISTER, ROOT, _fixture_env
 from test_child_session_index import mail  # noqa: F401 - isolated MCP fixture
 
 SID = "125687ab-1111-4222-8333-123456789abc"
@@ -19,12 +21,13 @@ OLD_SID = "125687ab-1111-4222-8333-123456789def"
 @pytest.fixture
 def recovery(tmp_path):
     env, log = _fixture_env(tmp_path)
-    env.update(AGENT_NAME=AGENT_NAME, TMUX="", AGENTSTACK_MAIL_HTTP_BEARER_MODE="disabled")
-    env.pop("TMUX_PANE", None)
+    required = {"HOME", "PATH", "TMPDIR", "MCP_AGENT_MAIL_TOKEN"}
+    env = {key: value for key, value in env.items()
+           if key in required or key.startswith(("AGENTSTACK_", "FAKE_"))}
+    env.update(AGENT_NAME=AGENT_NAME, AGENTSTACK_MAIL_HTTP_BEARER_MODE="disabled")
     hook_bin = tmp_path / "hook-bin"
     hook_bin.mkdir()
-    _write_executable(hook_bin / "tmux", '#!/bin/bash\nprintf "%s\\n" "${FIXTURE_TMUX_NAME:-FixtureAgent}"\n')
-    env["PATH"] = f"{hook_bin}:{env['PATH']}"
+    (hook_bin / "python3").symlink_to(sys.executable)
     project = tmp_path / "project"
     project.mkdir()
     env["AGENTSTACK_PROJECT_KEY"] = str(project)
@@ -48,25 +51,30 @@ def recovery(tmp_path):
                 old=old, projects=projects, project=project, hook_bin=hook_bin)
 
 
-def start(recovery, *, mail_url="http://127.0.0.1:1/mcp", **updates):
+def start(recovery, *, mail_url="http://127.0.0.1:1/mcp", run=None, **updates):
     env = dict(recovery["env"], AGENTSTACK_MCP_URL=mail_url,
                PATH=f"{recovery['hook_bin']}:/usr/bin:/bin:/usr/sbin:/sbin")
     env.update(updates)
-    result = subprocess.run(["/bin/bash", str(ROOT / "hooks/session-start-reminder.sh")],
-                            input=json.dumps(recovery["payload"]), text=True, capture_output=True,
-                            cwd=recovery["project"], env=env, timeout=30)
+    argv = ["/bin/bash", str(ROOT / "hooks/session-start-reminder.sh")]
+    payload = json.dumps(recovery["payload"])
+    if run is None:
+        result = subprocess.run(argv, input=payload, text=True, capture_output=True,
+                                cwd=recovery["project"], env=env, timeout=30)
+    else:
+        result = run(argv, input=payload, env=env)
     assert result.returncode == 0, result.stderr
     return result
 
 
-def recover(recovery, *, name=AGENT_NAME, program="claude-code", **updates):
+def recover(recovery, *, name=AGENT_NAME, program="claude-code", run=None, **updates):
     env = dict(recovery["env"])
     env.update(updates)
-    return subprocess.run(
-        ["/bin/bash", "-c", '. "$1"; shift; exec "$@"', "recovery",
-         str(recovery["envfile"]), "/bin/bash", str(REREGISTER), name, program],
-        cwd=recovery["project"], env=env, text=True, capture_output=True, timeout=30,
-    )
+    argv = ["/bin/bash", "-c", '. "$1"; shift; exec "$@"', "recovery",
+            str(recovery["envfile"]), "/bin/bash", str(REREGISTER), name, program]
+    if run is not None:
+        return run(argv, env=env)
+    return subprocess.run(argv, cwd=recovery["project"], env=env, text=True,
+                          capture_output=True, timeout=30)
 
 
 def binding(recovery, session_created):
@@ -78,15 +86,16 @@ def binding(recovery, session_created):
 
 
 def test_outage_then_reregister_replaces_stale_receipt_with_exact_current_session(recovery):
-    # Bare Claude in a named pane has no launcher-exported AGENT_NAME.
+    # This hook learns the agent from the verified terminal binding.
     recovery["env"].pop("AGENT_NAME")
-    recovery["env"]["TMUX_PANE"] = "%42"
     created = int(time.time())
     assert binding(recovery, created)["history_binding_reason_code"] == "receipt_predates_session"
-    result = start(recovery)
-    assert "not running" in result.stdout
-    assert json.loads(recovery["path"].read_text()) == recovery["old"]
-    result = recover(recovery)
+    with bound_hook_terminal(AGENT_NAME, cwd=recovery["project"], env=recovery["env"]) as run:
+        result = start(recovery, run=run)
+        assert "not running" in result.stdout
+        assert "source: herdr" in result.stdout
+        assert json.loads(recovery["path"].read_text()) == recovery["old"]
+        result = recover(recovery, run=run)
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     record = json.loads(recovery["path"].read_text())
@@ -115,15 +124,15 @@ def test_successful_remote_registration_cannot_bind_another_session(recovery, ch
         updates["AGENT_NAME"] = "DifferentAgent"
     elif change == "another-project":
         updates["AGENTSTACK_PROJECT_KEY"] = str(recovery["project"]) + "-other"
-    elif change == "unresolved-caller":
-        updates.update(AGENT_NAME="", TMUX_PANE="")
-    elif change == "conflict":
-        updates.update(AGENT_NAME="", TMUX_PANE="%42", FIXTURE_TMUX_NAME="DifferentAgent")
-        runtime = Path(recovery["env"]["AGENTSTACK_RUNTIME_DIR"])
-        (runtime / "agent_name__42").write_text(AGENT_NAME)
+    elif change in {"unresolved-caller", "conflict"}:
+        updates["AGENT_NAME"] = ""
     else:
         recovery["envfile"].write_text("export AGENTSTACK_CLAUDE_SESSION_CONTEXT='[]'\n")
-    result = recover(recovery, **updates)
+    if change == "conflict":
+        with bound_hook_terminal("DifferentAgent", cwd=recovery["project"], env=recovery["env"]) as run:
+            result = recover(recovery, run=run, **updates)
+    else:
+        result = recover(recovery, **updates)
     assert result.returncode == 0  # remote registration is still reported truthfully
     assert "stage=session-receipt reason=binding-not-written" in result.stderr
     assert json.loads(recovery["path"].read_text()) == recovery["old"]

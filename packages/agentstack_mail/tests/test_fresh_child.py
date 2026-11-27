@@ -4,12 +4,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import runpy
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from uuid import uuid4
 
@@ -82,17 +82,17 @@ def test_two_real_entries_prepare_and_native_callback_with_synthetic_transport(t
                 *([home/'config.toml',home/'hook-plan.json'] if provider=='codex' else []))}
             class Transport:
                 identity=(1,1);path=tmp_path/'synthetic.sock';calls=[]
-                def command(self,*args):
-                    self.calls.append(args);return subprocess.CompletedProcess(args,0,'','')
+                def launch(self,name,cwd,argv,*,env):
+                    self.calls.append((name,cwd,argv,env))
             transport=Transport()
             before=await handoff(parent,ROOT,slot='worker',cwd=work,task=task.read_text(),resources=['note.py'],transport=transport)
             assert before['accepted'] and before['execution']=='unknown' and not before['native_ready']
             same=await handoff(parent,ROOT,slot='worker',cwd=work,task=task.read_text(),resources=['note.py'],transport=transport)
             assert same==before and len(transport.calls)==1
-            argv=shlex.split(transport.calls[0][-1])
-            # The actual native callback command is reused, with no tmux in this
-            # synthetic transport run. Actual tmux/ps acceptance is separate.
-            env=dict(os.environ);env.pop('TMUX',None);env.pop('TMUX_PANE',None)
+            _,_,argv,launch_env=transport.calls[0]
+            # The actual native callback command is reused, with no Herdr in this
+            # synthetic transport run. Actual Herdr/process ownership is checked separately.
+            env=dict(os.environ,**launch_env);env.pop('HERDR_PANE_ID',None)
             parent_owner,result=await asyncio.gather(parent.call('reconnect',{}),asyncio.to_thread(
                 subprocess.run,argv,env=env,cwd=work,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=45))
             assert parent_owner['mail_agent_id']==parent.context['mail_agent_id']
@@ -117,7 +117,7 @@ def test_two_real_entries_prepare_and_native_callback_with_synthetic_transport(t
             (tmp_path/'fresh-child-result.json').write_text(json.dumps(dict(provider=provider,
                 real_two_entries=True, synthetic_transport=True, same_instance_separate_owner=True,
                 task_not_shell_evaluated=True, parent_received_child_mail=True, provider_home=str(home),
-                child_context=str(child.path), actual_tmux=False)))
+                child_context=str(child.path), actual_herdr=False)))
     asyncio.run(run())
 
 
@@ -143,110 +143,71 @@ def test_child_conflicting_intent_changed_parent_and_missing_preparation_refuse(
     asyncio.run(run())
 
 
+@contextmanager
+def private_herdr():
+    # Start the shipped native server on a short private Unix socket.
+    with tempfile.TemporaryDirectory(prefix='orrery-herdr-',dir='/tmp') as directory:
+        path=Path(directory).resolve()/'api.sock'
+        api=runpy.run_path(str(ROOT/'bin/lib/herdr_runtime.py'))
+        client=api['HerdrClient'](path)
+        try:
+            client.ensure_server()
+            yield client
+        finally:
+            client.stop_server()
+
+
 @pytest.mark.parametrize('provider',['claude','codex'])
-def test_external_private_tmux_child_two_entries_and_parent_mail(tmp_path,provider):
-    """Run only by the parent outside the sandbox, on a fixture-owned socket."""
+def test_external_private_herdr_child_two_entries_and_parent_mail(tmp_path,provider):
+    """Real Herdr and Mail with a scripted CLI provider in an isolated HOME."""
     async def run():
         async with live(tmp_path) as (_,_,parent,_):
             _,binary=binary_for_child(parent,provider,tmp_path)
             child,work,task,args=await prepared_task(parent,binary,provider,tmp_path)
-            marker = "\nprovider = os.environ['TEST_PROVIDER']"
-            assert marker in binary.read_text()
-            binary.write_text(binary.read_text().replace(marker,
-                '\npathlib.Path('+repr(str(tmp_path/'fake-entry.json'))+').write_text(json.dumps(dict('
-                'entered=True, mode=os.environ.get("AGENTSTACK_RUNTIME_MODE"), '
-                'LC_ALL=os.environ.get("LC_ALL"), LC_CTYPE=os.environ.get("LC_CTYPE"))))'+marker,1))
-            private=Path(tempfile.mkdtemp(prefix='o213-child-tmux-',dir='/private/tmp'));private.chmod(0o700)
-            socket=private/'tmux.sock';tmux=shutil.which('tmux');assert tmux
             env=environment(parent,AGENTSTACK_RUNTIME_MODE='fresh',AGENTSTACK_PYTHON=sys.executable,LC_ALL='C',
                 **{'AGENTSTACK_'+provider.upper()+'_BIN':str(binary)})
-            env.pop('TMUX',None);env.pop('TMUX_PANE',None)
             argv=['/bin/bash',str(ROOT/'hooks/spawn_child.sh'),*[a for a in args if a!='--prepare-only']]
             output=tmp_path/'spawn-output.json';release=tmp_path/'parent-release'
             runner=tmp_path/'parent-pane.py'
-            runner.write_text('config='+repr(dict(tmux=tmux,socket=str(socket),argv=argv,cwd=str(work),
-                root=str(ROOT),output=str(output),proof=str(tmp_path/'parent-transport.json'),release=str(release)))+'\n'+r'''
-import json,os,runpy,subprocess,time
+            runner.write_text('config='+repr(dict(argv=argv,cwd=str(work),output=str(output),
+                release=str(release)))+'\n'+r"""
+import json,os,subprocess,time
 from pathlib import Path
-def publish(name,value):
-    path=Path(name);temporary=path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(value));temporary.replace(path)
-inherited={key:os.environ.get(key) for key in ('TMUX','TMUX_PANE')}
-proof=dict(environment=inherited,caller_locale={key:os.environ.get(key) for key in ('LC_ALL','LC_CTYPE')},calls=[])
-publish(config['proof'],proof)
-def observed_run(argv,**kwargs):
-    result=subprocess.run(argv,**kwargs)
-    proof['calls'].append(dict(command=argv,returncode=result.returncode,stdout=result.stdout,stderr=result.stderr,
-        child_locale={key:kwargs['env'].get(key) for key in ('LC_ALL','LC_CTYPE')}))
-    publish(config['proof'],proof)
-    return result
-try:
-    endpoint=(inherited['TMUX'] or '').rsplit(',',2)
-    assert len(endpoint)==3 and endpoint[0]==config['socket'] and endpoint[1].isdigit()
-    assert inherited['TMUX_PANE']
-    api=runpy.run_path(config['root']+'/bin/lib/runtime_tmux.py')
-    transport=api['legacy_transport'](binary=config['tmux'],run=observed_run)
-    proof['panes']=api['panes'](transport,pane=inherited['TMUX_PANE'])
-    # Fixture-only: retain an exited child pane so the first failure stays observable.
-    retained=transport.command('set-option','-g','remain-on-exit','on')
-    assert retained.returncode==0,retained.stderr
-    publish(config['proof'],proof)
-    spawned=subprocess.run(config['argv'],cwd=config['cwd'],stdin=subprocess.DEVNULL,
-        capture_output=True,text=True,timeout=40)
-    publish(config['output'],dict(returncode=spawned.returncode,stdout=spawned.stdout,stderr=spawned.stderr))
-except Exception as exc:
-    publish(config['output'],dict(returncode=-1,stdout='',stderr=repr(exc)))
-deadline=time.monotonic()+100
+result=subprocess.run(config['argv'],cwd=config['cwd'],stdin=subprocess.DEVNULL,
+    capture_output=True,text=True,timeout=45)
+path=Path(config['output']);temporary=path.with_suffix('.tmp')
+temporary.write_text(json.dumps(dict(returncode=result.returncode,stdout=result.stdout,stderr=result.stderr,
+    socket=os.environ.get('HERDR_SOCKET_PATH'),pane=os.environ.get('HERDR_PANE_ID'))))
+temporary.replace(path)
+deadline=time.monotonic()+75
 while not Path(config['release']).exists() and time.monotonic()<deadline:
     time.sleep(.1)
-''')
-            async def command(*values):
-                return await asyncio.to_thread(subprocess.run,[tmux,'-S',str(socket),*values],
-                    env=env,capture_output=True,text=True,timeout=15)
-            created=False
-            try:
-                start=await command('new-session','-d','-s','fixture-parent',
-                    'exec '+shlex.join([sys.executable,str(runner)]))
-                assert start.returncode==0,start.stderr
-                created=True
-                deadline=time.monotonic()+45
-                while not output.exists():
-                    assert time.monotonic()<deadline,'private parent pane did not publish spawn result'
-                    await asyncio.sleep(.1)
-                spawned=json.loads(output.read_text())
-                assert spawned['returncode']==0,spawned
-                _,base,_=family(child);deadline=time.monotonic()+45
-                while True:
-                    observed=status(child,base)
-                    if observed['execution']=='ended':break
-                    assert time.monotonic()<deadline,observed
-                    await asyncio.sleep(.1)
-                assert observed['native_ready']
-                proof=json.loads((tmp_path/'parent-transport.json').read_text())
-                assert proof['caller_locale']['LC_ALL']=='C' and len(proof['panes'])==1
-                assert all(call['returncode']==0 and call['child_locale']=={'LC_ALL':None,'LC_CTYPE':'C.UTF-8'} for call in proof['calls'])
-                entered=json.loads((tmp_path/'fake-entry.json').read_text())
-                assert entered['entered'] and entered['LC_ALL']=='C'
-                inbox=await parent.call('fetch_inbox',{})
-                assert len(inbox)==1 and inbox[0]['subject']=='child-result' and inbox[0]['sender_id']==child.context['mail_agent_id']
-                (tmp_path/'external-child-result.json').write_text(json.dumps(dict(provider=provider,
-                    actual_private_tmux=True, real_two_entries=True, native_ready=True,parent_received_child_mail=True)))
-            finally:
-                release.touch()
-                if created:
-                    try:
-                        session='=orrery-'+child.context['client_id']
-                        state=await command('list-panes','-t',session,'-F','#{pane_id}|#{pane_pid}|#{pane_dead}|#{pane_dead_status}')
-                        screen=await command('capture-pane','-p','-t',session,'-S','-40')
-                        trace=tmp_path/'child-native.json'
-                        callbacks=json.loads(trace.read_text()) if trace.exists() else {}
-                        (tmp_path/'child-process.json').write_text(json.dumps(dict(
-                            pane_query=dict(returncode=state.returncode,stdout=state.stdout,stderr=state.stderr),
-                            terminal_combined_output=dict(returncode=screen.returncode,stdout=screen.stdout[-16384:],stderr=screen.stderr),
-                            fake_provider_entered=(tmp_path/'fake-entry.json').exists(),
-                            callback_results={key:callbacks.get(key) for key in ('session_hook_rc','guard_rc','proxy_rc')})))
-                    finally:
-                        stopped=await command('kill-server');assert stopped.returncode==0,stopped.stderr
-                shutil.rmtree(private)
-                (tmp_path/'tmux-cleanup.json').write_text(json.dumps(dict(socket=str(socket),stopped=created)))
+""")
+            with private_herdr() as transport:
+                try:
+                    parent_pane=await asyncio.to_thread(transport.launch,'fixture-parent',work,
+                        [sys.executable,str(runner)],env)
+                    deadline=time.monotonic()+45
+                    while not output.exists():
+                        assert time.monotonic()<deadline, 'private parent pane did not publish spawn result'
+                        await asyncio.sleep(.05)
+                    spawned=json.loads(output.read_text())
+                    assert spawned['returncode']==0,spawned
+                    assert spawned['socket']==str(transport.path) and spawned['pane']==parent_pane.pane_id
+                    _,base,_=family(child)
+                    while True:
+                        observed=status(child,base)
+                        if observed['execution']=='ended':break
+                        assert time.monotonic()<deadline,observed
+                        await asyncio.sleep(.05)
+                    assert observed['native_ready']
+                    launch=child.path.parent/'launch';current=_read_private(launch/'current.json')['launch_id']
+                    from agentstack_mail.fresh_delivery import ROUTE_FILE
+                    route=_read_private(launch/'runs'/current/ROUTE_FILE)
+                    assert route['socket_path']==str(transport.path)
+                    assert route['terminal_id']!=parent_pane.terminal_id
+                    inbox=await parent.call('fetch_inbox',{})
+                    assert len(inbox)==1 and inbox[0]['subject']=='child-result' and inbox[0]['sender_id']==child.context['mail_agent_id']
+                finally:
+                    release.touch()
     asyncio.run(run())

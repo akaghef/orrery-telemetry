@@ -29,7 +29,7 @@ fixture = None
 try:
     for key in list(os.environ):
         if key.startswith(("AGENTSTACK_", "AGS_")) or key in {
-            "TMUX", "CODEX_HOME", "CLAUDE_CONFIG_DIR"
+            "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR"
         }:
             patch.delenv(key, raising=False)
     patch.setenv("HOME", temporary_home.name)
@@ -87,8 +87,8 @@ env -i PATH="$PATH" HOME="$fixture/home" \
 
 ```sh
 check_root="$(mktemp -d)"
-mkdir "$check_root/home" "$check_root/tmux"
-HOME="$check_root/home" TMUX_TMPDIR="$check_root/tmux" \
+mkdir -m 700 "$check_root/home"
+HOME="$check_root/home" \
   PYTHONPATH=.:packages/agentstack_mail/src \
   .venv/bin/python -m pytest -q packages/agentstack_mail/tests/test_global_server.py
 ```
@@ -112,7 +112,7 @@ HOME="$check_root/home" TMUX_TMPDIR="$check_root/tmux" \
 正本は package の `fixtures/global-server-s1.json` と、`global_server.py` の実 signature です。`tools/list` で能力を確認し、未対応の tool に fallback しないでください。
 
 - `health_check` は stable `server_instance_id`、`candidate_generation`、`authority_epoch`、`mutation_revision`、対応 tool と未対応 resources を返します。
-- owner の操作は `expected_server_instance_id`・`candidate_generation`・`authority_epoch` と、数値 `agent_id`・`registration_token` を使います。旧 `project_key` は任意で受けて無視します。名前や cwd、旧 tmux env は owner/routing を選びません。
+- owner の操作は `expected_server_instance_id`・`candidate_generation`・`authority_epoch` と、数値 `agent_id`・`registration_token` を使います。旧 `project_key` は任意で受けて無視します。名前、cwd、継承した端末設定は owner やアドレスの選択に使いません。
 - `register_agent` は既存 ID/token を照合し、改名後の canonical name と credential generation を返します。確定した window の再接続には `window_row_id` と `window_uuid` の両方を指定し、owner を照合します。既存行の owner token が無ければ新 token を付けて乗っ取りません。
 - 新規登録は `agent_id` を省略して行います。同名・同じ lookup の競合は拒否します。旧 project 所属は新行に作りません。
 - `whois` は自己 identity のみ、`fetch_inbox` は自己 recipient のみです。BCC の別 recipient や token を返しません。inbox は signal を clear せず、read/ack も変更しません。この接続は S2 に残ります。
@@ -166,12 +166,12 @@ S2a は明示した隔離設定 `orrery-global-server-s2a-v1` だけを対象と
 
 ### 隔離 fixture で試す
 
-[開発用 venv](../CONTRIBUTING.md#test-environment) を用意し、専用 HOME で serial に実行します。2つの file は合成旧 DB から新 schema3 を準備し、本物の loopback HTTP と Unix 管理 socket を起動・終了します。外部 provider は起動しません。
+[開発用 venv](../CONTRIBUTING.md#test-environment) と [Herdr の導入手順](runtime-herdr.md) にあるビルドを用意し、専用 HOME で順に実行します。2つの file は合成旧 DB から新 schema3 を準備し、本物の loopback HTTP と Unix 管理 socket を起動・終了します。
 
 ```sh
 check_root="$(mktemp -d)"
-mkdir "$check_root/home" "$check_root/tmux"
-HOME="$check_root/home" TMUX_TMPDIR="$check_root/tmux" \
+mkdir -m 700 "$check_root/home"
+HOME="$check_root/home" \
   AGENTSTACK_MAIL_ENV_FILE="$check_root/absent.env" \
   PYTHONPATH=.:packages/agentstack_mail/src \
   .venv/bin/python -m pytest -q \
@@ -195,7 +195,7 @@ source の形式確認は immutable read-only で行い、PR3 candidate の name
 
 新しい candidate では、新しい fixed `client_name` の root を作り、現在の instance/candidate/epoch と ID/token-state/generation を inspect してから [operator enrollment と明示 finalize](global-runtime-client.md) を実施します。旧 token や同じ数値 ID から連続性を推測しません。新しい `runtime-client.json` で whois、自己 inbox、window の照合を確かめ、次の呼出し元を向け直します。
 
-1. `AGENTSTACK_CLIENT_CONFIG` を新しい `runtime-client.json` の絶対 path に設定します。旧値を継いだ terminal/tmux pane は明示的に更新します。
+1. `AGENTSTACK_CLIENT_CONFIG` を新しい `runtime-client.json` の絶対 path に設定します。旧値を継いだ端末は明示的に更新します。
 2. wrapper/hook の暗黙値はその wrapper checkout の `runtime-client.json` です。暗黙値に頼らず、試験用 wrapper と hook を呼ぶ環境に新しい `AGENTSTACK_CLIENT_CONFIG` を渡します。実 installed 設定の自動変更はありません。
 3. persistent profile は新 client で固定 `profile.json` を作り直し、その profile を指定します。`client_config` が旧 root を指す profile を手書きで上書き・再利用しません。
 4. `CONTEXT_CHANGED` / `WRITER_FENCED` / `STALE_RUNTIME_BINDING` / `MUTATION_PENDING_REQUIRES_RESOLUTION` が旧入口から出たら、まず env と profile の `client_config` を確認します。schema2 reason だけから新 root を自動探索しません。operator が選んだ新 candidate_name/client_name と完成 receipt を入口にします。

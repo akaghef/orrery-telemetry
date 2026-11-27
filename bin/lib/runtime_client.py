@@ -1656,7 +1656,7 @@ class RuntimeClient:
                 slot.unlink()
             return {'ok': True, 'released': len(eligible), 'stale': not bool(slots)}
 
-    def record_live(self, payload, *, refresh=False):
+    def record_live(self, payload, *, refresh=False, launch=None):
         session = payload.get('session_id')
         if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', session):
             raise ClientError('SESSION_ID_INVALID')
@@ -1668,9 +1668,13 @@ class RuntimeClient:
             safe_private_directory(directory)
             pid = payload.get('provider_pid') or os.environ.get('AGENTSTACK_PROVIDER_PID') or provider_ancestor()
             pid = int(pid) if str(pid).isdigit() else None
+            runner = (launch or {}).get('execution', {}).get('runner')
+            terminal = runtime_herdr_api()['current_terminal'](self.config, runner['pid'] if runner else pid)
+            if (launch or {}).get('terminal_transport') and terminal is None:
+                raise ClientError('GLOBAL_HERDR_REQUIRED')
             evidence = {'kind': 'orrery-global-live-session-v1', **self.binding,
                 'agent_id': self.identity['agent_id'], 'session_id': session,
-                'pid': pid, 'process_start': process_start(pid), 'pane_id': os.environ.get('TMUX_PANE'),'ended':False}
+                'pid': pid, 'process_start': process_start(pid), 'terminal': terminal, 'ended': False}
             slot = directory / (session + '.json')
             if slot.exists() or slot.is_symlink():
                 previous = read_json(slot)
@@ -1684,6 +1688,9 @@ class RuntimeClient:
                     if key in previous:
                         evidence[key] = previous[key]
                 if same:
+                    if previous.get('pane_id') and terminal is None:
+                        # Keep the old in-flight receipt fenced from terminal effects.
+                        evidence['pane_id'] = previous['pane_id']
                     launch_path = self.outputs['launch']
                     if launch_path.exists() or launch_path.is_symlink():
                         launch = read_json(launch_path)
@@ -1710,8 +1717,7 @@ class RuntimeClient:
                 raise ClientError('SESSION_LIVENESS_UNKNOWN')
             if evidence.get('session_id') == exclude or evidence.get('ended') is True:
                 continue
-            pane = evidence.get('pane_id')
-            if pane:
+            if evidence.get('terminal') or evidence.get('pane_id'):
                 launch=self.outputs['launch']
                 snapshot={'context':self.config,'launch':read_json(launch) if launch.exists() else None}
                 state,_,_=pane_evidence(evidence,snapshot=snapshot)
@@ -2162,43 +2168,44 @@ def unproven_client_placement(home):
     return roots.exists() or roots.is_symlink()
 
 
-_TMUX_API = None
+_HERDR_API = None
 
 
-def runtime_tmux_api():
-    global _TMUX_API
-    if _TMUX_API is None:
-        _TMUX_API = runpy.run_path(str(Path(__file__).with_name('runtime_tmux.py')))
-    return _TMUX_API
+def runtime_herdr_api():
+    global _HERDR_API
+    if _HERDR_API is None:
+        _HERDR_API = runpy.run_path(str(Path(__file__).with_name('runtime_herdr.py')))
+    return _HERDR_API
 
 
 def pane_evidence(live, *, deadline=None, lines=20, snapshot=None):
-    """Read the same PID/start/pane proof for notification and observation."""
+    """Read the same process birth and native terminal proof used for input."""
     if live.get('ended'):
         return 'absent', None, None
     start = (process_start(live.get('pid')) if deadline is None
              else process_start(live.get('pid'), deadline=deadline))
     if start == 'absent':
         return 'absent', None, None
-    if not start or not live.get('process_start') or start != live['process_start']:
+    if not start or start != live.get('process_start') or not live.get('terminal') or snapshot is None:
         return 'unknown', None, None
-    pane = live.get('pane_id')
-    if not isinstance(pane, str) or re.fullmatch(r'%[0-9]+', pane) is None:
-        return 'unknown', None, None
-    if snapshot is None:return 'unknown',None,None
+    api = runtime_herdr_api()
+    context, launch = snapshot['context'], snapshot.get('launch')
     try:
-        api=runtime_tmux_api()
-        found=api['live_target'](live,snapshot['context'],snapshot.get('launch'),api=globals(),deadline=deadline)
-        if found is None:return 'unknown',None,None
-        transport,actual=found
-        command=transport.command('display-message','-p','-t',pane,'#{pane_current_command}',deadline=deadline)
-        if command.returncode or command.stdout.strip() in ('bash','zsh','sh','fish','dash','ksh',''):
-            return 'unknown',None,None
-        capture=transport.command('capture-pane','-p','-t',pane,'-S','-'+str(lines),deadline=deadline)
-        if capture.returncode:return 'unknown',None,None
-        return 'live',pane,capture.stdout
-    except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired):
-        return 'unknown',None,None
+        found = api['live_target'](live,context,launch,api=globals(),deadline=deadline)
+        if found is None:
+            return 'unknown', None, None
+        transport, target = found
+        processes = transport.process_info(target.pane_id, deadline=deadline)['foreground_processes']
+        shells = {'bash', 'zsh', 'sh', 'fish', 'dash', 'ksh', ''}
+        if not any(process['name'] not in shells for process in processes):
+            return 'unknown', None, None
+        screen = '\n'.join(api['recent_rows'](transport, target, lines, deadline=deadline))
+        if not api['verify_live_target'](target,live,context,launch,api=globals(),deadline=deadline,
+                                         transport=transport):
+            return 'unknown', None, None
+        return 'live', target.terminal_id, screen
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return 'unknown', None, None
 
 
 def hook_path(payload):
@@ -2451,17 +2458,10 @@ def entry_operation(entry, argv):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    tmux_commands = {'tmux-capabilities': 'capabilities',
-                     'tmux-legacy-transport': 'legacy-transport',
-                     'tmux-diagnostics': 'diagnostics',
-                     'tmux-legacy-target': 'legacy-target'}
     if argv and argv[0] in ('target','capture','attach','send-compact','end','replay-end'):
         return runpy.run_path(str(Path(__file__).with_name('runtime_target.py')))['main'](argv,api=globals())
-    if argv and argv[0] in tmux_commands:
-        # A legacy consumer's safety admission must not construct an owner or
-        # turn its inherited mode into a second selector.
-        return runpy.run_path(str(Path(__file__).with_name('runtime_tmux.py')))['main'](
-            [tmux_commands[argv[0]], *argv[1:]])
+    if argv and argv[0] in ('herdr-capabilities','herdr-diagnostics'):
+        return runtime_herdr_api()['diagnostic_entry'](argv,api=globals())
     if argv and argv[0] == 'select':
         try:
             choice = selected(argv[1:], bootstrap='--bootstrap' in argv)

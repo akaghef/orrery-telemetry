@@ -24,7 +24,9 @@ def _system_bash_version() -> tuple[int, int]:
     result = subprocess.run(
         [
             str(SYSTEM_BASH),
-            "-lc",
+            "--noprofile",
+            "--norc",
+            "-c",
             "printf '%s %s\\n' \"${BASH_VERSINFO[0]}\" \"${BASH_VERSINFO[1]}\"",
         ],
         text=True,

@@ -75,9 +75,9 @@ raw/direct connection, never to a bound proxy.
 ### 4. Recovering an existing identity over raw/direct MCP
 
 First resolve the existing name. Prefer `AGENT_NAME`; otherwise use the name
-printed by the SessionStart reminder or the exact tmux session name. Do not run
+printed by the SessionStart reminder or the exact ORRERY identity bound to the current Herdr terminal. Do not run
 the helper or `register_agent` with an empty name. If the name came from the
-reminder or tmux, set `AGENT_NAME` to that exact existing name before running
+reminder or the verified terminal binding, set `AGENT_NAME` to that exact existing name before running
 the command; do not generate or substitute another name. Then run:
 
 ```bash
@@ -98,7 +98,7 @@ recovery. A generic `register_agent failed` does not by itself prove that the
 token is missing or stale. Do not retry blindly, call `ensure_project` /
 `register_agent` as an escape hatch, generate a different name, or invent a
 token. A reserved child identity stays reserved when `PARENT_AGENT` is set,
-when `spawn_child.sh` preassigned the tmux name, or when the canonical task says
+when `spawn_child.sh` preassigned the reserved ORRERY name, or when the canonical task says
 so.
 
 If the exact helper result is `reason=credential-unavailable`, stop and ask the
@@ -145,7 +145,7 @@ __ORRERY_IDENTITY_BINDING_UNRESOLVED__
   successful.
 - Never replace `fetch_inbox` or another ORRERY Mail tool with direct reads of
   mailbox directories, message files, or `storage.sqlite3`; ad hoc `find`
-  loops; `while true` polling; direct database queries; raw tmux prompt
+  loops; `while true` polling; direct database queries; direct terminal prompt
   injection; or a newly written watcher. Those paths bypass authentication,
   read/ack semantics, wake delivery, and the configured project identity.
 - Delegation is one instance of the rule. Use the `delegate` skill and its
@@ -232,7 +232,7 @@ and stop; do not change settings or invent another messaging path.
   (`path: src/x.py — added the retry branch`), never the file's contents. The
   recipient reads the file itself; pasting it only burns their context.
 - **Instruct children over mail only.** Use `send_message` to the child's
-  name. Never type into another agent's tmux pane (`tmux send-keys`): the
+  name. Never type into another agent's terminal: the
   keystrokes may land in an input box without submitting, nothing logs that
   they arrived, and a human then has to press Enter for you.
 - Long task text goes in a file the child can read; the message carries the

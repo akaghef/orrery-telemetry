@@ -446,9 +446,9 @@ def test_launcher_owns_the_codex_flags_and_never_hands_off_to_a_user_launcher():
     # (Written in the zsh/bash-shared subset: see test_child_shell_portability.)
     assert text.count('$(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS") $(printf "%s" "$AGENTSTACK_CODEX_NETWORK_FLAGS")') == 2
     assert text.count('for d in $(printf "%s" "$AGENTSTACK_CODEX_ADD_DIRS_RESOLVED"); do') == 2
-    assert text.count('-e "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED=$(codex_child_add_dirs "$CHILD_CODEX_HOME")"') == 2
+    assert text.count('--env "AGENTSTACK_CODEX_ADD_DIRS_RESOLVED=$(codex_child_add_dirs "$CHILD_CODEX_HOME")"') == 2
     assert text.count('CHILD_CODEX_BIN="$(resolve_codex_bin)"') == 2
-    assert text.count('-e "AGENTSTACK_CODEX_BIN=$CHILD_CODEX_BIN"') == 2
+    assert text.count('--env "AGENTSTACK_CODEX_BIN=$CHILD_CODEX_BIN"') == 2
     assert text.count('env -u OPENAI_API_KEY "$AGENTSTACK_CODEX_BIN" -C "$PWD"') == 2
     assert 'env -u OPENAI_API_KEY codex -C "$PWD"' not in text
 
@@ -602,7 +602,7 @@ def test_versions_are_checked_against_the_claude_the_child_runs(tmp_path):
                        {"CHILD_SHELL": "/bin/bash"})
     assert '"${CLAUDE_CHILD_BIN:-claude}" --model "$CLAUDE_CHILD_MODEL"' in launch.stdout
     text = _SPAWN.read_text(encoding="utf-8")
-    assert text.count('-e "CLAUDE_CHILD_BIN=$CLAUDE_CHILD_BIN"') == 2
+    assert text.count('--env "CLAUDE_CHILD_BIN=$CLAUDE_CHILD_BIN"') == 2
 
     # With the child's claude new enough, the catalog row is used.
     (home / ".local/bin/claude").unlink()
@@ -678,7 +678,7 @@ def test_launcher_no_longer_hardcodes_full_auto():
     assert "--full-auto \\" not in text, "hardcoded --full-auto still in a launch line"
     # Both launch paths take the probed flags from the child environment.
     assert text.count('$(printf "%s" "$AGENTSTACK_CODEX_PERMISSION_FLAGS")') == 2
-    assert text.count('-e "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)"') == 2
+    assert text.count('--env "AGENTSTACK_CODEX_PERMISSION_FLAGS=$(codex_permission_flags)"') == 2
 
 
 def test_dead_child_fails_fast_instead_of_waiting_out_the_timeout():
@@ -692,7 +692,7 @@ def test_unproven_mcp_error_is_not_explicit_session_absence():
     # An error string alone proves neither process death nor task startup.
     script = (
         'sleep() { :; }\n'
-        'tmux() { echo "Error: required MCP server chosen failed to initialize"; return 1; }\n'
+        'ags_bound_terminal() { return 2; }; ags_child_terminal_exists() { return 2; }\n'
         'codex_initial_task_status() { echo unknown; }\n'
         'spawn_note() { printf "%s\\n" "$*"; }\n'
         + _extract("codex_session_alive") + "\n"
@@ -707,25 +707,25 @@ def test_unproven_mcp_error_is_not_explicit_session_absence():
 
 def test_trust_dialog_uses_carriage_return_and_has_a_hard_attempt_limit():
     helper = _extract("codex_accept_trust_dialog")
-    # capture-pane shows the legacy dialog; send-keys is echoed.
-    fake_tmux = """
-tmux() {
+    # read shows the legacy dialog; input is echoed.
+    terminal_fixture = """
+ags_bound_terminal() {
     case "$1" in
-        capture-pane) printf '%s\\n' "  Do you trust the contents of this directory?" "› 1. Yes, continue" ;;
+        read) printf '%s\\n' "  Do you trust the contents of this directory?" "› 1. Yes, continue" ;;
         *) printf '%s\\n' "$*" ;;
     esac
 }
 """
     accepted = _run_bash(
-        helper + fake_tmux
+        helper + terminal_fixture
         + '\ncodex_accept_trust_dialog Child 1 10 test-prefix\n'
     )
     assert accepted.returncode == 0
-    assert accepted.stdout.strip() == "send-keys -t Child C-m"
+    assert accepted.stdout.strip() == "input Child --keys enter"
     assert "(1/10)" in accepted.stderr
 
     exhausted = _run_bash(
-        helper + fake_tmux
+        helper + terminal_fixture
         + '\ncodex_accept_trust_dialog Child 11 10 test-prefix\n'
     )
     assert exhausted.returncode != 0
@@ -761,13 +761,13 @@ def test_claude_fresh_directory_trust_gate_is_not_mistaken_for_readiness():
 
     # The helper decides from its own capture, so the stub shows the dialog.
     accepted = _run_bash(
-        trust + "\ntmux() { case \"$1\" in capture-pane) printf '%s\\n' "
+        trust + "\nags_bound_terminal() { case \"$1\" in read) printf '%s\\n' "
         "'Do you trust the files in this folder?' '  Yes' '  No' ;; "
         "*) printf '%s\\n' \"$*\" ;; esac; }\n"
         + "\nclaude_accept_trust_dialog Child 1 5 test-prefix\n"
     )
     assert accepted.returncode == 0
-    assert accepted.stdout.strip() == "send-keys -t Child C-m"
+    assert accepted.stdout.strip() == "input Child --keys enter"
     assert "Claude trust dialog detected" in accepted.stderr
 
 
@@ -793,8 +793,8 @@ def test_prompt_injection_is_verified_in_every_launch_path():
     assert text.count('flush_queued_prompt "$CHILD_NAME"') == 1
     assert text.count('codex_watch_initial_task "$CHILD_NAME"') == 2
     assert text.count('claude_watch_initial_task "$CHILD_NAME"') == 2
-    assert "capture-pane" in verifier and "-S -1000" in verifier
-    assert "kill-session" not in verifier
+    assert "read" in verifier and "--lines 1000" in verifier
+    assert "ags_bound_terminal close" not in verifier
 
 
 def test_injection_verifier_uses_scrollback_and_warns_without_killing():
@@ -803,7 +803,7 @@ def test_injection_verifier_uses_scrollback_and_warns_without_killing():
     with tempfile.TemporaryDirectory() as tmp:
         tmpdir = pathlib.Path(tmp)
         incident_log = tmpdir / "spawn-incidents.log"
-        tmux_log = tmpdir / "tmux.log"
+        terminal_log = tmpdir / "terminal.log"
         common = f"""
 SPAWN_INCIDENT_LOG={str(incident_log)!r}
 INJECTION_VERIFIED=false
@@ -816,8 +816,8 @@ sleep() {{ :; }}
         delivered = _run_bash(
             common
             + f"""
-tmux() {{
-    printf '%s\\n' "$*" >> {str(tmux_log)!r}
+ags_bound_terminal() {{
+    printf '%s\\n' "$*" >> {str(terminal_log)!r}
     printf '%s\\n' 'Canonical task' 'begins with details'
 }}
 verify_injection Child 'Canonical task begins with details'
@@ -827,14 +827,14 @@ printf '%s\\n' "$INJECTION_VERIFIED"
         assert delivered.returncode == 0, delivered.stderr
         assert delivered.stdout.strip() == "true"
         assert "injected ok (Child)" in incident_log.read_text(encoding="utf-8")
-        assert "-S -1000" in tmux_log.read_text(encoding="utf-8")
+        assert "--lines 1000" in terminal_log.read_text(encoding="utf-8")
 
         incident_log.unlink()
-        tmux_log.unlink()
+        terminal_log.unlink()
         missing = _run_bash(
             common
             + f"""
-tmux() {{ printf '%s\\n' "$*" >> {str(tmux_log)!r}; }}
+ags_bound_terminal() {{ printf '%s\\n' "$*" >> {str(terminal_log)!r}; }}
 status=0
 verify_injection Child 'Task text that never arrived' || status=$?
 printf '%s\\n' "$status"
@@ -846,7 +846,7 @@ printf '%s\\n' "$status"
         assert "injection not verified (Child)" in warning
         assert "do not close the child on this message alone" in warning
         assert "close the child session" not in warning
-        assert "kill-session" not in tmux_log.read_text(encoding="utf-8")
+        assert "close" not in terminal_log.read_text(encoding="utf-8")
 
 
 def _verifier_env(tmpdir: pathlib.Path) -> str:
@@ -869,7 +869,7 @@ def test_injection_verifier_matches_a_markdown_heading_the_repl_renders_without_
         result = _run_bash(
             _verifier_env(pathlib.Path(tmp))
             + """
-tmux() {
+ags_bound_terminal() {
     printf '%s\\n' '❯ Role: 引用文献' '  Task summary: ハチ論文 Tier A — 注入検証' \\
         '  これは spawn_child.sh の verify_injection を再現するテスト'
 }
@@ -892,7 +892,7 @@ def test_injection_verifier_slices_the_needle_by_character_under_a_c_locale():
             _verifier_env(pathlib.Path(tmp))
             + """
 export LC_ALL=C
-tmux() {
+ags_bound_terminal() {
     printf '%s\\n' '❯ あなたは Child（親: Parent）。この起動は embed-task mode です。' \\
         '  ORRERY Mail への登録は親が完了済み・儀式不要です。'
 }
@@ -935,7 +935,7 @@ def test_codex_binary_is_found_under_per_user_node_prefixes():
 
 
 def test_injection_verifier_accepts_the_prompt_tail_when_the_head_scrolled_off():
-    # Claude Code runs on the alternate screen: tmux keeps no scrollback, and a
+    # Claude Code runs on the alternate screen: the terminal can have no scrollback, and a
     # task taller than the viewport shows only its last lines. The verifier
     # must accept the tail of the prompt (2026-09-08: history_size 0 on every
     # Claude pane; healthy children were reported FAILED).
@@ -946,7 +946,7 @@ def test_injection_verifier_accepts_the_prompt_tail_when_the_head_scrolled_off()
         result = _run_bash(
             _verifier_env(pathlib.Path(tmp))
             + """
-tmux() {
+ags_bound_terminal() {
     printf '%s\\n' '  - 手順 78: 中身' '  - 手順 79: 中身' \\
         '  完了したら send_message で Parent に報告してください。' '✻ Thinking…'
 }
@@ -971,18 +971,18 @@ def test_queued_claude_prompt_is_flushed_with_an_empty_submit():
     with tempfile.TemporaryDirectory() as tmp:
         tmpdir = pathlib.Path(tmp)
         flushed = tmpdir / "flushed"
-        tmux_log = tmpdir / "tmux.log"
+        terminal_log = tmpdir / "terminal.log"
         result = _run_bash(
             f"""
 SPAWN_INCIDENT_LOG={str(tmpdir / 'spawn-incidents.log')!r}
 {spawn_note}
 {flush}
 sleep() {{ :; }}
-tmux() {{
-    printf '%s\\n' "$*" >> {str(tmux_log)!r}
-    if [[ "$1" == capture-pane ]]; then
+ags_bound_terminal() {{
+    printf '%s\\n' "$*" >> {str(terminal_log)!r}
+    if [[ "$1" == read ]]; then
         [[ -f {str(flushed)!r} ]] || printf '%s\\n' 'Press up to edit queued messages'
-    elif [[ "$1" == send-keys ]]; then
+    elif [[ "$1" == input ]]; then
         : > {str(flushed)!r}
     fi
 }}
@@ -990,55 +990,27 @@ flush_queued_prompt Child
 """
         )
         assert result.returncode == 0, result.stderr
-        calls = tmux_log.read_text(encoding="utf-8")
-        assert "send-keys -t Child C-m" in calls
+        calls = terminal_log.read_text(encoding="utf-8")
+        assert "input Child --keys enter" in calls
         assert flushed.exists()
 
 
-def _run_send_prompt(tmpdir: pathlib.Path, prompt: str, input_line: str) -> list[str]:
-    tmux_log = tmpdir / "tmux.log"
-    pasted = tmpdir / "pasted"
-    result = _run_bash(
-        f"""
-{_extract("injection_utf8_locale")}
-{_extract("resubmit_if_left_in_input")}
-{_extract("send_prompt_to_pane")}
-sleep() {{ :; }}
-tmux() {{
-    printf '%s\\n' "$*" >> {str(tmux_log)!r}
-    case "$1" in
-        load-buffer) cat "$4" > {str(pasted)!r} ;;
-        capture-pane) printf '%s\\n' '› earlier history line' {input_line!r} ;;
-    esac
-    return 0
-}}
-send_prompt_to_pane Child "$PROMPT" 0.5
-""",
-        env={"PROMPT": prompt},
-    )
-    assert result.returncode == 0, result.stderr
-    assert pasted.read_text(encoding="utf-8") == prompt
-    return tmux_log.read_text(encoding="utf-8").splitlines()
-
-
-def test_prompt_is_pasted_as_bracketed_paste_then_submitted():
+def test_warm_prompt_uses_shared_editor_admission(tmp_path):
+    pasted = tmp_path / "submitted"
     prompt = "Child agent startup. AGENT_NAME=Child; parent=Parent.\n2行目"
-    with tempfile.TemporaryDirectory() as tmp:
-        calls = _run_send_prompt(pathlib.Path(tmp), prompt, "› Ask Codex to do anything")
-    paste = next(i for i, c in enumerate(calls) if c.startswith("paste-buffer -p -d "))
-    assert calls[paste].endswith("-t Child")
-    assert calls[paste + 1] == "send-keys -t Child C-m"
-    assert not any(c.startswith("send-keys -t Child -l") for c in calls)
-    assert calls.count("send-keys -t Child C-m") == 1
-
-
-def test_prompt_left_in_the_input_box_is_submitted_once_more():
-    prompt = "Child agent startup. AGENT_NAME=Child; parent=Parent."
-    for input_line in ("› Child agent startup. AGENT_NAME=Chi", "❯ [Pasted text #1 +40 lines]",
-                       "› [Pasted Content 5120 chars]"):
-        with tempfile.TemporaryDirectory() as tmp:
-            calls = _run_send_prompt(pathlib.Path(tmp), prompt, input_line)
-        assert calls.count("send-keys -t Child C-m") == 2, input_line
+    fixture = f"""
+{_extract("send_prompt_to_pane")}
+ags_herdr_bindings() {{
+    [[ "$*" == "submit-prompt Child" ]] || return 2
+    cat > {str(pasted)!r}
+    return "$EDITOR_RESULT"
+}}
+send_prompt_to_pane Child "$PROMPT"
+"""
+    for exit_code in (0, 3, 4):
+        result = _run_bash(fixture, {"PROMPT": prompt, "EDITOR_RESULT": str(exit_code)})
+        assert result.returncode == exit_code, result.stderr
+        assert pasted.read_text(encoding="utf-8") == prompt
 
 
 def test_optional_terminal_open_is_detached_from_spawn_completion():
@@ -1056,7 +1028,7 @@ def test_preregistered_standalone_contract_is_parentless_and_direct_prompted():
     assert 'STANDALONE=false' in text
     assert '--standalone requires --pre-registered' in text
     assert 'if [[ "$STANDALONE" != true ]]; then' in prereg
-    assert 'TMUX_ENV_ARGS+=(-e "PARENT_AGENT=$PARENT_NAME")' in prereg
+    assert 'HERDR_ENV_ARGS+=(--env "PARENT_AGENT=$PARENT_NAME")' in prereg
     assert "a standalone agent with no parent" in prereg
     assert prereg.count("${TASK}") >= 2
     # Claude pastes; the Codex task is the child's argv.
@@ -1232,20 +1204,20 @@ def test_claude_safety_check_detector_sees_both_wordings():
 
 
 def _accept_with_screens(screens: list[str]) -> str:
-    """Run claude_accept_trust_dialog against a tmux stub that returns the given
-    capture-pane screens in order and records every send-keys."""
+    """Run claude_accept_trust_dialog against a terminal adapter fixture that returns the given
+    read screens in order and records every input."""
     stub_lines = [
-        # capture-pane runs inside $(...), so the cursor lives in a file rather
+        # read runs inside $(...), so the cursor lives in a file rather
         # than a shell variable that a subshell would lose.
         'SCREEN_IDX_FILE="$(mktemp)"; printf 0 > "$SCREEN_IDX_FILE"',
-        "tmux() {",
+        "ags_bound_terminal() {",
         '  case "$1" in',
-        "    capture-pane)",
+        "    read)",
         '      local idx; idx="$(cat "$SCREEN_IDX_FILE")"',
         '      printf \'%s\' "${SCREENS[$idx]}"',
         '      if (( idx + 1 < ${#SCREENS[@]} )); then printf %s "$((idx + 1))" > "$SCREEN_IDX_FILE"; fi',
         "      ;;",
-        "    send-keys)",
+        "    input)",
         '      printf \'KEYS:%s\\n\' "$*"',
         "      ;;",
         "  esac",
@@ -1266,20 +1238,20 @@ def _accept_with_screens(screens: list[str]) -> str:
 def test_claude_safety_check_moves_to_yes_before_confirming():
     out = _accept_with_screens([_CLAUDE_SAFETY_CHECK, _CLAUDE_SAFETY_CHECK_YES_SELECTED])
     keys = [line for line in out.splitlines() if line.startswith("KEYS:")]
-    assert keys == ["KEYS:send-keys -t Child Down", "KEYS:send-keys -t Child C-m"]
+    assert keys == ["KEYS:input Child --keys down", "KEYS:input Child --keys enter"]
 
 
 def test_claude_safety_check_confirms_directly_when_yes_is_selected():
     out = _accept_with_screens([_CLAUDE_SAFETY_CHECK_YES_SELECTED])
     keys = [line for line in out.splitlines() if line.startswith("KEYS:")]
-    assert keys == ["KEYS:send-keys -t Child C-m"]
+    assert keys == ["KEYS:input Child --keys enter"]
 
 
 def test_claude_safety_check_never_presses_enter_on_no_exit():
     # Down did not move the cursor (screen unchanged): refuse to confirm.
     out = _accept_with_screens([_CLAUDE_SAFETY_CHECK, _CLAUDE_SAFETY_CHECK])
     keys = [line for line in out.splitlines() if line.startswith("KEYS:")]
-    assert keys == ["KEYS:send-keys -t Child Down"]
+    assert keys == ["KEYS:input Child --keys down"]
 
 
 def test_codex_readiness_survives_a_padded_pane():
@@ -1291,10 +1263,10 @@ def test_codex_polls_capture_the_visible_screen_only():
     # A capture with scrollback kept an already-accepted trust dialog in view,
     # so the launcher pressed Enter on every poll and never reached readiness.
     text = _SPAWN.read_text(encoding="utf-8")
-    assert 'capture-pane -t "$CHILD_NAME" -p -S -30' not in text
+    assert 'read -t "$CHILD_NAME" -p -S -30' not in text
     # The shared Claude wait plus the shared Codex watch.
-    assert 'pane_text=$(tmux capture-pane -t "$session_name" -p 2>/dev/null || true)' in _extract("wait_for_claude_ready")
-    assert 'if pane_text="$(tmux capture-pane -t "$session_name" -p 2>/dev/null)"; then' in _extract("codex_watch_initial_task")
+    assert 'pane_text=$(ags_bound_terminal read "$session_name" --source visible 2>/dev/null || true)' in _extract("wait_for_claude_ready")
+    assert 'if pane_text="$(ags_bound_terminal read "$session_name" --source visible 2>/dev/null)"; then' in _extract("codex_watch_initial_task")
 
 
 def test_child_shell_never_sources_a_user_bootstrap():
@@ -1405,17 +1377,17 @@ def _codex_accept_with_screens(screens: list[str]) -> list[str]:
 
 
 def _accept_script_with_screens(screens, func, extra=()):
-    """The same capture-pane / send-keys stub as _accept_with_screens, for any accept helper."""
+    """The same read / input stub as _accept_with_screens, for any accept helper."""
     lines = [
         'SCREEN_IDX_FILE="$(mktemp)"; printf 0 > "$SCREEN_IDX_FILE"',
-        "tmux() {",
+        "ags_bound_terminal() {",
         '  case "$1" in',
-        "    capture-pane)",
+        "    read)",
         '      local idx; idx="$(cat "$SCREEN_IDX_FILE")"',
         '      printf \'%s\' "${SCREENS[$idx]}"',
         '      if (( idx + 1 < ${#SCREENS[@]} )); then printf %s "$((idx + 1))" > "$SCREEN_IDX_FILE"; fi',
         "      ;;",
-        "    send-keys)",
+        "    input)",
         '      printf \'KEYS:%s\\n\' "$*"',
         "      ;;",
         "  esac",
@@ -1431,21 +1403,21 @@ def _accept_script_with_screens(screens, func, extra=()):
 
 
 def test_codex_new_trust_dialog_confirms_only_the_trust_row():
-    assert _codex_accept_with_screens([_CODEX_TRUST_NEW]) == ["KEYS:send-keys -t Child C-m"]
+    assert _codex_accept_with_screens([_CODEX_TRUST_NEW]) == ["KEYS:input Child --keys enter"]
 
 
 def test_codex_new_trust_dialog_moves_off_quit_before_confirming():
     keys = _codex_accept_with_screens([_CODEX_TRUST_NEW_QUIT_SELECTED, _CODEX_TRUST_NEW])
-    assert keys == ["KEYS:send-keys -t Child Up", "KEYS:send-keys -t Child C-m"]
+    assert keys == ["KEYS:input Child --keys up", "KEYS:input Child --keys enter"]
 
 
 def test_codex_new_trust_dialog_never_presses_enter_on_quit():
     keys = _codex_accept_with_screens([_CODEX_TRUST_NEW_QUIT_SELECTED, _CODEX_TRUST_NEW_QUIT_SELECTED])
-    assert keys == ["KEYS:send-keys -t Child Up"]
+    assert keys == ["KEYS:input Child --keys up"]
 
 
 def test_codex_old_trust_dialog_keeps_the_plain_carriage_return():
-    assert _codex_accept_with_screens([_CODEX_TRUST_OLD]) == ["KEYS:send-keys -t Child C-m"]
+    assert _codex_accept_with_screens([_CODEX_TRUST_OLD]) == ["KEYS:input Child --keys enter"]
 
 
 # --- 2026-09-29 review: a new dialog is never confirmed blind -----------------
@@ -1461,21 +1433,21 @@ _CODEX_TRUST_WRAPPED_TRUST_SELECTED = _CODEX_TRUST_WRAPPED_QUIT_SELECTED.replace
 
 def test_codex_wrapped_label_with_quit_selected_is_never_confirmed():
     keys = _codex_accept_with_screens([_CODEX_TRUST_WRAPPED_QUIT_SELECTED, _CODEX_TRUST_WRAPPED_QUIT_SELECTED])
-    assert keys == ["KEYS:send-keys -t Child Up"]
+    assert keys == ["KEYS:input Child --keys up"]
 
 
 def test_codex_wrapped_label_with_trust_selected_is_confirmed():
-    assert _codex_accept_with_screens([_CODEX_TRUST_WRAPPED_TRUST_SELECTED]) == ["KEYS:send-keys -t Child C-m"]
+    assert _codex_accept_with_screens([_CODEX_TRUST_WRAPPED_TRUST_SELECTED]) == ["KEYS:input Child --keys enter"]
 
 
 def test_codex_empty_or_unrecognised_capture_is_never_confirmed():
-    assert "KEYS:send-keys -t Child C-m" not in _codex_accept_with_screens(["", ""])
-    assert "KEYS:send-keys -t Child C-m" not in _codex_accept_with_screens(["Trust this folder?\n", "Trust this folder?\n"])
+    assert "KEYS:input Child --keys enter" not in _codex_accept_with_screens(["", ""])
+    assert "KEYS:input Child --keys enter" not in _codex_accept_with_screens(["Trust this folder?\n", "Trust this folder?\n"])
 
 
 def test_codex_trust_heading_is_not_mistaken_for_the_selected_row():
     heading = "> Trust this folder?\n  1. Trust and continue\n› 2. Quit\n"
-    assert _codex_accept_with_screens([heading, heading]) == ["KEYS:send-keys -t Child Up"]
+    assert _codex_accept_with_screens([heading, heading]) == ["KEYS:input Child --keys up"]
 
 
 # --- #60: no startup update screen in a product-launched Codex ----------------
@@ -1497,14 +1469,9 @@ def test_every_codex_launch_turns_off_the_startup_update_check():
 
 def test_agent_start_codex_turns_off_the_startup_update_check():
     text = (_ROOT / "bin" / "agent-start-codex").read_text(encoding="utf-8")
-    function = text[text.index("build_codex_cmd() {"):text.index("\n}\n", text.index("build_codex_cmd() {")) + 3]
-    result = subprocess.run(
-        ["/bin/bash", "-c",
-         "set -euo pipefail\nCODEX_BIN=codex\nSANDBOX=workspace-write\nAPPROVAL=on-request\n"
-         + function + '\nbuild_codex_cmd /tmp\n'],
-        text=True, capture_output=True, check=True,
-    )
-    assert f"-c {_NO_UPDATE}" in result.stdout
+    args = next(line for line in text.splitlines() if line.startswith("CODEX_ARGS=("))
+    assert f"-c {_NO_UPDATE}" in args
+    assert '"${CODEX_ARGS[@]}"' in text
 
 
 def test_dashboard_resume_turns_off_the_startup_update_check(monkeypatch):
@@ -1523,13 +1490,12 @@ def test_the_dashboard_never_kills_a_codex_updating_itself(monkeypatch):
 
     screens = {"updating": "Updating Codex via `npm install -g @openai/codex`...\n", "idle": "› Ask Codex\n"}
     for name, screen in screens.items():
-        monkeypatch.setattr(server, "_tmux_run",
-                            lambda argv, s=screen, **_kw: server.subprocess.CompletedProcess(argv, 0, s, ""))
+        monkeypatch.setattr(server, "_terminal_capture", lambda _name, text=screen, **_kwargs: text)
         assert server._codex_self_update_on_screen("Child") is (name == "updating")
     source = (_ROOT / "dashboard" / "server.py").read_text(encoding="utf-8")
     body = source[source.index("    def kill_spawn_session() -> bool:"):]
     body = body[:body.index("\n\n")]
-    assert body.index("_codex_self_update_on_screen") < body.index("'kill-session'")
+    assert body.index("_codex_self_update_on_screen") < body.index("herdr.close(")
 
 
 @pytest.mark.parametrize("parent, started", [("", False), ("ParentAgent", True)])

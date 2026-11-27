@@ -1,8 +1,8 @@
 """Claude Code children take an effort level, from the CLI's own supported set.
 
 The level sets come from the Claude Code docs ("Adjust effort level"); the
-launcher hands the choice to `claude --effort`.  Everything here runs against a
-temporary HOME, a fake tmux and a stand-in ORRERY Mail on a free port.
+launcher hands the choice to `claude --effort`. Launcher tests use a temporary
+HOME, a real isolated Herdr terminal and a stand-in ORRERY Mail on a free port.
 """
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ import sys
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_spawn_child_embed_task import ROOT, SPAWN  # noqa: E402
+from test_spawn_child_embed_task import ROOT, SPAWN, isolated_herdr_socket  # noqa: E402
 from test_spawn_child_legacy_claude import (  # noqa: E402,F401
-    NAME, _legacy_child, mail_factory,
+    NAME, _launched, _legacy_child, mail_factory, provider_arguments,
 )
 
 from dashboard import claude_models, server  # noqa: E402
@@ -112,26 +112,19 @@ def _run(env, workdir, tmp_path, *flags):
         cwd=ROOT, env=env, text=True, capture_output=True, timeout=60, check=False)
 
 
-def _new_session(env):
-    log = pathlib.Path(env["FAKE_TMUX_LOG"]).read_text(encoding="utf-8")
-    return [call for call in log.split("\035\n") if call.startswith("CALL\034new-session")]
-
-
 def test_launcher_gives_claude_the_effort_flag(tmp_path, mail_factory):
     env, workdir, *_ = _legacy_child(tmp_path, mail_factory())
     result = _run(env, workdir, tmp_path, "--model", "claude-opus-5-5", "--effort", "max")
     assert result.returncode == 0, result.stderr
-    (call,) = _new_session(env)
-    assert "CLAUDE_CHILD_EFFORT=max" in call
-    assert '--effort "$CLAUDE_CHILD_EFFORT"' in call
+    arguments = provider_arguments(env)
+    assert arguments[arguments.index('--effort') + 1] == 'max'
 
 
 def test_launcher_adds_no_effort_flag_by_default(tmp_path, mail_factory):
     env, workdir, *_ = _legacy_child(tmp_path, mail_factory())
     result = _run(env, workdir, tmp_path, "--model", "claude-opus-5-5")
     assert result.returncode == 0, result.stderr
-    (call,) = _new_session(env)
-    assert "--effort" not in call
+    assert "--effort" not in provider_arguments(env)
 
 
 def test_launcher_refuses_an_unsupported_effort_before_starting(tmp_path, mail_factory):
@@ -139,5 +132,4 @@ def test_launcher_refuses_an_unsupported_effort_before_starting(tmp_path, mail_f
     result = _run(env, workdir, tmp_path, "--model", "claude-haiku-4-5-20251001", "--effort", "low")
     assert result.returncode != 0
     assert "effort not supported for model" in result.stderr
-    log = pathlib.Path(env["FAKE_TMUX_LOG"])
-    assert not log.exists() or not _new_session(env)
+    assert not _launched(env)

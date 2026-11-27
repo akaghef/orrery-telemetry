@@ -1,7 +1,7 @@
 """Deck EXIT: a delivered EXIT keeps its card "exiting" until the agent is gone.
 
 The card used to return to "↩ EXIT" right after /api/exit answered, while the
-tmux session still took a few seconds to end; a second press then reached
+terminal still took a few seconds to end; a second press then reached
 /api/exit again and got a 400 (Windows trial, 2026-10-04).
 """
 import json
@@ -81,12 +81,20 @@ def test_a_failed_exit_gives_the_button_back_and_says_why():
 @pytest.mark.parametrize('error', [
     "agent 'Pilot' not found",
     "agent 'Pilot' category=gone - only running/finished are exitable",
-    "tmux session 'Pilot' not found",
 ])
 def test_an_agent_that_has_already_ended_is_reported_in_words(error):
     result = run("(async()=>{await press();await press();" + SNAPSHOT + "})();",
                  (400, {'ok': False, 'error': error}))
     assert result['toasts'][-1]['text'] == '> Pilot has already exited'
+
+
+def test_unverified_terminal_reports_uncertainty_and_leaves_exit_available():
+    error = "No Herdr terminal was verified"
+    result = run("(async()=>{await press();await press();" + SNAPSHOT + "})();",
+                 (400, {"ok": False, "error": error}))
+    assert result["requests"] == 1
+    assert result["button"] == "↩ EXIT"
+    assert result["toasts"][-1] == {"title": "✕ FAIL", "text": "> " + error, "bad": True}
 
 
 RUNNING = {'name': 'Pilot', 'category': 'agent', 'running': True}

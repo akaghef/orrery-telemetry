@@ -1,7 +1,7 @@
 """MCP projections against the real Dashboard builder and HTTP handler.
 
 Registration data, runtime paths and process observations are isolated fixtures.
-No production Mail, tmux, credentials or provider transcripts are consulted.
+An isolated terminal roster fixture feeds the actual dashboard and read-only projection.
 """
 from __future__ import annotations
 
@@ -49,17 +49,17 @@ def isolated_roster(monkeypatch, tmp_path):
         db.executemany("INSERT INTO agents VALUES (?, ?, ?, 'fixture-model', 'codex-cli', "
                        "'private task', '2020-01-01 00:00:00', ?, ?)", records)
     sessions = {name: dict(cmd="codex", title="", activity=1, created=1, attached=False,
-                          pane_pid=1, session_id="$1")
+                          pane_pid=1, terminal_id="fixture-terminal")
                 for name in ("ScopedLive", "ForeignLive", "Finished", "Ambiguous", "Unregistered", "RetiredButLive")}
     monkeypatch.setattr(server, "DB_PATH", str(database))
     monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setattr(server, "SESSION_INDEX_DIR", str(tmp_path / "session-index"))
     monkeypatch.setattr(server, "_project_key", lambda: PROJECT)
-    monkeypatch.setattr(server, "tmux_state", lambda: sessions)
+    monkeypatch.setattr(server, "terminal_sessions", lambda: sessions)
     for attr in ("_codex_app_runtimes", "_deliverables_index", "_name_substitutions", "_persistent_profiles"):
         monkeypatch.setattr(server, attr, lambda: {})
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: None)
-    monkeypatch.setattr(server, "_tmux_row_state", lambda name, s, m, tree:
+    monkeypatch.setattr(server, "_terminal_row_state", lambda name, s, m, tree:
                         ("codex-cli", "finished" if name == "Finished" else "agent", name != "Finished", None))
     monkeypatch.setattr(server, "_agent_runtime", lambda *a, **k: {})
     monkeypatch.setattr(server, "_history_binding_fields", lambda *a, **k: {})

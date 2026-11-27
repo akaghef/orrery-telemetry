@@ -8,8 +8,11 @@ import pathlib
 import shlex
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import pytest
+
+from _herdr_fixture import running_herdr
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -52,9 +55,6 @@ def _fake_commands(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
         encoding="utf-8",
     )
     codex.chmod(0o755)
-    tmux = fake_bin / "tmux"
-    tmux.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    tmux.chmod(0o755)
     return fake_bin, codex
 
 
@@ -65,6 +65,7 @@ def _run_doctor(tmp_path: pathlib.Path, plugin_list: dict) -> tuple[subprocess.C
     project = home / "project"
     for directory in (install_dir, codex_home, project):
         directory.mkdir(parents=True, exist_ok=True)
+    (install_dir / "bin").symlink_to(ROOT / "bin", target_is_directory=True)
     mail_db = install_dir / "mail.sqlite3"
     mail_db.touch()
     fake_bin, codex = _fake_commands(tmp_path)
@@ -89,13 +90,12 @@ def _run_doctor(tmp_path: pathlib.Path, plugin_list: dict) -> tuple[subprocess.C
             "AGENTSTACK_TEST_PLUGIN_LIST": json.dumps(plugin_list),
         }
     )
-    result = subprocess.run(
-        ["/bin/bash", str(DOCTOR), "--install-dir", str(install_dir)],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    with running_herdr() as (_, client):
+        env.update(AGENTSTACK_HERDR_BIN=client.binary, AGENTSTACK_HERDR_SOCKET=str(client.path))
+        result = subprocess.run(
+            ["/bin/bash", str(DOCTOR), "--install-dir", str(install_dir)],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
     return result, codex, codex_home
 
 
@@ -111,6 +111,7 @@ def test_doctor_reports_launcher_paths_and_plugin_state(tmp_path, plugin_list, s
     result, codex, codex_home = _run_doctor(tmp_path, plugin_list)
     output = result.stdout + result.stderr
 
+    assert "ok: managed Herdr server is running" in output
     assert f"ok: Codex launcher binary {codex}" in output
     assert f"ok: Codex launcher CODEX_HOME {codex_home}" in output
     assert state_text in output
@@ -297,10 +298,19 @@ def test_binary_resolution_matches_child_launcher(tmp_path, explicit):
 
 # --- 2026-09-28: a codex that cannot run is a warning, not "ok" ---------------
 
+@pytest.fixture
+def probe_root():
+    # The bounded exec checks use a short private directory independently of pytest's base path.
+    with TemporaryDirectory(prefix="ot-codex-doctor-", dir="/tmp") as directory:
+        yield pathlib.Path(directory).resolve()
+
+
 def _report(tmp_path, codex, *, wsl=False, mount_root=None):
     source = DOCTOR.read_text()
     functions = _doctor_functions(source, '\nCODEX_HOME="')
-    overrides = ""
+    # Keep the launcher login-shell boundary while excluding the host's /etc/profile.
+    shell = _script(tmp_path / "isolated-login-shell", 'exec /bin/bash --noprofile "$@"\n')
+    overrides = f"CHILD_SHELL={shlex.quote(str(shell))}\n"
     if wsl:
         overrides += "running_under_wsl() { return 0; }\n"
     if mount_root:
@@ -312,7 +322,8 @@ def _report(tmp_path, codex, *, wsl=False, mount_root=None):
     home = tmp_path / "codex-home"
     home.mkdir(exist_ok=True)
     return subprocess.run(["/bin/bash", "-c", script, "doctor-probe", str(codex), str(home)],
-                          env=dict(os.environ, HOME=str(tmp_path), AGENTSTACK_HOME=str(tmp_path / ".agentstack"), AGENTSTACK_TEST_PLUGIN_LIST="{}"),
+                          env=dict(os.environ, HOME=str(tmp_path), BASH_ENV="", ENV="",
+                                   AGENTSTACK_HOME=str(tmp_path / ".agentstack"), AGENTSTACK_TEST_PLUGIN_LIST="{}"),
                           capture_output=True, text=True, timeout=20)
 
 
@@ -323,10 +334,10 @@ def _script(path: pathlib.Path, body: str) -> pathlib.Path:
     return path
 
 
-def test_codex_whose_version_fails_is_a_warning_with_a_fix(tmp_path):
-    codex = _script(tmp_path / "bin" / "codex",
+def test_codex_whose_version_fails_is_a_warning_with_a_fix(probe_root):
+    codex = _script(probe_root / "bin" / "codex",
                     'echo "Error: Missing optional dependency @openai/codex-linux-x64" >&2\nexit 1\n')
-    result = _report(tmp_path, codex)
+    result = _report(probe_root, codex)
     assert result.returncode == 0, result.stderr
     assert f"warn: Codex launcher binary {codex} cannot start Codex" in result.stdout
     assert "--version' exited with status 1 after" in result.stdout
@@ -336,29 +347,29 @@ def test_codex_whose_version_fails_is_a_warning_with_a_fix(tmp_path):
     assert "ok: Codex launcher binary" not in result.stdout
 
 
-def test_windows_codex_under_wsl_is_a_warning_naming_the_reason(tmp_path):
-    mount = tmp_path / "mnt"
+def test_windows_codex_under_wsl_is_a_warning_naming_the_reason(probe_root):
+    mount = probe_root / "mnt"
     codex = _script(mount / "c" / "Users" / "someone" / "AppData" / "Roaming" / "npm" / "codex", "exit 0\n")
-    result = _report(tmp_path, codex, wsl=True, mount_root=mount)
+    result = _report(probe_root, codex, wsl=True, mount_root=mount)
     assert "cannot start Codex: it is a Windows install under" in result.stdout
     assert "ok: Codex launcher binary" not in result.stdout
     # Outside WSL the same path is an ordinary, runnable binary.
-    result = _report(tmp_path, codex, wsl=False, mount_root=mount)
+    result = _report(probe_root, codex, wsl=False, mount_root=mount)
     assert f"ok: Codex launcher binary {codex}" in result.stdout
 
 
-def test_codex_that_hangs_on_version_is_bounded(tmp_path):
-    codex = _script(tmp_path / "bin" / "codex", "sleep 30\n")
-    result = _report(tmp_path, codex)
+def test_codex_that_hangs_on_version_is_bounded(probe_root):
+    codex = _script(probe_root / "bin" / "codex", "sleep 30\n")
+    result = _report(probe_root, codex)
     assert "did not finish within 2s and was stopped" in result.stdout
 
 
-def test_codex_that_ignores_term_is_still_bounded(tmp_path):
-    codex = tmp_path / "bin" / "codex"
+def test_codex_that_ignores_term_is_still_bounded(probe_root):
+    codex = probe_root / "bin" / "codex"
     codex.parent.mkdir(parents=True)
     codex.write_text('#!/bin/bash\ntrap "" TERM\nwhile :; do sleep 0.1; done\n', encoding="utf-8")
     codex.chmod(0o755)
-    result = _report(tmp_path, codex)  # subprocess timeout=20 would raise if unbounded
+    result = _report(probe_root, codex)  # subprocess timeout=20 would raise if unbounded
     assert "did not finish within 2s and was stopped" in result.stdout
 
 
@@ -372,9 +383,9 @@ def test_codex_that_ignores_term_is_still_bounded(tmp_path):
     ("codex-cli dev-build", False),
     ("", False),
 ])
-def test_old_codex_cli_gets_an_update_note(tmp_path, output, noted):
-    codex = _script(tmp_path / "bin" / "codex", f"echo {shlex.quote(output)}\n")
-    result = _report(tmp_path, codex)
+def test_old_codex_cli_gets_an_update_note(probe_root, output, noted):
+    codex = _script(probe_root / "bin" / "codex", f"echo {shlex.quote(output)}\n")
+    result = _report(probe_root, codex)
     assert result.returncode == 0, result.stderr
     assert f"ok: Codex launcher binary {codex}" in result.stdout
     assert ("npm install -g @openai/codex@latest" in result.stdout) is noted
@@ -382,12 +393,12 @@ def test_old_codex_cli_gets_an_update_note(tmp_path, output, noted):
         assert "0.159.0 or later" in result.stdout
 
 
-def test_doctor_does_not_leave_a_stubborn_native_child_behind(tmp_path):
+def test_doctor_does_not_leave_a_stubborn_native_child_behind(probe_root):
     from test_install_codex_bin import _alive, _wrapper_with_stubborn_native
     import time
-    wrapper, pidfile = _wrapper_with_stubborn_native(tmp_path)
+    wrapper, pidfile = _wrapper_with_stubborn_native(probe_root)
     try:
-        result = _report(tmp_path, wrapper)
+        result = _report(probe_root, wrapper)
         assert "did not finish within 2s and was stopped" in result.stdout
         native_pid = int(pidfile.read_text())
         deadline = time.monotonic() + 3

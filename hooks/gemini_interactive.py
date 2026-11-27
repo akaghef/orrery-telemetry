@@ -29,9 +29,15 @@ if "child_tools" not in globals():
         import child_tools
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin/lib"))
+from herdr_agent_bindings import AgentBindings, BindingError, binding_identity
+from herdr_runtime import HerdrClient, HerdrError, Target
+from pane_submission import EditorCapabilityUnavailable, HerdrEditor, submit_terminal
+
+
 PROGRAM = "antigravity"
-TMUX_FORMAT = "#{session_name}|#{session_id}|#{session_created}|#{pid}"
 STARTUP_TIMEOUT = 22
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 TOOL_REFUSAL_RULE = Path(".agents/rules/orrery-tool-refusals.md")
 RULE_HEADER = b"---\ntrigger: always_on\n---\n\n<!-- ORRERY: tool refusal rule -->\n\n"
 WRITE_TOOLS = {"write_to_file": "Write", "replace_file_content": "Edit",
@@ -82,7 +88,7 @@ def _startup_state(runtime, name, identity):
         state = child_resume._load_state(_startup_path(runtime, name))
     except (OSError, ValueError, child_resume.ResumeStateError):
         return {}
-    return state if state.get("tmux") == identity else {}
+    return state if state.get("terminal") == identity else {}
 
 
 def read_status(runtime, name, identity):
@@ -90,7 +96,7 @@ def read_status(runtime, name, identity):
         record = child_resume._load_state(_status_path(runtime, name))
     except (OSError, ValueError, child_resume.ResumeStateError):
         return {}
-    return record if record.get("tmux") == identity else {}
+    return record if record.get("terminal") == identity else {}
 
 
 def _configured_hooks(python, *, suffix=""):
@@ -396,19 +402,22 @@ def _ready_mcp_servers(rows):
     }
 
 
-def _deliver_first_task(process, pane, identity, task_file, menu_file, receipt, servers, deadline):
+def _deliver_first_task(process, bindings, name, identity, task_file, menu_file, receipt, servers, deadline):
     stage = "opening"
     waiting_on = servers
 
-    def tmux(*args):
-        command = ([sys.executable, str(_home() / "bin/lib/runtime_tmux_consumer.py")]
-                   if args[0] in {"submit-input", "send-keys"} else ["tmux"])
-        return subprocess.run([*command, *args], capture_output=True, encoding="utf-8",
-                              timeout=max(0.1, min(8, deadline - time.monotonic())))
+    row = bindings.resolve(name)
+    if not row or binding_identity(row) != identity:
+        raise ValueError("The Antigravity Herdr terminal changed before its first task")
+    pinned = Target(**row["target"])
 
-    def same_pane():
-        reply = tmux("display-message", "-p", "-t", pane, TMUX_FORMAT)
-        return reply.returncode == 0 and reply.stdout.strip() == identity
+    def admitted():
+        return process.poll() is None and bindings.same_owner(row)
+
+    def submit(path, target):
+        terminal = HerdrEditor(bindings.client, target, admit=admitted)
+        return submit_terminal(terminal, admitted, path.read_text(encoding="utf-8"),
+                               deadline=min(deadline, time.monotonic() + 8))
 
     while process.poll() is None and time.monotonic() < deadline:
         if stage == "confirming":
@@ -416,35 +425,37 @@ def _deliver_first_task(process, pane, identity, task_file, menu_file, receipt, 
                 return
             time.sleep(0.15)
             continue
-        if not same_pane():
-            raise ValueError("The Antigravity pane changed before its first task")
-        rows = {row.strip() for row in tmux("capture-pane", "-p", "-t", pane).stdout.splitlines()}
+        if not admitted():
+            raise ValueError("The Antigravity Herdr terminal changed before its first task")
+        target = pinned
+        observed = bindings.client.editor_snapshot(target, deadline=deadline)
+        if observed is None:
+            time.sleep(0.15)
+            continue
+        rows = {ANSI_ESCAPE.sub("", row).strip() for row in observed.lines}
         if stage == "opening" and _mcp_menu(rows):
             stage = "waiting"
         if stage == "waiting":
             waiting_on = servers - _ready_mcp_servers(rows)
-            if not waiting_on and same_pane():
-                if tmux("send-keys", "-t", pane, "Escape").returncode:
-                    raise ValueError("Antigravity's MCP manager could not be closed")
-                stage = "submitting"
+            if not waiting_on and admitted():
+                closed = bindings.client.send_keys_guarded(
+                    target, ("esc",), revision=observed.revision,
+                    foreground_process_group_id=observed.foreground_process_group_id,
+                    deadline=deadline,
+                )
+                if closed:
+                    stage = "submitting"
         elif stage == "opening":
-            # submit-input already checks the actual editor and refuses while
-            # agy is restoring its UI or while an operator has a draft.
-            result = tmux("submit-input", pane, str(menu_file))
-            if result.returncode not in (0, 3, 4):
-                raise ValueError("Antigravity's MCP manager could not be opened safely")
-            # A native menu can be visible even when an older input helper
-            # cannot confirm that Enter opened it.
-            if result.returncode in (0, 4):
+            # Reuse the same editor admission and readback as Mail delivery.
+            result = submit(menu_file, target)
+            if result in ("accepted", "unknown"):
                 stage = "waiting"
         elif stage == "submitting" and not _mcp_menu(rows):
-            result = tmux("submit-input", pane, str(task_file))
-            if result.returncode in (0, 4):
+            result = submit(task_file, target)
+            if result in ("accepted", "unknown"):
                 if receipt.is_file():
                     return
                 stage = "confirming"
-            elif result.returncode != 3:
-                raise ValueError("Antigravity did not confirm submission of its first task")
         time.sleep(0.15)
     if stage == "waiting" and waiting_on:
         names = ", ".join(sorted(waiting_on))
@@ -454,10 +465,13 @@ def _deliver_first_task(process, pane, identity, task_file, menu_file, receipt, 
     raise ValueError("Antigravity did not accept its first task. Check CLI sign-in and workspace trust.")
 
 
-def _run_first_task(argv, *, env, runtime, name, identity, servers):
+def _run_first_task(argv, *, env, runtime, name, identity, servers, bindings):
     startup = _startup_path(runtime, name)
-    child_resume._atomic_json(startup, {"tmux": identity})
+    child_resume._atomic_json(startup, {"terminal": identity})
     try:
+        capabilities = bindings.client.terminal_capabilities()
+        if not capabilities["editor_snapshot"] or not capabilities["guarded_input"]:
+            raise ValueError("Antigravity first-task submission requires the ORRERY Herdr editor APIs.")
         with tempfile.TemporaryDirectory(prefix="agy-first-task-", dir=runtime.resolve()) as directory:
             folder = Path(directory)
             menu, task, receipt = (folder / filename for filename in ("menu", "task", "acknowledged"))
@@ -469,7 +483,7 @@ def _run_first_task(argv, *, env, runtime, name, identity, servers):
                    "AGENTSTACK_AGY_FIRST_TASK_TRIGGER": trigger}
             process = subprocess.Popen(argv[:-2], env=env)
             try:
-                _deliver_first_task(process, env["TMUX_PANE"], identity, task, menu, receipt, set(servers),
+                _deliver_first_task(process, bindings, name, identity, task, menu, receipt, set(servers),
                                     time.monotonic() + STARTUP_TIMEOUT)
             except BaseException:
                 if process.poll() is None:
@@ -481,9 +495,9 @@ def _run_first_task(argv, *, env, runtime, name, identity, servers):
                         process.wait()
                 raise
         startup.unlink()
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        message = str(error) if isinstance(error, ValueError) else "Antigravity's MCP startup check could not run"
-        child_resume._atomic_json(startup, {"tmux": identity, "error": message})
+    except (OSError, ValueError, subprocess.SubprocessError, BindingError, HerdrError, EditorCapabilityUnavailable) as error:
+        message = str(error) if isinstance(error, (ValueError, HerdrError, EditorCapabilityUnavailable)) else "Antigravity's MCP startup check could not run"
+        child_resume._atomic_json(startup, {"terminal": identity, "error": message})
         raise ValueError(message) from error
     return process.wait()
 
@@ -499,11 +513,11 @@ def run(runtime, name, task_file=None, conversation=None):
         raise ValueError("Antigravity child identity changed")
     plan = state["gemini_launch"]
     cwd = validate_plan(plan)
-    identity = subprocess.check_output(
-        ["tmux", "display-message", "-p", "-t", os.environ["TMUX_PANE"], TMUX_FORMAT],
-        text=True, timeout=5).strip()
-    if identity.split("|", 1)[0] != name:
-        raise ValueError("Antigravity child is in a different tmux session")
+    bindings = AgentBindings(runtime, HerdrClient.from_env())
+    bound = bindings.current()
+    if not bound or bound["name"] != name or bound["project_key"] != project:
+        raise ValueError("Antigravity child has no matching Herdr terminal binding")
+    identity = binding_identity(bound)
 
     prompt = None
     if task_file:
@@ -517,7 +531,7 @@ def run(runtime, name, task_file=None, conversation=None):
             raise ValueError("Antigravity resume was not prepared")
 
     env = dict(os.environ, AGENT_NAME=name, AGENTSTACK_RESERVED_IDENTITY="1",
-               AGENTSTACK_GEMINI_TMUX_IDENTITY=identity)
+               AGENTSTACK_GEMINI_TERMINAL_IDENTITY=identity)
     parent = launch_parent(state)
     if parent:
         env["PARENT_AGENT"] = parent
@@ -567,7 +581,7 @@ def run(runtime, name, task_file=None, conversation=None):
                 snapshots = [workspace_mcp[1], written_mcp] if workspace_mcp else [written_mcp]
                 plan = {**plan, "workspace_mcp_hashes": [hashlib.sha256(raw).hexdigest() for raw in snapshots]}
             plan = {**plan, "screen_generation": generation if screen_mode is not None else None,
-                    "screen_launch_mode": screen_mode or "off", "screen_tmux": identity}
+                    "screen_launch_mode": screen_mode or "off", "screen_terminal": identity}
         if screen_mode is not None or conversation or written_mcp:
             child_resume.prepare_active_state(runtime, name, project_key=project, program=PROGRAM,
                                               gemini_launch=plan)
@@ -578,7 +592,7 @@ def run(runtime, name, task_file=None, conversation=None):
                        screen_mode=screen_mode, parent=parent)
         if prompt is not None:
             return _run_first_task(argv, env=env, runtime=runtime, name=name, identity=identity,
-                                   servers=mcp["mcpServers"])
+                                   servers=mcp["mcpServers"], bindings=bindings)
         return subprocess.run(argv, env=env).returncode
     finally:
         try:
@@ -616,9 +630,9 @@ def status(runtime, name, payload):
     mode = payload.get("cycle_mode") or ""
     details = [value for value in (mode, label, effort)
                if isinstance(value, str) and value and all(c.isprintable() for c in value)]
-    identity = os.environ["AGENTSTACK_GEMINI_TMUX_IDENTITY"]
+    identity = os.environ["AGENTSTACK_GEMINI_TERMINAL_IDENTITY"]
     old = read_status(runtime, name, identity)
-    record = {"tmux": identity,
+    record = {"terminal": identity,
               "activity": ACTIVITY.get(payload.get("agent_state")),
               "model_id": str(model.get("id") or "")[:128], "effort": str(effort)[:20],
               "conversation": old.get("conversation"),

@@ -1,0 +1,1584 @@
+diff --git a/crates/ghostty-vt/src/lib.rs b/crates/ghostty-vt/src/lib.rs
+index 4bf3675..0b3845d 100644
+--- a/crates/ghostty-vt/src/lib.rs
++++ b/crates/ghostty-vt/src/lib.rs
+@@ -1579,13 +1579,23 @@ impl Terminal {
+         start: (u16, u32),
+         end: (u16, u32),
+         rectangle: bool,
++    ) -> Result<String, Error> {
++        self.read_ansi_viewport_with_unwrap(start, end, rectangle, false)
++    }
++
++    pub fn read_ansi_viewport_with_unwrap(
++        &self,
++        start: (u16, u32),
++        end: (u16, u32),
++        rectangle: bool,
++        unwrap: bool,
+     ) -> Result<String, Error> {
+         self.read_formatted_selection(
+             ghostty_viewport_point(start.0, start.1),
+             ghostty_viewport_point(end.0, end.1),
+             rectangle,
+             FormatterFormat::Vt,
+-            false,
++            unwrap,
+             true,
+         )
+     }
+diff --git a/docs/next/api/herdr-api.schema.json b/docs/next/api/herdr-api.schema.json
+index e2553f7..3b5c189 100644
+--- a/docs/next/api/herdr-api.schema.json
++++ b/docs/next/api/herdr-api.schema.json
+@@ -2581,6 +2581,31 @@
+           },
+           "type": "object"
+         },
++        "PaneEditorSnapshotParams": {
++          "description": "An exact live terminal, independent of its name or current workspace.",
++          "properties": {
++            "pane_id": {
++              "type": "string"
++            },
++            "shell_pid": {
++              "format": "uint32",
++              "minimum": 0,
++              "type": "integer"
++            },
++            "terminal_id": {
++              "type": "string"
++            },
++            "unwrap": {
++              "type": "boolean"
++            }
++          },
++          "required": [
++            "pane_id",
++            "terminal_id",
++            "shell_pid"
++          ],
++          "type": "object"
++        },
+         "PaneFocusDirectionParams": {
+           "properties": {
+             "direction": {
+@@ -2598,6 +2623,28 @@
+           ],
+           "type": "object"
+         },
++        "PaneGuardTarget": {
++          "description": "An exact live terminal, independent of its name or current workspace.",
++          "properties": {
++            "pane_id": {
++              "type": "string"
++            },
++            "shell_pid": {
++              "format": "uint32",
++              "minimum": 0,
++              "type": "integer"
++            },
++            "terminal_id": {
++              "type": "string"
++            }
++          },
++          "required": [
++            "pane_id",
++            "terminal_id",
++            "shell_pid"
++          ],
++          "type": "object"
++        },
+         "PaneInputSetParams": {
+           "properties": {
+             "pane_id": {
+@@ -2797,6 +2844,48 @@
+           ],
+           "type": "object"
+         },
++        "PanePasteGuardedParams": {
++          "description": "An exact live terminal, independent of its name or current workspace.",
++          "properties": {
++            "foreground_process_group_id": {
++              "format": "uint32",
++              "minimum": 0,
++              "type": [
++                "integer",
++                "null"
++              ]
++            },
++            "pane_id": {
++              "type": "string"
++            },
++            "revision": {
++              "format": "uint64",
++              "minimum": 0,
++              "type": [
++                "integer",
++                "null"
++              ]
++            },
++            "shell_pid": {
++              "format": "uint32",
++              "minimum": 0,
++              "type": "integer"
++            },
++            "terminal_id": {
++              "type": "string"
++            },
++            "text": {
++              "type": "string"
++            }
++          },
++          "required": [
++            "pane_id",
++            "terminal_id",
++            "shell_pid",
++            "text"
++          ],
++          "type": "object"
++        },
+         "PaneProcessInfoParams": {
+           "properties": {
+             "pane_id": {
+@@ -3179,6 +3268,51 @@
+           ],
+           "type": "object"
+         },
++        "PaneSendKeysGuardedParams": {
++          "description": "An exact live terminal, independent of its name or current workspace.",
++          "properties": {
++            "foreground_process_group_id": {
++              "format": "uint32",
++              "minimum": 0,
++              "type": [
++                "integer",
++                "null"
++              ]
++            },
++            "keys": {
++              "items": {
++                "type": "string"
++              },
++              "type": "array"
++            },
++            "pane_id": {
++              "type": "string"
++            },
++            "revision": {
++              "format": "uint64",
++              "minimum": 0,
++              "type": [
++                "integer",
++                "null"
++              ]
++            },
++            "shell_pid": {
++              "format": "uint32",
++              "minimum": 0,
++              "type": "integer"
++            },
++            "terminal_id": {
++              "type": "string"
++            }
++          },
++          "required": [
++            "pane_id",
++            "terminal_id",
++            "shell_pid",
++            "keys"
++          ],
++          "type": "object"
++        },
+         "PaneSendKeysParams": {
+           "properties": {
+             "keys": {
+@@ -4713,6 +4847,22 @@
+           ],
+           "type": "object"
+         },
++        {
++          "properties": {
++            "method": {
++              "const": "server.terminal_capabilities",
++              "type": "string"
++            },
++            "params": {
++              "$ref": "#/schemas/request/$defs/EmptyParams"
++            }
++          },
++          "required": [
++            "method",
++            "params"
++          ],
++          "type": "object"
++        },
+         {
+           "properties": {
+             "method": {
+@@ -5929,6 +6079,86 @@
+           ],
+           "type": "object"
+         },
++        {
++          "properties": {
++            "method": {
++              "const": "pane.editor_snapshot",
++              "type": "string"
++            },
++            "params": {
++              "$ref": "#/schemas/request/$defs/PaneEditorSnapshotParams"
++            }
++          },
++          "required": [
++            "method",
++            "params"
++          ],
++          "type": "object"
++        },
++        {
++          "properties": {
++            "method": {
++              "const": "pane.paste_guarded",
++              "type": "string"
++            },
++            "params": {
++              "$ref": "#/schemas/request/$defs/PanePasteGuardedParams"
++            }
++          },
++          "required": [
++            "method",
++            "params"
++          ],
++          "type": "object"
++        },
++        {
++          "properties": {
++            "method": {
++              "const": "pane.send_keys_guarded",
++              "type": "string"
++            },
++            "params": {
++              "$ref": "#/schemas/request/$defs/PaneSendKeysGuardedParams"
++            }
++          },
++          "required": [
++            "method",
++            "params"
++          ],
++          "type": "object"
++        },
++        {
++          "properties": {
++            "method": {
++              "const": "pane.attachment_status",
++              "type": "string"
++            },
++            "params": {
++              "$ref": "#/schemas/request/$defs/PaneGuardTarget"
++            }
++          },
++          "required": [
++            "method",
++            "params"
++          ],
++          "type": "object"
++        },
++        {
++          "properties": {
++            "method": {
++              "const": "pane.close_when_detached",
++              "type": "string"
++            },
++            "params": {
++              "$ref": "#/schemas/request/$defs/PaneGuardTarget"
++            }
++          },
++          "required": [
++            "method",
++            "params"
++          ],
++          "type": "object"
++        },
+         {
+           "properties": {
+             "method": {
+@@ -7824,6 +8054,111 @@
+           ],
+           "type": "object"
+         },
++        "PaneEditorSnapshot": {
++          "properties": {
++            "alternate_screen": {
++              "type": "boolean"
++            },
++            "ansi": {
++              "type": "string"
++            },
++            "bracketed_paste": {
++              "type": "boolean"
++            },
++            "copy_mode": {
++              "type": "boolean"
++            },
++            "cursor_shape": {
++              "format": "uint8",
++              "maximum": 255,
++              "minimum": 0,
++              "type": [
++                "integer",
++                "null"
++              ]
++            },
++            "cursor_visible": {
++              "type": "boolean"
++            },
++            "cursor_x": {
++              "format": "uint16",
++              "maximum": 65535,
++              "minimum": 0,
++              "type": [
++                "integer",
++                "null"
++              ]
++            },
++            "cursor_y": {
++              "format": "uint16",
++              "maximum": 65535,
++              "minimum": 0,
++              "type": [
++                "integer",
++                "null"
++              ]
++            },
++            "foreground_command": {
++              "type": [
++                "string",
++                "null"
++              ]
++            },
++            "foreground_process_group_id": {
++              "format": "uint32",
++              "minimum": 0,
++              "type": [
++                "integer",
++                "null"
++              ]
++            },
++            "lines": {
++              "items": {
++                "type": "string"
++              },
++              "type": "array"
++            },
++            "pane_id": {
++              "type": "string"
++            },
++            "revision": {
++              "format": "uint64",
++              "minimum": 0,
++              "type": "integer"
++            },
++            "shell_pid": {
++              "format": "uint32",
++              "minimum": 0,
++              "type": "integer"
++            },
++            "terminal_id": {
++              "type": "string"
++            },
++            "unwrapped_ansi": {
++              "type": [
++                "string",
++                "null"
++              ]
++            },
++            "wheel_routing": {
++              "$ref": "#/schemas/success_response/$defs/PaneWheelRouting"
++            }
++          },
++          "required": [
++            "pane_id",
++            "terminal_id",
++            "shell_pid",
++            "cursor_visible",
++            "bracketed_paste",
++            "copy_mode",
++            "alternate_screen",
++            "wheel_routing",
++            "revision",
++            "lines",
++            "ansi"
++          ],
++          "type": "object"
++        },
+         "PaneFocusDirectionReason": {
+           "enum": [
+             "no_neighbor"
+@@ -8530,6 +8865,14 @@
+           ],
+           "type": "object"
+         },
++        "PaneWheelRouting": {
++          "enum": [
++            "mouse",
++            "alternate",
++            "host"
++          ],
++          "type": "string"
++        },
+         "PaneZoomReason": {
+           "enum": [
+             "single_pane",
+@@ -9798,6 +10141,66 @@
+               ],
+               "type": "object"
+             },
++            {
++              "properties": {
++                "attachment_status": {
++                  "type": "boolean"
++                },
++                "close_when_detached": {
++                  "type": "boolean"
++                },
++                "editor_snapshot": {
++                  "type": "boolean"
++                },
++                "guarded_input": {
++                  "type": "boolean"
++                },
++                "type": {
++                  "const": "terminal_capabilities",
++                  "type": "string"
++                }
++              },
++              "required": [
++                "type",
++                "editor_snapshot",
++                "guarded_input",
++                "attachment_status",
++                "close_when_detached"
++              ],
++              "type": "object"
++            },
++            {
++              "properties": {
++                "editor": {
++                  "$ref": "#/schemas/success_response/$defs/PaneEditorSnapshot"
++                },
++                "type": {
++                  "const": "pane_editor_snapshot",
++                  "type": "string"
++                }
++              },
++              "required": [
++                "type",
++                "editor"
++              ],
++              "type": "object"
++            },
++            {
++              "properties": {
++                "attached": {
++                  "type": "boolean"
++                },
++                "type": {
++                  "const": "pane_attachment_status",
++                  "type": "string"
++                }
++              },
++              "required": [
++                "type",
++                "attached"
++              ],
++              "type": "object"
++            },
+             {
+               "properties": {
+                 "pane_id": {
+@@ -10506,6 +10909,19 @@
+               },
+               "type": "array"
+             },
++            "terminal_attachments": {
++              "additionalProperties": {
++                "type": [
++                  "boolean",
++                  "null"
++                ]
++              },
++              "description": "Headless-server attachment observation. Null means the server cannot decide.",
++              "type": [
++                "object",
++                "null"
++              ]
++            },
+             "version": {
+               "type": "string"
+             },
+diff --git a/src/api/mod.rs b/src/api/mod.rs
+index 86f90da..d159fc2 100644
+--- a/src/api/mod.rs
++++ b/src/api/mod.rs
+@@ -70,6 +70,7 @@ pub(crate) fn request_changes_ui(request: &Request) -> bool {
+             | Method::PaneClearAgentAuthority(_)
+             | Method::PaneReleaseAgent(_)
+             | Method::PaneClose(_)
++            | Method::PaneCloseWhenDetached(_)
+             | Method::PopupClose(_)
+             | Method::PluginUnlink(_)
+             | Method::PluginDisable(_)
+diff --git a/src/api/schema.rs b/src/api/schema.rs
+index 439ed33..2d5d61c 100644
+--- a/src/api/schema.rs
++++ b/src/api/schema.rs
+@@ -49,6 +49,8 @@ pub enum Method {
+     Ping(PingParams),
+     #[serde(rename = "server.stop")]
+     ServerStop(EmptyParams),
++    #[serde(rename = "server.terminal_capabilities")]
++    ServerTerminalCapabilities(EmptyParams),
+     #[serde(rename = "server.live_handoff")]
+     ServerLiveHandoff(ServerLiveHandoffParams),
+     #[serde(rename = "server.reload_config")]
+@@ -201,6 +203,16 @@ pub enum Method {
+     PaneSendInput(PaneSendInputParams),
+     #[serde(rename = "pane.read")]
+     PaneRead(PaneReadParams),
++    #[serde(rename = "pane.editor_snapshot")]
++    PaneEditorSnapshot(PaneEditorSnapshotParams),
++    #[serde(rename = "pane.paste_guarded")]
++    PanePasteGuarded(PanePasteGuardedParams),
++    #[serde(rename = "pane.send_keys_guarded")]
++    PaneSendKeysGuarded(PaneSendKeysGuardedParams),
++    #[serde(rename = "pane.attachment_status")]
++    PaneAttachmentStatus(PaneGuardTarget),
++    #[serde(rename = "pane.close_when_detached")]
++    PaneCloseWhenDetached(PaneGuardTarget),
+     #[serde(rename = "pane.report_agent")]
+     PaneReportAgent(PaneReportAgentParams),
+     #[serde(rename = "pane.report_agent_session")]
+diff --git a/src/api/schema/panes.rs b/src/api/schema/panes.rs
+index 9dbe022..237ffe7 100644
+--- a/src/api/schema/panes.rs
++++ b/src/api/schema/panes.rs
+@@ -358,6 +358,76 @@ pub struct PaneReadParams {
+     pub(crate) intent: super::common::ReadIntent,
+ }
+ 
++/// An exact live terminal, independent of its name or current workspace.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++pub struct PaneGuardTarget {
++    pub pane_id: String,
++    pub terminal_id: String,
++    pub shell_pid: u32,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++pub struct PaneEditorSnapshotParams {
++    #[serde(flatten)]
++    pub target: PaneGuardTarget,
++    #[serde(default, skip_serializing_if = "super::is_false")]
++    pub unwrap: bool,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++pub struct PaneInputGuard {
++    #[serde(flatten)]
++    pub target: PaneGuardTarget,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub foreground_process_group_id: Option<u32>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub revision: Option<u64>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++pub struct PanePasteGuardedParams {
++    #[serde(flatten)]
++    pub guard: PaneInputGuard,
++    pub text: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++pub struct PaneSendKeysGuardedParams {
++    #[serde(flatten)]
++    pub guard: PaneInputGuard,
++    pub keys: Vec<String>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++#[serde(rename_all = "snake_case")]
++pub enum PaneWheelRouting {
++    Mouse,
++    Alternate,
++    Host,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++pub struct PaneEditorSnapshot {
++    pub pane_id: String,
++    pub terminal_id: String,
++    pub shell_pid: u32,
++    pub foreground_process_group_id: Option<u32>,
++    pub foreground_command: Option<String>,
++    pub cursor_x: Option<u16>,
++    pub cursor_y: Option<u16>,
++    pub cursor_visible: bool,
++    pub cursor_shape: Option<u8>,
++    pub bracketed_paste: bool,
++    pub copy_mode: bool,
++    pub alternate_screen: bool,
++    pub wheel_routing: PaneWheelRouting,
++    pub revision: u64,
++    pub lines: Vec<String>,
++    pub ansi: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub unwrapped_ansi: Option<String>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+ pub struct PaneReportAgentParams {
+     pub pane_id: String,
+diff --git a/src/api/schema/response.rs b/src/api/schema/response.rs
+index e92e495..a4f7174 100644
+--- a/src/api/schema/response.rs
++++ b/src/api/schema/response.rs
+@@ -7,9 +7,9 @@ use super::integrations::{
+     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
+ };
+ use super::panes::{
+-    LayoutDescription, PaneEdgesResult, PaneFocusDirectionResult, PaneInfo, PaneLayoutSnapshot,
+-    PaneMoveResult, PaneNeighborResult, PaneProcessInfo, PaneReadResult, PaneResizeResult,
+-    PaneSwapResult, PaneTextPoint, PaneTextRange, PaneZoomResult,
++    LayoutDescription, PaneEdgesResult, PaneEditorSnapshot, PaneFocusDirectionResult, PaneInfo,
++    PaneLayoutSnapshot, PaneMoveResult, PaneNeighborResult, PaneProcessInfo, PaneReadResult,
++    PaneResizeResult, PaneSwapResult, PaneTextPoint, PaneTextRange, PaneZoomResult,
+ };
+ use super::plugins::{
+     InstalledPluginInfo, PluginActionInfo, PluginCommandLogInfo, PluginInvocationContext,
+@@ -162,6 +162,18 @@ pub enum ResponseResult {
+     PaneRead {
+         read: PaneReadResult,
+     },
++    TerminalCapabilities {
++        editor_snapshot: bool,
++        guarded_input: bool,
++        attachment_status: bool,
++        close_when_detached: bool,
++    },
++    PaneEditorSnapshot {
++        editor: PaneEditorSnapshot,
++    },
++    PaneAttachmentStatus {
++        attached: bool,
++    },
+     PaneSelection {
+         pane_id: String,
+         text: String,
+diff --git a/src/api/schema/session.rs b/src/api/schema/session.rs
+index 63fd8e0..3c24e4a 100644
+--- a/src/api/schema/session.rs
++++ b/src/api/schema/session.rs
+@@ -1,3 +1,5 @@
++use std::collections::BTreeMap;
++
+ use serde::{Deserialize, Serialize};
+ 
+ use super::agents::AgentInfo;
+@@ -20,4 +22,7 @@ pub struct SessionSnapshot {
+     pub panes: Vec<PaneInfo>,
+     pub layouts: Vec<PaneLayoutSnapshot>,
+     pub agents: Vec<AgentInfo>,
++    /// Headless-server attachment observation. Null means the server cannot decide.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub terminal_attachments: Option<BTreeMap<String, Option<bool>>>,
+ }
+diff --git a/src/api/schema/tests.rs b/src/api/schema/tests.rs
+index 3b43133..1402454 100644
+--- a/src/api/schema/tests.rs
++++ b/src/api/schema/tests.rs
+@@ -761,6 +761,7 @@ fn session_snapshot_request_and_response_round_trip() {
+                 panes: Vec::new(),
+                 layouts: Vec::new(),
+                 agents: Vec::new(),
++                terminal_attachments: None,
+             }),
+         },
+     };
+diff --git a/src/api/server.rs b/src/api/server.rs
+index 0a4cfa6..922a4a0 100644
+--- a/src/api/server.rs
++++ b/src/api/server.rs
+@@ -681,6 +681,12 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
+         Method::PaneSendKeys(_) => "pane.send_keys",
+         Method::PaneSendInput(_) => "pane.send_input",
+         Method::PaneRead(_) => "pane.read",
++        Method::ServerTerminalCapabilities(_) => "server.terminal_capabilities",
++        Method::PaneEditorSnapshot(_) => "pane.editor_snapshot",
++        Method::PanePasteGuarded(_) => "pane.paste_guarded",
++        Method::PaneSendKeysGuarded(_) => "pane.send_keys_guarded",
++        Method::PaneAttachmentStatus(_) => "pane.attachment_status",
++        Method::PaneCloseWhenDetached(_) => "pane.close_when_detached",
+         Method::PaneReportAgent(_) => "pane.report_agent",
+         Method::PaneReportAgentSession(_) => "pane.report_agent_session",
+         Method::PaneReportMetadata(_) => "pane.report_metadata",
+diff --git a/src/app/api.rs b/src/app/api.rs
+index dd87c50..d9f7947 100644
+--- a/src/app/api.rs
++++ b/src/app/api.rs
+@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
+ mod agent_view;
+ mod agents;
+ mod env;
++mod guarded_terminal;
+ mod integrations;
+ mod layouts;
+ mod panes;
+@@ -1186,6 +1187,41 @@ impl App {
+             }
+             Method::PaneRename(params) => return self.handle_pane_rename(request.id, params),
+             Method::PaneRead(params) => return self.handle_pane_read(request.id, params),
++            Method::ServerTerminalCapabilities(_) => {
++                return responses::encode_success(
++                    request.id,
++                    ResponseResult::TerminalCapabilities {
++                        editor_snapshot: true,
++                        guarded_input: true,
++                        attachment_status: false,
++                        close_when_detached: false,
++                    },
++                );
++            }
++            Method::PaneEditorSnapshot(target) => {
++                return self.handle_pane_editor_snapshot(request.id, target);
++            }
++            Method::PanePasteGuarded(params) => {
++                return self.handle_guarded_pane_input(
++                    request.id,
++                    params.guard,
++                    guarded_terminal::GuardedInput::Paste(params.text),
++                );
++            }
++            Method::PaneSendKeysGuarded(params) => {
++                return self.handle_guarded_pane_input(
++                    request.id,
++                    params.guard,
++                    guarded_terminal::GuardedInput::Keys(params.keys),
++                );
++            }
++            Method::PaneAttachmentStatus(_) | Method::PaneCloseWhenDetached(_) => {
++                return responses::encode_error(
++                    request.id,
++                    "pane_attachment_unknown",
++                    "attachment observation requires a headless server",
++                );
++            }
+             Method::PaneReportAgent(params) => {
+                 return self.handle_pane_report_agent(request.id, params);
+             }
+diff --git a/src/app/api/session.rs b/src/app/api/session.rs
+index acd6517..a06a6cb 100644
+--- a/src/app/api/session.rs
++++ b/src/app/api/session.rs
+@@ -72,6 +72,7 @@ impl App {
+             panes,
+             layouts,
+             agents: self.collect_agent_infos(),
++            terminal_attachments: None,
+         }
+     }
+ }
+diff --git a/src/pane.rs b/src/pane.rs
+index f80baeb..a7bb0c7 100644
+--- a/src/pane.rs
++++ b/src/pane.rs
+@@ -48,8 +48,9 @@ pub(crate) use self::terminal::test_encode_key_for_app;
+ pub use self::terminal::InputState;
+ use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
+ pub(crate) use self::terminal::{
+-    TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome, TerminalReadSnapshot,
+-    TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint, TerminalWordMotion,
++    TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome, TerminalEditorScreen,
++    TerminalReadSnapshot, TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint,
++    TerminalWordMotion,
+ };
+ pub use self::{
+     state::PaneState,
+@@ -3337,6 +3338,24 @@ impl PaneRuntime {
+         self.content_seq.load(Ordering::Acquire)
+     }
+ 
++    /// Pair editor inspection or input queue admission with the same screen revision.
++    pub(crate) fn with_editor_revision<T>(
++        &self,
++        expected: Option<u64>,
++        action: impl FnOnce(u64) -> T,
++    ) -> Option<T> {
++        let _content_guard = self.content_write_lock.lock().ok()?;
++        let revision = self.content_seq();
++        if !revision.is_multiple_of(2) || expected.is_some_and(|expected| expected != revision) {
++            return None;
++        }
++        Some(action(revision))
++    }
++
++    pub(crate) fn editor_screen(&self, unwrap: bool) -> Option<TerminalEditorScreen> {
++        self.terminal.editor_screen(unwrap)
++    }
++
+     /// Resize if the dimensions actually changed.
+     pub fn resize(&self, rows: u16, cols: u16, cell_width_px: u32, cell_height_px: u32) {
+         let rows = rows.max(MIN_PANE_ROWS);
+diff --git a/src/pane/terminal.rs b/src/pane/terminal.rs
+index d4b7ef5..b79a993 100644
+--- a/src/pane/terminal.rs
++++ b/src/pane/terminal.rs
+@@ -178,6 +178,37 @@ pub(crate) struct TerminalReadSnapshot {
+     pub truncated: bool,
+ }
+ 
++pub(crate) struct TerminalEditorScreen {
++    pub lines: Vec<String>,
++    pub ansi: String,
++    pub unwrapped_ansi: Option<String>,
++    pub cursor: Option<TerminalCursorState>,
++    pub bracketed_paste: bool,
++    pub scrolled: bool,
++    pub alternate_screen: bool,
++    pub wheel_routing: crate::pane::WheelRouting,
++}
++
++fn wheel_routing_for_terminal(
++    terminal: &crate::ghostty::Terminal,
++    alternate_screen: bool,
++) -> Option<crate::pane::WheelRouting> {
++    let mouse_alternate_scroll = terminal
++        .mode_get(crate::ghostty::MODE_MOUSE_ALTERNATE_SCROLL)
++        .ok()?;
++    let mouse_reporting = terminal.mode_get(MODE_MOUSE_ANY_MOTION).ok()?
++        || terminal.mode_get(MODE_MOUSE_BUTTON_MOTION).ok()?
++        || terminal.mode_get(MODE_MOUSE_PRESS_RELEASE).ok()?
++        || terminal.mode_get(MODE_MOUSE_X10).ok()?;
++    Some(if mouse_reporting {
++        crate::pane::WheelRouting::MouseReport
++    } else if alternate_screen && mouse_alternate_scroll {
++        crate::pane::WheelRouting::AlternateScroll
++    } else {
++        crate::pane::WheelRouting::HostScroll
++    })
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum TerminalCompressionStep {
+     Busy,
+@@ -499,6 +530,10 @@ impl PaneTerminal {
+         self.ghostty.visible_ansi()
+     }
+ 
++    pub(crate) fn editor_screen(&self, unwrap: bool) -> Option<TerminalEditorScreen> {
++        self.ghostty.editor_screen(unwrap)
++    }
++
+     pub fn detection_text(&self) -> String {
+         self.ghostty.detection_text()
+     }
+@@ -1982,21 +2017,7 @@ impl GhosttyPaneTerminal {
+         };
+         let alternate_screen =
+             core.terminal.active_screen().ok()? == crate::ghostty::ActiveScreen::Alternate;
+-        let mouse_alternate_scroll = core
+-            .terminal
+-            .mode_get(crate::ghostty::MODE_MOUSE_ALTERNATE_SCROLL)
+-            .ok()?;
+-        let mouse_reporting = core.terminal.mode_get(MODE_MOUSE_ANY_MOTION).ok()?
+-            || core.terminal.mode_get(MODE_MOUSE_BUTTON_MOTION).ok()?
+-            || core.terminal.mode_get(MODE_MOUSE_PRESS_RELEASE).ok()?
+-            || core.terminal.mode_get(MODE_MOUSE_X10).ok()?;
+-        Some(if mouse_reporting {
+-            crate::pane::WheelRouting::MouseReport
+-        } else if alternate_screen && mouse_alternate_scroll {
+-            crate::pane::WheelRouting::AlternateScroll
+-        } else {
+-            crate::pane::WheelRouting::HostScroll
+-        })
++        wheel_routing_for_terminal(&core.terminal, alternate_screen)
+     }
+ 
+     pub fn cursor_state(&self) -> Option<TerminalCursorState> {
+@@ -2174,6 +2195,47 @@ impl GhosttyPaneTerminal {
+             .unwrap_or_default()
+     }
+ 
++    fn editor_screen(&self, unwrap: bool) -> Option<TerminalEditorScreen> {
++        let mut core = self.core.lock().ok()?;
++        let scrollbar = core.terminal.scrollbar().ok()?;
++        let height = usize::from(core.terminal.rows().ok()?);
++        let alternate_screen =
++            core.terminal.active_screen().ok()? == crate::ghostty::ActiveScreen::Alternate;
++        let current = current_cursor_state(&mut core);
++        let cursor = effective_cursor_state(&mut core, current);
++        // Editor coordinates refer to physical rows. The ordinary capture
++        // helpers omit trailing blank rows for readable CLI output.
++        let mut lines: Vec<String> = ghostty_visible_text(&mut core)
++            .ok()?
++            .lines()
++            .map(str::to_owned)
++            .collect();
++        lines.resize_with(height, String::new);
++        let mut ansi = ghostty_visible_ansi(&core).ok()?;
++        let unwrapped_ansi = if unwrap {
++            Some(ghostty_ansi_viewport(&core, true).ok()?)
++        } else {
++            None
++        };
++        let ansi_height = ansi.bytes().filter(|byte| *byte == b'\n').count() + 1;
++        for _ in ansi_height..height {
++            ansi.push_str("\r\n");
++        }
++        Some(TerminalEditorScreen {
++            lines,
++            ansi,
++            unwrapped_ansi,
++            cursor,
++            bracketed_paste: core
++                .terminal
++                .mode_get(crate::ghostty::MODE_BRACKETED_PASTE)
++                .ok()?,
++            scrolled: scrollbar.offset.saturating_add(scrollbar.len) < scrollbar.total,
++            alternate_screen,
++            wheel_routing: wheel_routing_for_terminal(&core.terminal, alternate_screen)?,
++        })
++    }
++
+     pub fn detection_text(&self) -> String {
+         self.detection_text_for_cache().0
+     }
+@@ -2830,15 +2892,23 @@ fn ghostty_visible_text(core: &mut GhosttyPaneCore) -> Result<String, crate::gho
+ }
+ 
+ fn ghostty_visible_ansi(core: &GhosttyPaneCore) -> Result<String, crate::ghostty::Error> {
++    ghostty_ansi_viewport(core, false)
++}
++
++fn ghostty_ansi_viewport(
++    core: &GhosttyPaneCore,
++    unwrap: bool,
++) -> Result<String, crate::ghostty::Error> {
+     let rows = core.terminal.rows()?;
+     let cols = core.terminal.cols()?;
+     if rows == 0 || cols == 0 {
+         return Ok(String::new());
+     }
+-    core.terminal.read_ansi_viewport(
++    core.terminal.read_ansi_viewport_with_unwrap(
+         (0, 0),
+         (cols.saturating_sub(1), u32::from(rows.saturating_sub(1))),
+         false,
++        unwrap,
+     )
+ }
+ 
+diff --git a/src/server/headless.rs b/src/server/headless.rs
+index cb2c619..48d25cc 100644
+--- a/src/server/headless.rs
++++ b/src/server/headless.rs
+@@ -36,6 +36,7 @@ use base64::Engine;
+ use bytes::Bytes;
+ 
+ use crate::api;
++use crate::api::schema::{PaneGuardTarget, ResponseResult};
+ use crate::app;
+ use crate::config;
+ use crate::events::AppEvent;
+@@ -63,6 +64,7 @@ use crate::server::keybindings::{app_keybindings, apply_keybindings};
+ use crate::server::notifications::{
+     should_forward_toast_to_clients, toast_message_from_state_change, toast_notify_kind,
+ };
++
+ use crate::server::pane_input::{
+     apply_client_pane_input_events, apply_client_popup_input_events,
+     apply_client_terminal_input_events, apply_terminal_attach_input, apply_terminal_attach_scroll,
+@@ -74,6 +76,23 @@ use crate::server::socket_paths::{
+ };
+ use crate::server::terminal_attach::paste_payload_for_runtime;
+ 
++#[derive(Default)]
++struct TerminalAttachments<'a> {
++    terminals: HashSet<&'a str>,
++    tabs: HashSet<&'a str>,
++    unknown: bool,
++}
++
++impl TerminalAttachments<'_> {
++    fn status(&self, terminal: &str, tab: &str) -> Option<bool> {
++        if self.terminals.contains(terminal) || self.tabs.contains(tab) {
++            Some(true)
++        } else {
++            (!self.unknown).then_some(false)
++        }
++    }
++}
++
+ mod bootstrap;
+ mod client_views;
+ mod endpoint_requests;
+@@ -2849,6 +2868,124 @@ impl HeadlessServer {
+         }
+     }
+ 
++    fn terminal_attachments(&self) -> TerminalAttachments<'_> {
++        let mut states = TerminalAttachments {
++            terminals: self
++                .terminal_attach_owners
++                .keys()
++                .map(String::as_str)
++                .collect(),
++            ..TerminalAttachments::default()
++        };
++        for client in self.clients.values() {
++            match &client.mode {
++                ClientConnectionMode::TerminalAttach { terminal_id }
++                | ClientConnectionMode::TerminalObserve { terminal_id } => {
++                    states.terminals.insert(terminal_id);
++                }
++                ClientConnectionMode::ClientShell => {
++                    let focused_tab = client
++                        .shell_location
++                        .as_ref()
++                        .and_then(|location| location.focused_tab_id());
++                    if let Some(focused) = focused_tab {
++                        states.tabs.insert(focused);
++                    } else {
++                        states.unknown = true;
++                    }
++                }
++                ClientConnectionMode::TerminalPending => states.unknown = true,
++            }
++        }
++        states
++    }
++
++    fn pane_attachment_status(&self, target: &PaneGuardTarget) -> Result<bool, &'static str> {
++        let tab = self
++            .app
++            .guarded_terminal_tab(target)
++            .ok_or("pane_target_changed")?;
++        self.terminal_attachments()
++            .status(&target.terminal_id, &tab)
++            .ok_or("pane_attachment_unknown")
++    }
++
++    fn guarded_terminal_api(&mut self, request: &api::schema::Request) -> Option<String> {
++        use api::schema::Method;
++
++        let id = request.id.clone();
++        let result = match &request.method {
++            Method::ServerTerminalCapabilities(_) => Ok(ResponseResult::TerminalCapabilities {
++                editor_snapshot: true,
++                guarded_input: true,
++                attachment_status: true,
++                close_when_detached: true,
++            }),
++            Method::SessionSnapshot(_) => {
++                let mut snapshot = self.app.session_snapshot();
++                let attachments = self.terminal_attachments();
++                snapshot.terminal_attachments = Some(
++                    snapshot
++                        .panes
++                        .iter()
++                        .map(|pane| {
++                            (
++                                pane.terminal_id.clone(),
++                                attachments.status(&pane.terminal_id, &pane.tab_id),
++                            )
++                        })
++                        .collect(),
++                );
++                Ok(ResponseResult::SessionSnapshot {
++                    snapshot: Box::new(snapshot),
++                })
++            }
++            Method::PaneAttachmentStatus(target) => self
++                .pane_attachment_status(target)
++                .map(|attached| ResponseResult::PaneAttachmentStatus { attached }),
++            Method::PaneCloseWhenDetached(target) => match self.pane_attachment_status(target) {
++                Ok(false) => return Some(self.app.close_guarded_terminal(id, target)),
++                Ok(true) => Err("pane_attached"),
++                Err(code) => Err(code),
++            },
++            Method::PaneEditorSnapshot(api::schema::PaneEditorSnapshotParams {
++                target, ..
++            })
++            | Method::PanePasteGuarded(api::schema::PanePasteGuardedParams {
++                guard: api::schema::PaneInputGuard { target, .. },
++                ..
++            })
++            | Method::PaneSendKeysGuarded(api::schema::PaneSendKeysGuardedParams {
++                guard: api::schema::PaneInputGuard { target, .. },
++                ..
++            }) if self
++                .pending_alt_screen_reads
++                .iter()
++                .any(|read| read.terminal_id.as_str() == target.terminal_id) =>
++            {
++                Err("pane_editor_unavailable")
++            }
++            _ => return None,
++        };
++        let response = match result {
++            Ok(result) => serde_json::to_string(&api::schema::SuccessResponse { id, result }),
++            Err(code) => serde_json::to_string(&api::schema::ErrorResponse {
++                id,
++                error: api::schema::ErrorBody {
++                    code: code.into(),
++                    message: match code {
++                        "pane_attached" => "terminal has a viewing or controlling client",
++                        "pane_target_changed" => "terminal identity changed",
++                        "pane_attachment_unknown" => "terminal attachment is not observable",
++                        _ => "terminal editor is not observable",
++                    }
++                    .into(),
++                },
++            }),
++        };
++        Some(response.unwrap_or_else(|_| "{}".into()))
++    }
++
+     fn process_deferred_alt_screen_reads(&mut self) -> bool {
+         let deferred = std::mem::take(&mut self.deferred_alt_screen_reads);
+         let mut changed = false;
+@@ -2928,6 +3065,16 @@ impl HeadlessServer {
+         };
+ 
+         let metadata_expired = self.app.expire_due_metadata(Instant::now());
++        if matches!(
++            &msg.request.method,
++            api::schema::Method::ServerTerminalCapabilities(_)
++                | api::schema::Method::PaneAttachmentStatus(_)
++        ) {
++            if let Some(response) = self.guarded_terminal_api(&msg.request) {
++                let _ = msg.respond_to.send(response);
++                return metadata_expired;
++            }
++        }
+         if let api::schema::Method::ServerLiveHandoff(params) = &msg.request.method {
+             let handoff_result = self.perform_live_handoff(params.clone());
+             let handoff_succeeded = handoff_result.is_ok();
+@@ -3064,7 +3211,9 @@ impl HeadlessServer {
+             self.app.state.view.terminal_area =
+                 Rect::new(0, 0, self.effective_size.0, self.effective_size.1);
+         }
+-        let mut response = if matches!(
++        let mut response = if let Some(response) = self.guarded_terminal_api(&msg.request) {
++            response
++        } else if matches!(
+             &msg.request.method,
+             api::schema::Method::ServerReloadConfig(_)
+         ) {
+diff --git a/src/terminal/runtime.rs b/src/terminal/runtime.rs
+index 23b61da..547e5ae 100644
+--- a/src/terminal/runtime.rs
++++ b/src/terminal/runtime.rs
+@@ -368,6 +368,18 @@ impl TerminalRuntime {
+         self.0.visible_ansi()
+     }
+ 
++    pub(crate) fn with_editor_revision<T>(
++        &self,
++        expected: Option<u64>,
++        action: impl FnOnce(u64) -> T,
++    ) -> Option<T> {
++        self.0.with_editor_revision(expected, action)
++    }
++
++    pub(crate) fn editor_screen(&self, unwrap: bool) -> Option<crate::pane::TerminalEditorScreen> {
++        self.0.editor_screen(unwrap)
++    }
++
+     pub fn detection_text(&self) -> String {
+         self.0.detection_text()
+     }
+diff --git a/tests/api_ping.rs b/tests/api_ping.rs
+index 4aab928..8524b92 100644
+--- a/tests/api_ping.rs
++++ b/tests/api_ping.rs
+@@ -312,6 +312,205 @@ fn ping_over_socket_returns_version() {
+     cleanup_spawned_herdr(child, base);
+ }
+ 
++#[test]
++fn guarded_terminal_api_preserves_editor_and_attachment_boundaries() {
++    use serde_json::{json, Value};
++
++    let _lock = test_lock();
++    let base = unique_test_dir();
++    let config_home = base.join("config");
++    let runtime_dir = base.join("runtime");
++    let socket_path = runtime_dir.join("herdr.sock");
++    let client_socket_path = runtime_dir.join("herdr-client.sock");
++    let wire = base.join("received");
++    let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
++    wait_for_socket(&socket_path, Duration::from_secs(5));
++    let request = |method, params| {
++        send_request(
++            &socket_path,
++            &json!({"id": "test", "method": method, "params": params}).to_string(),
++        )
++    };
++    let wait_for = |method, params: Value, check: &dyn Fn(&Value) -> bool| {
++        let mut response = Value::Null;
++        assert!(
++            support::wait_until(Duration::from_secs(5), Duration::from_millis(20), || {
++                response = request(method, params.clone());
++                check(&response)
++            }),
++            "{response}"
++        );
++        response
++    };
++    let caps = request("server.terminal_capabilities", json!({}));
++    assert_eq!(
++        caps["result"],
++        json!({
++            "type": "terminal_capabilities", "editor_snapshot": true, "guarded_input": true,
++            "attachment_status": true, "close_when_detached": true,
++        })
++    );
++    let created = request("workspace.create", json!({"cwd": base, "focus": true}));
++    let wrapped = "長い日本語の選択肢".repeat(18);
++    let script = concat!(
++        "stty raw -echo; ",
++        "printf '\\033[?1049h\\033[?1007h\\033[?2004h\\033[2;3H\\033[31mfixture\\033[0m\\033[3;4H'; ",
++        "dd bs=1 count=23 of=\"$1\" 2>/dev/null; ",
++        "printf '\\033[?2004l\\033[?1000h\\033[4;1Hnew state'; ",
++        "dd bs=1 count=1 2>/dev/null >>\"$1\"; ",
++        "printf '\\033[?1000l\\033[?1049l'; ",
++        "printf '%s\\r\\nseparate logical line' \"$2\"; ",
++        "exec /bin/sleep 30",
++    );
++    let applied = request(
++        "layout.apply",
++        json!({
++            "tab_id": created["result"]["tab"]["tab_id"], "focus": true,
++            "root": {"type": "pane", "cwd": base,
++                     "command": ["/bin/sh", "-c", script, "probe", wire, wrapped]},
++        }),
++    );
++    let pane_id = &applied["result"]["layout"]["root"]["pane_id"];
++    let pane = request("pane.get", json!({"pane_id": pane_id}));
++    let info = wait_for(
++        "pane.process_info",
++        json!({"pane_id": pane_id}),
++        &|response| response["result"]["process_info"]["shell_pid"].is_u64(),
++    );
++    let guard = json!({
++        "pane_id": pane_id, "terminal_id": pane["result"]["pane"]["terminal_id"],
++        "shell_pid": info["result"]["process_info"]["shell_pid"],
++    });
++    let ready = wait_for("pane.editor_snapshot", guard.clone(), &|response| {
++        let editor = &response["result"]["editor"];
++        editor["bracketed_paste"] == true && editor["cursor_x"] == 3 && editor["cursor_y"] == 2
++    });
++    let editor = &ready["result"]["editor"];
++    assert!(editor.get("unwrapped_ansi").is_none());
++    assert_eq!(editor["wheel_routing"], "alternate");
++    assert_eq!(editor["alternate_screen"], true);
++    assert!(
++        editor["lines"].as_array().unwrap().len() > editor["cursor_y"].as_u64().unwrap() as usize
++    );
++    assert!(
++        editor["ansi"].as_str().unwrap().contains("fixture"),
++        "{editor}"
++    );
++    assert!(
++        editor["ansi"].as_str().unwrap().contains("\x1b["),
++        "{editor}"
++    );
++    let mut paste = guard.clone();
++    paste["foreground_process_group_id"] = editor["foreground_process_group_id"].clone();
++    paste["revision"] = editor["revision"].clone();
++    paste["text"] = json!("hello\nworld");
++    let mut wrong = paste.clone();
++    wrong["terminal_id"] = json!("term_replacement");
++    assert_eq!(
++        request("pane.paste_guarded", wrong)["error"]["code"],
++        "pane_target_changed"
++    );
++    assert!(fs::read(&wire).unwrap_or_default().is_empty());
++    assert_eq!(
++        request("pane.paste_guarded", paste.clone())["result"]["type"],
++        "ok"
++    );
++    let after = wait_for("pane.editor_snapshot", guard.clone(), &|response| {
++        let editor = &response["result"]["editor"];
++        editor["bracketed_paste"] == false && editor["wheel_routing"] == "mouse"
++    });
++    assert_eq!(after["result"]["editor"]["wheel_routing"], "mouse");
++    let expected = b"\x1b[200~hello\nworld\x1b[201~";
++    assert_eq!(fs::read(&wire).unwrap(), expected);
++    let mut keys = guard.clone();
++    keys["keys"] = json!(["enter"]);
++    keys["revision"] = editor["revision"].clone();
++    assert_eq!(
++        request("pane.send_keys_guarded", keys.clone())["error"]["code"],
++        "pane_target_changed"
++    );
++    paste["revision"] = after["result"]["editor"]["revision"].clone();
++    assert_eq!(
++        request("pane.paste_guarded", paste)["error"]["code"],
++        "pane_bracketed_paste_disabled"
++    );
++    assert_eq!(fs::read(&wire).unwrap(), expected);
++    keys["revision"] = after["result"]["editor"]["revision"].clone();
++    assert_eq!(
++        request("pane.send_keys_guarded", keys)["result"]["type"],
++        "ok"
++    );
++    assert!(support::wait_until(
++        Duration::from_secs(5),
++        Duration::from_millis(20),
++        || { fs::read(&wire).is_ok_and(|data| data == [expected.as_slice(), b"\r"].concat()) }
++    ));
++    wait_for("pane.editor_snapshot", guard.clone(), &|response| {
++        response["result"]["editor"]["wheel_routing"] == "host"
++    });
++    let mut unwrapped_params = guard.clone();
++    unwrapped_params["unwrap"] = json!(true);
++    let capture = wait_for("pane.editor_snapshot", unwrapped_params, &|response| {
++        response["result"]["editor"]["unwrapped_ansi"]
++            .as_str()
++            .is_some_and(|ansi| ansi.contains("separate logical line"))
++    });
++    let editor = &capture["result"]["editor"];
++    let logical = editor["unwrapped_ansi"]
++        .as_str()
++        .unwrap()
++        .replace("\r\n", "\n");
++    assert!(
++        logical.contains(&format!("{wrapped}\nseparate logical line")),
++        "{logical:?}"
++    );
++    assert!(!editor["ansi"].as_str().unwrap().contains(&wrapped));
++
++    assert_eq!(
++        request("pane.attachment_status", guard.clone())["result"]["attached"],
++        false
++    );
++    let terminal_id = guard["terminal_id"].as_str().unwrap();
++    assert_eq!(
++        request("session.snapshot", json!({}))["result"]["snapshot"]["terminal_attachments"]
++            [terminal_id],
++        false
++    );
++    let mut ui = UnixStream::connect(client_socket_path).unwrap();
++    support::client_shell_handshake(
++        &mut ui,
++        support::CURRENT_ENDPOINT_PROTOCOL_GENERATION,
++        80,
++        24,
++    )
++    .expect("connect actual Herdr shell client");
++    wait_for("pane.attachment_status", guard.clone(), &|response| {
++        response["result"]["attached"] == true
++    });
++    assert_eq!(
++        request("session.snapshot", json!({}))["result"]["snapshot"]["terminal_attachments"]
++            [terminal_id],
++        true
++    );
++    assert_eq!(
++        request("pane.close_when_detached", guard.clone())["error"]["code"],
++        "pane_attached"
++    );
++    drop(ui);
++    wait_for("pane.attachment_status", guard.clone(), &|response| {
++        response["result"]["attached"] == false
++    });
++    assert_eq!(
++        request("pane.close_when_detached", guard)["result"]["type"],
++        "ok"
++    );
++    assert_eq!(
++        request("pane.get", json!({"pane_id": pane_id}))["error"]["code"],
++        "pane_not_found"
++    );
++    cleanup_spawned_herdr(child, base);
++}
++
+ #[test]
+ fn spawned_server_ignores_inherited_pane_env() {
+     let _lock = test_lock();
+diff --git a/src/app/api/guarded_terminal.rs b/src/app/api/guarded_terminal.rs
+new file mode 100644
+index 0000000..bbf076e
+--- /dev/null
++++ b/src/app/api/guarded_terminal.rs
+@@ -0,0 +1,167 @@
++use bytes::Bytes;
++
++use super::responses::{encode_error, encode_success};
++use crate::api::schema::{
++    PaneEditorSnapshot, PaneEditorSnapshotParams, PaneGuardTarget, PaneInputGuard, PaneTarget,
++    PaneWheelRouting, ResponseResult,
++};
++use crate::app::{api_helpers::encode_api_keys, App};
++use crate::pane::WheelRouting;
++use crate::terminal::TerminalRuntime;
++
++const TARGET_CHANGED: &str = "pane_target_changed";
++const EDITOR_UNAVAILABLE: &str = "pane_editor_unavailable";
++const PASTE_DISABLED: &str = "pane_bracketed_paste_disabled";
++
++pub(super) enum GuardedInput {
++    Paste(String),
++    Keys(Vec<String>),
++}
++
++impl App {
++    fn guarded_runtime(
++        &self,
++        target: &PaneGuardTarget,
++    ) -> Option<(usize, crate::layout::PaneId, &TerminalRuntime)> {
++        let (workspace, pane) = self.parse_pane_id(&target.pane_id)?;
++        if self.state.terminal_id_for_pane(workspace, pane)?.as_str() != target.terminal_id {
++            return None;
++        }
++        let runtime = self.lookup_runtime_sender(workspace, pane)?;
++        (runtime.child_pid() == Some(target.shell_pid)).then_some((workspace, pane, runtime))
++    }
++
++    pub(crate) fn guarded_terminal_tab(&self, target: &PaneGuardTarget) -> Option<String> {
++        let (workspace, pane, _) = self.guarded_runtime(target)?;
++        let tab = self
++            .state
++            .workspaces
++            .get(workspace)?
++            .find_tab_index_for_pane(pane)?;
++        self.public_tab_id(workspace, tab)
++    }
++
++    pub(crate) fn close_guarded_terminal(
++        &mut self,
++        id: String,
++        target: &PaneGuardTarget,
++    ) -> String {
++        if self.guarded_runtime(target).is_none() {
++            return encode_error(id, TARGET_CHANGED, "terminal identity changed");
++        }
++        self.handle_pane_close(
++            id,
++            PaneTarget {
++                pane_id: target.pane_id.clone(),
++            },
++        )
++    }
++
++    pub(super) fn handle_pane_editor_snapshot(
++        &self,
++        id: String,
++        params: PaneEditorSnapshotParams,
++    ) -> String {
++        let PaneEditorSnapshotParams { target, unwrap } = params;
++        let Some((workspace, pane, runtime)) = self.guarded_runtime(&target) else {
++            return encode_error(id, TARGET_CHANGED, "terminal identity changed");
++        };
++        let Some(pane_id) = self.public_pane_id(workspace, pane) else {
++            return encode_error(id, TARGET_CHANGED, "terminal identity changed");
++        };
++        let foreground_process_group_id =
++            crate::detect::foreground_process_group_id(target.shell_pid);
++        let foreground =
++            foreground_process_group_id.and_then(crate::detect::foreground_group_leader_job);
++        let foreground_command = foreground.as_ref().and_then(|job| {
++            job.processes
++                .iter()
++                .find(|process| process.pid == job.process_group_id)
++                .map(|process| process.name.clone())
++        });
++        let Some(Some(editor)) = runtime.with_editor_revision(None, |revision| {
++            let screen = runtime.editor_screen(unwrap)?;
++            if crate::detect::foreground_process_group_id(target.shell_pid)
++                != foreground_process_group_id
++            {
++                return None;
++            }
++            let cursor = screen.cursor;
++            Some(PaneEditorSnapshot {
++                pane_id,
++                terminal_id: target.terminal_id,
++                shell_pid: target.shell_pid,
++                foreground_process_group_id,
++                foreground_command,
++                cursor_x: cursor.map(|cursor| cursor.x),
++                cursor_y: cursor.map(|cursor| cursor.y),
++                cursor_visible: cursor.is_some_and(|cursor| cursor.visible),
++                cursor_shape: cursor.map(|cursor| cursor.shape),
++                bracketed_paste: screen.bracketed_paste,
++                copy_mode: screen.scrolled,
++                alternate_screen: screen.alternate_screen,
++                wheel_routing: match screen.wheel_routing {
++                    WheelRouting::MouseReport => PaneWheelRouting::Mouse,
++                    WheelRouting::AlternateScroll => PaneWheelRouting::Alternate,
++                    WheelRouting::HostScroll => PaneWheelRouting::Host,
++                },
++                revision,
++                lines: screen.lines,
++                ansi: screen.ansi,
++                unwrapped_ansi: screen.unwrapped_ansi,
++            })
++        }) else {
++            return encode_error(id, EDITOR_UNAVAILABLE, "terminal screen is unavailable");
++        };
++        encode_success(id, ResponseResult::PaneEditorSnapshot { editor })
++    }
++
++    pub(super) fn handle_guarded_pane_input(
++        &self,
++        id: String,
++        guard: PaneInputGuard,
++        input: GuardedInput,
++    ) -> String {
++        let Some((_, _, runtime)) = self.guarded_runtime(&guard.target) else {
++            return encode_error(id, TARGET_CHANGED, "terminal identity changed");
++        };
++        if matches!(&input, GuardedInput::Paste(text) if text.is_empty()
++            || text.len() > 262_144
++            || text.chars().any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n')))
++            || matches!(&input, GuardedInput::Keys(keys) if keys.is_empty() || keys.len() > 128)
++        {
++            return encode_error(id, "invalid_request", "invalid guarded terminal input");
++        }
++        let outcome = runtime.with_editor_revision(guard.revision, |_| {
++            if let Some(group) = guard.foreground_process_group_id {
++                let current_group =
++                    crate::detect::foreground_process_group_id(guard.target.shell_pid);
++                if current_group != Some(group) {
++                    return Err((TARGET_CHANGED, "foreground process group changed"));
++                }
++            }
++            let bytes = match input {
++                GuardedInput::Paste(text) => {
++                    if !runtime.bracketed_paste_enabled() {
++                        return Err((PASTE_DISABLED, "bracketed paste is disabled"));
++                    }
++                    format!("\x1b[200~{text}\x1b[201~").into_bytes()
++                }
++                GuardedInput::Keys(keys) => encode_api_keys(runtime, &keys)
++                    .map_err(|_| ("invalid_key", "unsupported key"))?
++                    .concat(),
++            };
++            if bytes.is_empty() || runtime.validate_input_submission(&bytes).is_err() {
++                return Err(("pane_send_failed", "terminal refused input"));
++            }
++            runtime
++                .try_send_bytes(Bytes::from(bytes))
++                .map_err(|_| ("pane_send_failed", "terminal input queue is unavailable"))
++        });
++        match outcome {
++            Some(Ok(())) => encode_success(id, ResponseResult::Ok {}),
++            Some(Err((code, message))) => encode_error(id, code, message),
++            None => encode_error(id, TARGET_CHANGED, "terminal screen revision changed"),
++        }
++    }
++}

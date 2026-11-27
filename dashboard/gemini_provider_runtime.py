@@ -625,7 +625,7 @@ def _runtime_requirements(base: Any) -> tuple[dict, str]:
                     "See https://github.com/gyroid-eth/orrery/blob/master/docs/antigravity.md")
     for command, label in (
         (os.environ.get("AGENTSTACK_PYTHON") or "python3", "selected Python"),
-        ("tmux", "tmux"),
+        (os.environ.get("AGENTSTACK_HERDR_BIN") or "herdr", "Herdr"),
     ):
         if not _which(command, path):
             return {}, f"{label} not found for provider gemini"

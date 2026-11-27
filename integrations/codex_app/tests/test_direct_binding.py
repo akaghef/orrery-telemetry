@@ -1,7 +1,7 @@
-"""Direct (Bridge-less) proxy binding for tmux-spawned children — defect D, part 2.
+"""Direct (Bridge-less) proxy binding for terminal-spawned children — defect D, part 2.
 
 The Codex App path learns its binding from the Bridge daemon's identity store.
-A Claude Code child spawned into tmux has no Bridge, so it had no way to reach
+A Claude Code child spawned in a terminal has no Bridge, so it had no way to reach
 ORRERY Mail as itself and hit:
 
     fetch_inbox requires registration_token for agent 'Red-Euler', ...

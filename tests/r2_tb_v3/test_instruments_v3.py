@@ -56,35 +56,43 @@ def test_F5_oracle_detects_early_retire_rewritten_intent_and_foreign_signal():
 
 
 def test_F4_03_oracle_rejects_each_wrong_caller_even_with_same_uuid():
-    from r2_tb_v3_oracles import assert_retry
+    from r2_tb_v3_oracles import assert_retry, NATIVE_REASONS
     socket=Path('/synthetic/fixed.sock')
     for case,expected in SPEC['retry_cases'].items():
-        command=['tmux','-S',str(socket),'new-session','-d','-s','Alpha','python execute-launch launch nonce'] if case=='absent' else ['tmux','-S',str(socket),'display-message','-t','=Alpha','#{pane_pid}']
-        trace={'launch_id':'launch','nonce':'nonce','phase':expected['phase'],'reason':expected['reason'],
+        if case=='absent':
+            command=dict(method='launch',socket=str(socket),mode='independent-workspace',name='Alpha',
+                         argv=['python','execute-launch','launch','nonce'])
+        else:
+            command=dict(method='target',socket=str(socket),terminal_id='term_retry_fixture',
+                         expected_pid=310,expected_start='runner-birth')
+        trace={'launch_id':'launch','nonce':'nonce','phase':expected['phase'],
+            'reason':NATIVE_REASONS.get(expected['reason'],expected['reason']),
             'commands':[command],'created':expected['created'],'gate_submissions':0,'provider_execs':0,
             'foreign_effects':0,'wrapper_proofs':1,'before_bytes':b'original','after_bytes':b'original',
             'returned':{'launch_id':'launch','phase':expected['phase']}}
         assert_retry(trace,case,socket,'Alpha','launch','nonce')
-        wrong_socket=copy.deepcopy(trace);wrong_socket['commands'][0][2]='/wrong/socket'
-        wrong_target=copy.deepcopy(trace);wrong_target['commands'][0][-2]='Foreign'
+        wrong_socket=copy.deepcopy(trace);wrong_socket['commands'][0]['socket']='/wrong/socket'
+        wrong_target=copy.deepcopy(trace)
+        wrong_target['commands'][0]['name' if case=='absent' else 'terminal_id']='Foreign'
         mutants=[wrong_socket,wrong_target,{**trace,'commands':[]},{**trace,'provider_execs':1},
                  {**trace,'gate_submissions':1},{**trace,'foreign_effects':1},{**trace,'nonce':'changed'}]
         if case=='owned':mutants.append({**trace,'wrapper_proofs':0})
         if expected['reason'] is not None:
             mutants.extend([{**trace,'reason':None},{**trace,'after_bytes':b'changed saved record'}])
         if case=='absent':
-            wrong_wrapper=copy.deepcopy(trace);wrong_wrapper['commands'][0][-1]='python execute-launch different nonce'
+            wrong_wrapper=copy.deepcopy(trace);wrong_wrapper['commands'][0]['argv'][-2]='different'
             mutants.append(wrong_wrapper)
         for mutant in mutants:
             with pytest.raises(AssertionError):assert_retry(mutant,case,socket,'Alpha','launch','nonce')
 
 
 def test_F4_02_length_failure_cannot_masquerade_as_name_collision(tmp_path):
-    api=runpy.run_path(str(ROOT/'bin/lib/runtime_tmux.py'))
+    api=runpy.run_path(str(ROOT/'bin/lib/runtime_herdr.py'))
     long_base=tmp_path/('x'*80)
-    with pytest.raises(RuntimeError,match='^TMUX_SOCKET_PATH_TOO_LONG$'):
+    with pytest.raises(RuntimeError,match='^HERDR_SOCKET_PATH_TOO_LONG$'):
         api['global_socket'](tmp_path.resolve(),'fixture-instance',base=long_base)
-    assert SPEC['reason_delta']['canonical_name_conflict']['reason']!='TMUX_SOCKET_PATH_TOO_LONG'
+    from r2_tb_v3_oracles import NATIVE_REASONS
+    assert NATIVE_REASONS[SPEC['reason_delta']['canonical_name_conflict']['reason']]!='HERDR_SOCKET_PATH_TOO_LONG'
 
 
 def test_F4_07_role_oracle_rejects_runner_signals_and_false_provider_liveness():
@@ -99,17 +107,16 @@ def test_F4_07_role_oracle_rejects_runner_signals_and_false_provider_liveness():
 
 
 def test_complete_lifecycle_target_schema_and_runtime_shape():
-    from r2_tb_v3_oracles import target_schema
+    from r2_tb_v3_oracles import TERMINAL_FIELDS, target_schema
     life=target_schema()
     runtime=target_schema('target.success')
     validator['validate_schema_definition'](life)
     validator['validate_schema_definition'](runtime)
     base={'agent_id':7,'agent_name':'Alpha','credential_generation':1,
           'binding':{'expected_server_instance_id':'instance','candidate_generation':'candidate','authority_epoch':'epoch'},
-          **{k:None for k in ('pid','process_start','transport','socket_path','server_pid','session_id','session_name','window_id','pane_id')},
-          'argv':[],'environment_unset':['TMUX','TMUX_PANE']}
+          **{k:None for k in ('pid','process_start','transport',*TERMINAL_FIELDS)},'argv':[]}
     for kind,launch in [('launch-lifecycle',{'launch_id':'saved-launch','receipt_nonce':'saved-nonce'}),('standalone-lifecycle',None)]:
-        value={'contract':'orrery-tmux-target-v1','ok':True,'allowed':True,'operation':'target',
+        value={'contract':'orrery-herdr-target-v2','ok':True,'allowed':True,'operation':'target',
           'principal':{'kind':'parent','uid':501,'agent_id':2},'target':{**base,'kind':kind,'launch':launch},
           'state_sha256':'a'*64,'next_operations':['target','replay-end'],
           'compact_readiness':{'state':'unknown','input_empty':None,'context_used_percent':None},
@@ -118,7 +125,7 @@ def test_complete_lifecycle_target_schema_and_runtime_shape():
         for field in value:
             broken=copy.deepcopy(value);del broken[field]
             with pytest.raises(ValueError):validator['validate_schema'](broken,life)
-        for mutation in [{'pid':1},{'process_start':'fake-birth'},{'pane_id':'%1'}, {'kind':'launched-tmux'}, {'launch':None if launch else {'launch_id':'fake','receipt_nonce':'fake'}}]:
+        for mutation in [{'pid':1},{'process_start':'fake-birth'},{'pane_id':'w1:p1'}, {'terminal_id':'term_fake'}, {'kind':'launched-herdr'}, {'launch':None if launch else {'launch_id':'fake','receipt_nonce':'fake'}}]:
             with pytest.raises(ValueError):validator['validate_schema']({**value,'target':{**value['target'],**mutation}},life)
         for op in ('capture','attach','send-compact','end'):
             with pytest.raises(ValueError):validator['validate_schema']({**value,'next_operations':['target',op]},life)

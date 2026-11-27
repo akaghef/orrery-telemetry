@@ -129,7 +129,7 @@ hint は ID と binding だけです。owner の pending-only・exact-ID fetch �
 
 | channel | 再試行 |
 | --- | --- |
-| tmux / standalone hook / persistent / daemon | 旧 watcher の同じ定義から読む30秒 cooldown、回数上限なし。unknown は timeout＋30秒の lease と backoff の両方を待つ |
+| Herdr / standalone hook / persistent / daemon | 旧 watcher の同じ定義から読む30秒 cooldown、回数上限なし。unknown は timeout＋30秒の lease と backoff の両方を待つ |
 | Codex App | poll 0.25秒、coalesce 2秒、1時間12 wake、lease 900秒、backoff 2..300秒、最大5 attempt（既定値。`AGENTSTACK_CODEX_APP_WAKE_*` を旧と同じ reader で適用） |
 
 bare shell・capture timeout・session 不在・Mail disabled・未確定 route は handoff 前なので attempt を増やしません。App の rate 超過と5回上限は blocked とし、dead_letter にはしません。global watcher は server の signal directory がまだ無ければ作らず2秒 poll で待ち、存在後は directory の event で動き、event reader が無ければ旧と同じ2秒 poll、event の取りこぼしは既存 scan 間隔で救済します。待機期限・blocked は通信前に判定します。importance 未満は同 intent の BELOW_MIN_IMPORTANCE とし、下限設定が変わった時だけ再評価します。BELOW_MIN_IMPORTANCE と SELF_MESSAGE は operator 対応待ちではなく、doctor の警告には数えません。read/ack 等で hint が消えたら、既存の reconcile が同 intent を片付けます。
@@ -144,9 +144,9 @@ server の top-level status は要求を受けられる readiness、signal.statu
 
 ## lock と隔離試験
 
-取得順は agent directory A → client operation C → message directory M → mutation U → authority F です。必要なものだけ取得し、外部 provider・tmux・bot の応答待ち・hook stdout flush の前に全て解放します。新しい launch.lock や配送 DB を作りません。SQLite の main/WAL/SHM/journal は client が開閉・copy・hash しません。
+取得順は agent directory A → client operation C → message directory M → mutation U → authority F です。必要なものだけ取得し、外部 provider の実行・Herdr または bot からの配送応答待ち・hook stdout flush の前に全て解放します。配送は既存の journal を使います。Herdr の新規 workspace 作成時だけ、専用 endpoint の launch.lock で同名の起動を直列化します。SQLite の main/WAL/SHM/journal は client が開閉・copy・hash しません。
 
-試験は実 HTTP health まで待つ一時 server、一時 HOME、専用 tmux socket を使います。installer の client payload は既存の宣言1か所から配布し、試験用 layout もその宣言から取得します。全体と sandbox 外の試験は作者の関連試験と分けて記録します。
+試験は実 HTTP health まで待つ一時 server、一時 HOME、専用 Herdr socket を使います。installer の client payload は既存の宣言1か所から配布し、試験用 layout もその宣言から取得します。全体と sandbox 外の試験は作者の関連試験と分けて記録します。
 
 管理 callback の delivery_completed だけは、通知後に宛先が退役しても既存 recipient と厳密な credential generation を照合して完了を記録します。公開 tool の退役拒否は維持し、再有効化後も同じ通知を再配送しません。
 
@@ -256,34 +256,34 @@ App の単独配備と marketplace にも正本の共通 loader を同梱しま�
 
 Mail を無効にした global hook は owner の context/credential を読む前に skip します。旧 mode の hook の skip 契約は変えません。dashboard demo は合成の legacy DB 専用で、継承した global の owner 設定を使いません。
 
-Codex/Gemini launcher は新しい tmux pane に選択済みの mode/config/context を渡します。project がある直接 bootstrap は env.sh でその project/MCP URL を上書きせず、mode が未固定の場合だけ共通 selector で installed default を補います。watcher wrapper は環境と `--server-config PATH` / `--server-config=PATH` のどれでも同じ選択結果で config-only / owner watch を分岐します。古い helper の select 未対応は、共通の partial admission に戻し固定理由で拒否します。
+Codex/Gemini launcher は新しい Herdr 端末に選択済みの mode/config/context を渡します。project がある直接 bootstrap は env.sh でその project/MCP URL を上書きせず、mode が未固定の場合だけ共通 selector で installed default を補います。watcher wrapper は環境と `--server-config PATH` / `--server-config=PATH` のどれでも同じ選択結果で config-only / owner watch を分岐します。古い helper の select 未対応は、共通の partial admission に戻し固定理由で拒否します。
 
 mode 未固定の継続で配置済み env.sh を selector が確認できない場合は `RUNTIME_DEFAULT_UNAVAILABLE` で停止します。helper を再配備してから同じ起動を再実行してください。env.sh が legacy でも未確認の設定を成功扱いせず、固定済み legacy と設定ファイルのない既定 legacy は維持します。installer の `--literal` は1つの引数としてだけ扱い、説明文中の同じ文字列には反応しません。
 
 <a id="explicit-tmux-target"></a>
 ## 明示した対象の読取・attach・compact
 
-`agentstack-runtime-client target --context /absolute/runtime-client.json --agent-id 2 --print` は、既存の資格・live 証拠から実際の socket、session/pane、PID/start を照合し、`state_sha256` と次に使える操作を返します。名前の prefix や大文字小文字の alias、別 server の同じ pane 番号へ fallback しません。非 tmux の standalone は process の読取だけです。`capture --agent-id 2 --lines 40` は同じ context を指定して使います（1–1000行、超過は truncated）。読取は既存 mutex を作らず、取れなければ helper unavailable で止まります。
+`agentstack-runtime-client target --context /absolute/runtime-client.json --agent-id 2 --print` は、既存の資格・live 証拠からHerdr socket の実体、サーバーの PID と起動時刻、端末 ID、プロセスの PID と起動時刻を照合し、`state_sha256` と次に使える操作を返します。Herdr 内の表示名・pane 番号は対象の同一性を証明しません。Herdr 外で起動した standalone はプロセスの照会だけに対応します。`capture --agent-id 2 --lines 40` は同じ context を指定して使います（1–1000行、超過は truncated）。読取は既存 mutex を作らず、取れなければ helper unavailable で止まります。
 
 operator は `--operator --runtime-mode global --server-config /absolute/server-config.json` を指定できます。同じ UID の private config と現 binding を使い、別の owner を登録しません。`attach --agent-id 2 --read-only --print` は完全な argv を返し、実 attach は exec 前の admission を stderr に出して terminal stream へ移ります。owner/parent には attach を許可せず、子への指示は Mail を使います。
 
-証明済みの親は `send-compact --context /absolute/parent/runtime-client.json --agent-id 2 --confirm-state-digest <targetで得た64桁hash>` を使えます。operator はさらに TTY で yes を確認します。固定 `/compact` だけを送り、送信直前の入力欄が空で待機中の場合だけ許可します。自分の tool call 中、作業中、承認待ち、判断不能なら `TMUX_TARGET_NOT_IDLE`、待機中でも文字があれば `TMUX_TARGET_INPUT_NOT_EMPTY` です。`submitted` は tmux への提出で、provider の処理完了ではありません。
+証明済みの親は `send-compact --context /absolute/parent/runtime-client.json --agent-id 2 --confirm-state-digest <targetで得た64桁hash>` を使えます。operator はさらに TTY で yes を確認します。固定 `/compact` だけを送り、送信直前の入力欄が空で待機中の場合だけ許可します。自分の tool call 中、作業中、承認待ち、判断不能なら `HERDR_TARGET_NOT_IDLE`、待機中でも文字があれば `HERDR_TARGET_INPUT_NOT_EMPTY` です。`submitted` は Herdr が端末への入力を受理した結果です。provider の処理完了は別に確認します。
 
-**Known limitation:** Claude の自動 suggestion と placeholder も文字として扱うため、compact は拒否されやすくなります。色から帰属を推測しません。拒否された親は次に入力欄が空になる待機状態を待つか、provider の自動 compact に任せてください。入力欄を消すための `send-keys` や、拒否を避ける別の launcher を使ってはいけません。
+**Known limitation:** Claude の自動 suggestion と placeholder も文字として扱うため、compact は拒否されやすくなります。色から帰属を推測しません。拒否された親は次に入力欄が空になる待機状態を待つか、provider の自動 compact に任せてください。入力欄を消したり別の launcher から送ったりすると、この入力欄の照合を迂回します。
 
-context 使用率も digest に含めます。提出後の応答不明は exit 3・`effects=unknown`、自動再送と新しい journal はありません。target/capture で確認後に人が選ぶ再送は新しい明示操作で、表示と context 値が元と同じなら重複し得ます。`effects=none` の事前拒否とは区別してください。協調 mutex は人/provider の入力を止めず、最後の観測と送信の間の競合窓も残ります。
+context 使用率も digest に含めます。提出後の応答不明は exit 3・`effects=unknown`、自動再送と新しい journal はありません。target/capture で確認後に人が選ぶ再送は新しい明示操作で、表示と context 値が元と同じなら重複し得ます。`effects=none` の事前拒否とは区別してください。Herdr は貼り付けと Enter のそれぞれで端末、入力欄の revision、フォアグラウンドのプロセスグループを再照合します。間に別の入力が入ると提出が確認できず、途中の入力が残る場合があります。
 
-旧 consumer の通知・monitor・OPEN・prune は共通の legacy admission を通し、不明な対象では副作用を止め、正常な別の対象は続けます。隔離 global の新規起動は後述の専用 socket を使い、旧 session の rename/adopt はしません。利用者の既定切替と provider 設定の移行は後続の関門です。
+旧 consumer の通知・monitor・OPEN・prune は共通の legacy admission を通し、不明な対象では副作用を止め、正常な別の対象は続けます。隔離 global の新規起動は後述の専用 socket を使い、以前の端末の記録は照会用に保持します。利用者の既定切替と provider 設定の移行は後続の関門です。
 
-対象の同一性の digest は socket・pane・PID/start・owner/親の証明を結び、capture・attach と terminal open の再照合に使います。通常の画面更新では対象変更としません。compact の target digest はこの証明に入力欄の状態と ctx 値を加え、本文・時計・スピナーの更新は含めません。人の yes 待ちは観測期限に含めず、確認後の短い期限で同じ digest を再照合します。ttyd と terminal の実子も同じ helper で endpoint と対象を再照合し、cleanup は観測不明なら identity を保持します。resume 後に terminal を開けなければ `TERMINAL_OPEN_FAILED` を返しますが、成功した resume を取り消しません。
+対象の同一性の digest は socket の実体、Herdr サーバーと対象プロセスの PID と起動時刻、端末 ID、owner/親の証明を結び、capture・attach と terminal open の再照合に使います。通常の画面更新では対象変更としません。compact の target digest はこの証明に入力欄の状態と ctx 値を加え、本文・時計・スピナーの更新は含めません。人の yes 待ちは観測期限に含めず、確認後の短い期限で同じ digest を再照合します。ttyd と terminal の実子も同じ helper で endpoint と対象を再照合し、cleanup は観測不明なら identity を保持します。resume 後に terminal を開けなければ `TERMINAL_OPEN_FAILED` を返しますが、成功した resume を取り消しません。
 
 `send-compact` の確認には `target` が返す `state_sha256` を使います。`capture`・`attach` が返す値は対象の同一性の確認用なので、compact の確認値として流用しません。
 
-不在は直接の `lstat` の ENOENT だけで判断し、EACCES・その他の I/O エラーは不明として保持します。親 directory は owner の rwx も必要です。共有 legacy consumer は、socket 不在または安全な socket で `no server running` を確認した inventory を空とします。cleanup は生存 lease がなければ退役へ進みます。unsafe socket・timeout・その他の読取不能は不明のまま保持し、観測だけで server を作りません。
+不在は直接の `lstat` の ENOENT だけで判断し、EACCES・その他の I/O エラーは不明として保持します。親 directory は owner の rwx も必要です。legacy consumer は、到達可能な Herdr サーバー、現在の binding、保護対象の登録情報を照合し、不在が確認できて生存 lease がないときに退役へ進みます。server 停止、unsafe socket、timeout、その他の読取不能では対象を保持します。観測では server を起動しません。
 
 ## 専用起動と終了の回収
 
-隔離 global client の新規 detached 起動は、instance と client HOME から決まる専用 socket と、agent の正確な名前の session を使います。同名・大文字小文字だけ異なる foreign session は `TMUX_SESSION_NAME_CONFLICT` で拒否し、rename・adopt・上書きはしません。旧 UUID session と standalone の証拠は旧形式のまま読めます。既定の旧 mode と PR7 の切替条件は変わりません。
+隔離 global client の新規 detached 起動は、Mail instance と正規の AgentStack home から決まる専用 socket を使い、agent の正確な登録名で Herdr workspace を作成します。同名・大文字小文字だけ異なる既存 workspace があれば `HERDR_SESSION_NAME_CONFLICT` で拒否します。以前の端末記録と standalone の証拠は読み取れます。既定の旧 mode と PR7 の切替条件は変わりません。
 
 runner の PID/start は既存 launch の `execution.runner`、実 provider の PID/start は既存 live slot に保存します。runner は provider を待ち、終了結果を launch へ確定してから報告と後片付けを行います。SessionEnd は process の終了証明ではなく、SDK の /clear でも早期退役しません。provider の終了・runner の終了・不明は区別し、生存が不明なら予約と identity を保持します。
 
@@ -293,10 +293,10 @@ runner の PID/start は既存 launch の `execution.runner`、実 provider の 
 
 退役済みで報告 pending が残る場合は、通常送信を再有効化しません。既存 `resolve-mutation` の digest/old-new binding/ID/confirm の照合に加え、`--parent-context` で確認した active な親、または同じ private server config の `--operator` と TTY の yes を要求します。これは未確認報告の明示的な local ack/abandon だけで、launch の既存 resolution に記録してから pending を消します。その後もう一度 target を読み、replay-end で後片付けを完了してください。
 
-CLI `end` は既存 dashboard と同じ終了要求を共用します。通常は検証済み pane へ literal `/exit` と Enter、headless Gemini は検証済み provider PID だけに SIGINT を送ります。送信だけで終了とは見なしません。pane のない通常 provider は送信先を証明できないため拒否し、SIGTERM へ切り替えません。
+CLI `end` は既存 dashboard と同じ終了要求を共用します。通常は確認済みの Herdr 端末へ `/exit` と Enter、headless Gemini は検証済み provider PID だけに SIGINT を送ります。送信だけで終了とは見なしません。pane のない通常 provider は送信先を証明できないため拒否し、SIGTERM へ切り替えません。
 
 launch を持たない standalone の終了回収も `target --print` → 同 digest の `replay-end` を使います。終了済み launch が残っていても standalone の保存済み session を区別し、自分の ACTIVE 予約だけを解放して owner は退役しません。解放の応答喪失は既存 pending を同じ UUID で再送します。別 session の生存・観測不明・別種類の pending は保持し、誤った pending hash は `MUTATION_PENDING_CONFLICT` で拒否します。
 
-専用 socket を legacy bootstrap が拒否する境界は維持します。共通 legacy target admission 自身も、既存 launch の runner PID/start と live の nonce を読み、provider が終了していてもその runner の pane を global と判定して拒否します。PID の写しは増やしません。
+legacy の端末操作は保護された専用 socket を拒否します。不在の判定でも保護対象の登録情報を照合するため、provider が終了していても global の通知を legacy 側から削除しません。
 
 終了済みの live slot は owner/operator とも現在の生存証拠に使いません。未終了 session の PID/start の対だけを照合し、古い PID の再利用で今回の回収を止めたり、逆に未終了 session の観測不明を不在扱いしたりしません。

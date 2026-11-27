@@ -794,7 +794,7 @@ async function request(operation,payload,controller,timeout=8000){
 async function readCapability(controller){
  const value=await request('',null,controller);
  if(!((value.api===31&&value.supported==='legacy-managed-pane')||(value.api===34&&value.supported==='fresh-managed-pane'))||
-    value.enabled!==true||value.ack!=='tmux-command-accepted'||typeof value.epoch!=='string'||!value.epoch)throw Error('unavailable');
+    value.enabled!==true||value.ack!=='terminal-command-accepted'||typeof value.epoch!=='string'||!value.epoch)throw Error('unavailable');
  return Object.freeze({...value});
 }
 async function readTargets(controller){

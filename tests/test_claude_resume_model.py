@@ -2,7 +2,7 @@
 
 The resumed session's SessionStart hook re-registers from the shell. Without
 the registered model in its environment it registered the program name (or
-whatever model the tmux server's environment carried) over the original.
+an ambient model the terminal inherited) over the original.
 """
 from __future__ import annotations
 
@@ -70,11 +70,6 @@ def terminal_session_start(tmp_path, mail_url, *, payload_model=None, env=None):
     token = runtime / f"agent_token_{NAME}"
     token.write_text("fixture-owner-token", encoding="utf-8")
     token.chmod(0o600)
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir(exist_ok=True)
-    tmux = fake_bin / "tmux"
-    tmux.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    tmux.chmod(0o700)
     payload = {"session_id": "sess-terminal-1", "hook_event_name": "SessionStart",
                "source": "resume", "cwd": str(tmp_path)}
     if payload_model is not None:
@@ -82,11 +77,10 @@ def terminal_session_start(tmp_path, mail_url, *, payload_model=None, env=None):
     environment = {
         key: value for key, value in os.environ.items()
         if not key.startswith(("AGENTSTACK_", "CLAUDE_CHILD_"))
-        and key not in ("TMUX", "TMUX_PANE", "CLAUDE_ENV_FILE", "CHILD_REGISTRATION_TOKEN")
+        and key not in ("HERDR_SOCKET_PATH", "HERDR_PANE_ID", "CLAUDE_ENV_FILE", "CHILD_REGISTRATION_TOKEN")
     }
     environment.update({
         "HOME": str(tmp_path / "home"), "AGENT_NAME": NAME,
-        "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "AGENTSTACK_RUNTIME_DIR": str(runtime), "AGENTSTACK_HOOKS_DIR": str(ROOT / "hooks"),
         "AGENTSTACK_REGISTER_LIB": str(ROOT / "bin/lib/agentstack-register.sh"),
         "AGENTSTACK_PROJECT_KEY": str(tmp_path), "PROJECT_KEY": str(tmp_path),

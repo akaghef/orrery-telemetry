@@ -109,10 +109,13 @@ def test_native_dashboard_dispatch_and_failed_startup_rollback(tmp_path, monkeyp
     monkeypatch.setattr(server, '_register_claude_resume', lambda *a, **k: True)
     mail, launches = [], []
     monkeypatch.setattr(server, '_set_claude_mail_retired', lambda *a, **k: mail.append(k['retired']))
-    def launch(argv, **kwargs):
+    def launch(cwd, argv, environment, **kwargs):
+        assert cwd == str(tmp_path)
+        assert environment['AGENT_NAME'] == 'FirstAgent'
+        assert environment['AGENTSTACK_PROJECT_KEY'] == state['project_key']
         launches.append((argv, kwargs))
         return {'ok': launch_ok, 'adapter': 'detached'}
-    monkeypatch.setattr(server, '_launch_claude_resume_tmux', launch)
+    monkeypatch.setattr(server, '_launch_terminal_resume', launch)
     assert server._resume_capability('FirstAgent', harness, category='retired', open_terminal=False) == 'ready'
     answer = server.do_resume('FirstAgent', open_terminal=False, replace_husk=True)
     assert answer['ok'] is launch_ok
@@ -124,19 +127,19 @@ def test_native_dashboard_dispatch_and_failed_startup_rollback(tmp_path, monkeyp
     assert ('resume_in_progress_at' in current) is launch_ok
 
 
-def test_native_missing_id_is_unavailable_before_mail_or_tmux(tmp_path, monkeypatch):
+def test_native_missing_id_is_unavailable_before_mail_or_herdr(tmp_path, monkeypatch):
     runtime, state, _, _ = child(tmp_path, 'FirstAgent')
     (resume.Path(state['harness_state_dir']) / 'native-session.json').unlink()
     monkeypatch.setattr(server, 'RUNTIME_DIR', str(runtime))
     monkeypatch.setattr(server, '_child_resume_module', lambda: resume)
     monkeypatch.setattr(server, '_resume_registration', lambda *a: state)
     monkeypatch.setattr(server, '_register_claude_resume', lambda *a: pytest.fail('Mail called'))
-    monkeypatch.setattr(server, '_launch_claude_resume_tmux', lambda *a, **k: pytest.fail('tmux called'))
+    monkeypatch.setattr(server, '_launch_terminal_resume', lambda *a, **k: pytest.fail('Herdr called'))
     assert server._resume_capability('FirstAgent', 'dsh', category='retired', open_terminal=False) == 'no_history'
     assert server._do_resume_native('FirstAgent', 'dsh')['resume_capability'] == 'no_history'
 
 
-@pytest.mark.parametrize(('harness', 'interrupt'), [('dsh', 'Escape'), ('hermes', 'C-c')])
+@pytest.mark.parametrize(('harness', 'interrupt'), [('dsh', 'esc'), ('hermes', 'ctrl+c')])
 def test_guarded_native_exit_waits_for_idle_before_submitting_exit(monkeypatch, harness, interrupt):
     from _exit_terminal import ExitTerminal
 
@@ -150,11 +153,11 @@ def test_guarded_native_exit_waits_for_idle_before_submitting_exit(monkeypatch, 
     terminal = ExitTerminal(monkeypatch, server, name, editor=harness, screen=(work, row, cursor))
     monkeypatch.setattr(server, 'lookup_agent', lambda *a, **kw: {
         'category': 'agent', 'program': harness, 'attached': False})
-    sessions = {name: {'session_id': '$41', 'created': 17, 'server_pid': 19}}
+    sessions = {name: terminal.state}
     result = server._do_exit(name, sessions=sessions, verified_program=harness)
     assert result['actions'] == ['interrupted', 'exit-sent'], result
     assert terminal.mutations == [
-        ('send-keys', '-t', '%41', interrupt), ('paste', '/exit'), ('send-keys', '-t', '%41', 'C-m')]
+        ('key', interrupt), ('paste', '/exit'), ('key', 'enter')]
 
 
 def test_permission_exit_leaves_hermes_approval_for_the_operator(monkeypatch):
@@ -165,7 +168,7 @@ def test_permission_exit_leaves_hermes_approval_for_the_operator(monkeypatch):
     row = next(i for i, line in enumerate(approval.splitlines()) if line.startswith('⚠'))
     terminal = ExitTerminal(monkeypatch, server, name, editor='hermes', screen=(approval, row, 4))
     monkeypatch.setattr(server, 'lookup_agent', lambda *a, **kw: {'category': 'agent', 'program': 'hermes'})
-    sessions = {name: {'session_id': '$41', 'created': 17, 'server_pid': 19}}
+    sessions = {name: terminal.state}
     result = server._do_exit(name, sessions=sessions, verified_program='hermes')
     assert not result['ok']
     assert 'Close any selection or approval' in result['error']
@@ -174,7 +177,7 @@ def test_permission_exit_leaves_hermes_approval_for_the_operator(monkeypatch):
 
 def test_hermes_permission_resume_confirms_loaded_id_in_its_new_terminal(monkeypatch):
     idle = (Path(__file__).with_name('fixtures') / 'native_activity/hermes-idle.txt').read_text()
-    name, sid, identity = 'FirstAgent', 'owned-session', '$41|17|19'
+    name, sid, identity = 'FirstAgent', 'owned-session', 'term_fixture|17|19'
     calls = []
 
     def history(*args, **kwargs):
@@ -182,8 +185,14 @@ def test_hermes_permission_resume_confirms_loaded_id_in_its_new_terminal(monkeyp
         return {'history_binding': 'bound', 'history_session_id': sid}
 
     monkeypatch.setattr(server, '_hermes_history_binding', history)
-    monkeypatch.setattr(server, '_tmux', lambda args: (
-        '↻ セッションを再開しました owned-session\n' + idle if args[0] == 'capture-pane' else f'{name}|{identity}'))
+    monkeypatch.setattr(server, '_current_terminal_identity', lambda session: identity if session == name else None)
+
+    def capture(session, *, terminal_id, source, lines):
+        assert session == name and terminal_id == 'term_fixture'
+        assert source == 'recent-unwrapped' and lines == 120
+        return '↻ セッションを再開しました owned-session\n' + idle
+
+    monkeypatch.setattr(server, '_terminal_capture', capture)
     assert server._await_native_permission_resume(name, 'hermes', sid, identity, 'generation')
     assert calls == [{'session_created': 17, 'tools_generation': 'generation'}]
 
@@ -216,8 +225,8 @@ def test_permission_restart_keeps_native_conversation_and_parent(tmp_path, monke
     monkeypatch.setattr(server, '_native_resume_launcher_ready', lambda: True)
     monkeypatch.setattr(server, '_mcp_tool_parameters', lambda _: {'existing_agent_id'})
     monkeypatch.setattr(server, '_persistent_profiles', lambda: {})
-    live = {'session_id': '$41', 'created': 17, 'server_pid': 19}
-    monkeypatch.setattr(server, 'tmux_state', lambda: {name: live})
+    live = {'session_id': 'term_fixture', 'created': 17, 'server_pid': 23, 'identity_pid': 19}
+    monkeypatch.setattr(server, 'terminal_sessions', lambda: {name: live})
     monkeypatch.setattr(server, '_child_session_live', lambda *args: True)
     history = lambda *args, **kw: {'history_binding': 'bound', 'history_session_id': session_id}
     monkeypatch.setattr(server, f'_{harness}_history_binding', history)
@@ -373,7 +382,7 @@ def test_generation_failure_preserves_husk_and_retained_identity(tmp_path, monke
         raise ValueError('generator_unavailable')
     monkeypatch.setattr(server, '_native_prepare_resume', fail)
     monkeypatch.setattr(server, '_register_claude_resume', lambda *a: pytest.fail('Mail called'))
-    monkeypatch.setattr(server, '_launch_claude_resume_tmux', lambda *a, **k: pytest.fail('husk touched'))
+    monkeypatch.setattr(server, '_launch_terminal_resume', lambda *a, **k: pytest.fail('husk touched'))
     result = server._do_resume_native('FirstAgent', 'dsh', replace_husk=True)
     assert not result['ok']
     current = resume._load_state(runtime / 'child-agents/FirstAgent.json')
@@ -624,7 +633,7 @@ def test_jump_preserves_finished_native_husk_when_generation_fails(tmp_path, mon
     monkeypatch.setattr(server, 'RUNTIME_DIR', str(runtime))
     monkeypatch.setattr(server, '_agent_program', lambda _: harness)
     monkeypatch.setattr(server, '_has_session', lambda _: True)
-    monkeypatch.setattr(server, 'lookup_agent', lambda _: {'category': 'finished'})
+    monkeypatch.setattr(server, 'lookup_agent', lambda _, **__: {'category': 'finished'})
     monkeypatch.setattr(server, '_child_resume_module', lambda: resume)
     monkeypatch.setattr(server, '_resume_registration', lambda *a: state)
     monkeypatch.setattr(server, '_native_resume_launcher_ready', lambda: True)
@@ -633,7 +642,7 @@ def test_jump_preserves_finished_native_husk_when_generation_fails(tmp_path, mon
             raise resume.ResumeStateError(reason, 'Native resume HOME prerequisites are unavailable')
         raise ValueError('untrusted-private-exception-text')
     monkeypatch.setattr(server, '_native_prepare_resume', fail)
-    monkeypatch.setattr(server, '_tmux_run', lambda *a, **k: pytest.fail('husk changed before config generation'))
+    monkeypatch.setattr(server, '_launch_terminal_resume', lambda *a, **k: pytest.fail('husk changed before config generation'))
     monkeypatch.setattr(server, '_register_claude_resume', lambda *a: pytest.fail('Mail called'))
     result = server.do_jump('FirstAgent', open_terminal=False)
     assert not result['ok']

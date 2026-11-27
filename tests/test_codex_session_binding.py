@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 from pathlib import Path
 
@@ -305,7 +306,7 @@ def test_child_provenance_survives_private_cleanup_in_bound_receipt(
     private_state.write_text('{"registration_token":"secret"}\n')
     private_state.unlink()
     monkeypatch.setattr(server, "RUNTIME_DIR", str(binding_env["runtime"]))
-    monkeypatch.setattr(server, "_terminal_adapter", lambda: "tmux")
+    monkeypatch.setattr(server, "_terminal_adapter", lambda: "herdr")
 
     provenance, reason = server._codex_resume_provenance(AGENT)
     assert reason is None
@@ -330,7 +331,7 @@ def test_unmanaged_receipt_is_not_promoted_to_child_provenance(
     launch_path, launch_id = _prepare(binding_env)
     assert _record(binding_env, launch_path, launch_id) == "bound"
     monkeypatch.setattr(server, "RUNTIME_DIR", str(binding_env["runtime"]))
-    monkeypatch.setattr(server, "_terminal_adapter", lambda: "tmux")
+    monkeypatch.setattr(server, "_terminal_adapter", lambda: "herdr")
 
     provenance, reason = server._codex_resume_provenance(AGENT)
     assert provenance is not None
@@ -387,7 +388,7 @@ def _adopt_child_handoff(
     project_key: str,
     token: Path,
 ) -> Path:
-    """Run spawn_child.sh's real handoff contract without starting tmux."""
+    """Run spawn_child.sh's real handoff contract without starting a terminal."""
 
     spawn = (ROOT / "hooks" / "spawn_child.sh").read_text(encoding="utf-8")
     start = spawn.index("child_token_file_path() {")
@@ -432,6 +433,7 @@ def _codex_entrypoint_layout(tmp_path: Path, layout: str) -> dict[str, Path]:
         copy_client_library(root)
         for relative in (
             "bin/agentstack-preregister-child",
+            "bin/agentstack-herdr",
             "hooks/spawn_child.sh",
             "hooks/codex-bin.sh",
             "dashboard/codex_models.py",
@@ -460,38 +462,52 @@ def _codex_entrypoint_layout(tmp_path: Path, layout: str) -> dict[str, Path]:
     }
 
 
+@pytest.fixture(autouse=True)
+def isolated_binding_socket(monkeypatch):
+    with tempfile.TemporaryDirectory(prefix="ot-bind-", dir=Path("/tmp").resolve()) as directory:
+        socket = Path(directory) / "herdr.sock"
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(socket))
+        yield
+        if socket.exists():
+            subprocess.run([sys.executable, str(ROOT / "bin/agentstack-herdr"), "stop-server"],
+                           capture_output=True, text=True, timeout=10, check=True)
+
+
 def _fake_codex_launch_env(
     tmp_path: Path, *, runtime: Path, project: Path, layout: dict[str, Path]
 ) -> tuple[dict[str, str], Path]:
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
-    tmux_log = tmp_path / "tmux.log"
-    tmux_alive = tmp_path / "tmux.alive"
-    _executable(
-        fake_bin / "tmux",
-        "#!/bin/bash\n"
-        "{ printf 'CALL'; for arg in \"$@\"; do printf '\\034%s' \"$arg\"; done; "
-        "printf '\\035\\n'; } >> \"$FAKE_TMUX_LOG\"\n"
-        "case \"${1:-}\" in\n"
-        "  new-session) : > \"$FAKE_TMUX_ALIVE\" ;;\n"
-        # This binding fixture launches a running child. An idle model header
-        # alone makes the launcher exhaust its initial-task watch; fake sleep
-        # removes the delays but still leaves 30 polls near the outer timeout.
-        "  capture-pane) printf '\\ngpt-5.6-terra medium · ~/workspace\\n"
-        "Working (1s • esc to interrupt)\\n' ;;\n"
-        "  has-session) [[ -f \"$FAKE_TMUX_ALIVE\" ]] ;;\n"
-        "  kill-session) rm -f \"$FAKE_TMUX_ALIVE\" ;;\n"
-        "  display-message) printf 'ParentAgent\\n' ;;\n"
-        "esac\n",
-    )
+    provider_record = tmp_path / "launched-codex.json"
+    executable = shutil.which("herdr")
+    assert executable, "Codex launch binding integration requires real Herdr"
     _executable(fake_bin / "sleep", "#!/bin/bash\nexit 0\n")
-    _executable(
-        fake_bin / "codex",
-        "#!/bin/bash\n"
-        "if [[ \"${1:-}\" == --help ]]; then\n"
-        "  printf '%s\\n' '  --ask-for-approval <POLICY>'\n"
-        "fi\n",
-    )
+    _executable(fake_bin / "codex", f"""#!{sys.executable}
+import json
+import os
+from pathlib import Path
+import sys
+import time
+if sys.argv[1:2] == ["--version"]:
+    print("codex-cli 0.160.0")
+    raise SystemExit(0)
+if sys.argv[1:2] == ["--help"]:
+    print("  --ask-for-approval <POLICY>")
+    raise SystemExit(0)
+env = dict(os.environ)
+record = Path({str(provider_record)!r})
+temporary = record.with_suffix(".tmp")
+temporary.write_text(json.dumps({{
+    "env": {{key: env[key] for key in (
+        "AGENTSTACK_CODEX_LAUNCH_BINDING", "AGENTSTACK_CODEX_LAUNCH_ID",
+        "AGENTSTACK_CODEX_MODEL", "AGENTSTACK_CODEX_EFFORT", "CODEX_HOME",
+    ) if key in env}},
+    "argv": sys.argv,
+}}))
+temporary.replace(record)
+print("gpt-5.6-terra medium · ~/workspace\\n• Working (1s • esc to interrupt)", flush=True)
+time.sleep(120)
+""")
     _executable(fake_bin / "claude", "#!/bin/bash\nexit 0\n")
 
     fake_register = tmp_path / "fake-register.sh"
@@ -555,29 +571,18 @@ def _fake_codex_launch_env(
             "AGENTSTACK_MANAGED_AGENTS_FILE": str(runtime / "managed_agents.txt"),
             "AGENTSTACK_TERMINAL": "none",
             "AGENTSTACK_PYTHON": sys.executable,
-            "FAKE_TMUX_LOG": str(tmux_log),
-            "FAKE_TMUX_ALIVE": str(tmux_alive),
+            "AGENTSTACK_HERDR_BIN": executable,
+            "AGENTSTACK_CODEX_BIN": str(fake_bin / "codex"),
+            "PROVIDER_RECORD": str(provider_record),
+            "SHELL": "/bin/bash",
         }
     )
-    from _fake_tmux_transport import add_transport_evidence
-    add_transport_evidence(fake_bin, env)
     return env, workdir
 
 
-def _tmux_new_session_env(log_path: Path) -> tuple[dict[str, str], list[str]]:
-    calls = []
-    for record in log_path.read_text(encoding="utf-8").split("\x1d\n"):
-        if not record:
-            continue
-        assert record.startswith("CALL\x1c")
-        calls.append(record.removeprefix("CALL\x1c").split("\x1c"))
-    command = next(call for call in calls if call[0] == "new-session")
-    child_env: dict[str, str] = {}
-    for index, argument in enumerate(command[:-1]):
-        if argument == "-e":
-            key, value = command[index + 1].split("=", 1)
-            child_env[key] = value
-    return child_env, command
+def _read_provider_launch(log_path: Path) -> tuple[dict[str, str], list[str]]:
+    record = json.loads(log_path.read_text(encoding="utf-8"))
+    return record["env"], record["argv"]
 
 
 def _run_preregistered_codex_spawn(
@@ -708,7 +713,7 @@ def test_preregister_no_arg_spawn_reaches_recorder_and_reader(
     assert state["resume_expires_at"] is None
     assert handoff.exists() is False and sidecar.exists() is False
 
-    child_env, command = _tmux_new_session_env(Path(env["FAKE_TMUX_LOG"]))
+    child_env, command = _read_provider_launch(Path(env["PROVIDER_RECORD"]))
     launch_path = Path(child_env["AGENTSTACK_CODEX_LAUNCH_BINDING"])
     launch_id = child_env["AGENTSTACK_CODEX_LAUNCH_ID"]
     assert child_env["AGENTSTACK_CODEX_MODEL"] == "gpt-5.6-terra"
@@ -718,10 +723,11 @@ def test_preregister_no_arg_spawn_reaches_recorder_and_reader(
     assert launch["launch_id"] == launch_id
     assert launch["agent_id"] == AGENT_ID
     assert launch["project_key"] == str(binding_env["project"])
-    assert "$AGENTSTACK_CODEX_BIN" in command[-1]
+    assert command[0] == env["AGENTSTACK_CODEX_BIN"]
+    assert command[-2] == "--"
     combined_output = preregister.stdout + preregister.stderr + spawn.stdout + spawn.stderr
     assert "server-owner-token" not in combined_output
-    assert "server-owner-token" not in Path(env["FAKE_TMUX_LOG"]).read_text(
+    assert "server-owner-token" not in Path(env["PROVIDER_RECORD"]).read_text(
         encoding="utf-8"
     )
 
@@ -801,7 +807,7 @@ def test_normal_child_cleanup_keeps_spawned_codex_history_bound(
     )
     assert spawned.returncode == 0, spawned.stderr
 
-    child_env, _command = _tmux_new_session_env(Path(env["FAKE_TMUX_LOG"]))
+    child_env, _command = _read_provider_launch(Path(env["PROVIDER_RECORD"]))
     child_home = Path(child_env["CODEX_HOME"])
     child_rollout = child_home / "sessions" / rollout.relative_to(shared_sessions)
     assert child_rollout.resolve() == rollout.resolve()
@@ -1077,10 +1083,8 @@ def test_no_arg_codex_spawn_rejects_untrusted_canonical_state_before_cli(
     )
 
     assert result.returncode != 0
-    tmux_log = Path(env["FAKE_TMUX_LOG"])
-    assert not tmux_log.exists() or "\x1cnew-session\x1c" not in tmux_log.read_text(
-        encoding="utf-8"
-    )
+    provider_record = Path(env["PROVIDER_RECORD"])
+    assert not provider_record.exists()
     assert "server-owner-token" not in result.stdout + result.stderr
     if failure_mode == "prepare_failure":
         assert "fresh Codex history binding expectation" in result.stderr
@@ -1131,10 +1135,8 @@ def test_explicit_codex_handoff_is_consumed_only_after_success(
         assert result.returncode != 0
         assert handoff.is_file() and sidecar.is_file()
         assert not canonical_token.exists() and not state_path.exists()
-        tmux_log = Path(env["FAKE_TMUX_LOG"])
-        assert not tmux_log.exists() or "\x1cnew-session\x1c" not in tmux_log.read_text(
-            encoding="utf-8"
-        )
+        provider_record = Path(env["PROVIDER_RECORD"])
+        assert not provider_record.exists()
 
 
 def test_metadata_without_hook_becomes_unconfirmed_after_grace(binding_env) -> None:
@@ -1955,8 +1957,7 @@ def test_deck_new_agent_handoff_reaches_recorder_and_reader(
     # This handoff/recorder test isolates launch policy, which has real-process
     # integration coverage in test_spawn_child_codex_bin.py.
     monkeypatch.setattr(server.codex_models, "resolve_launcher", lambda: server.codex_models.LauncherPolicy())
-    from _legacy_dashboard_transport import install_legacy_transport
-    install_legacy_transport(monkeypatch, tmp_path, server, lambda *a, **kw: subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(server, "_terminal_status", lambda name: "live" if name == AGENT and launched else "absent")
     with monkeypatch.context() as process_patch:
         process_patch.setattr(
             server.subprocess, "Popen", lambda args, **_kwargs: launched.append(args)

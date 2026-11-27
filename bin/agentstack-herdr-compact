@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Confirm and submit /compact to the currently bound legacy child terminal."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'lib'))
+from herdr_agent_bindings import BindingError
+from herdr_runtime import HerdrError
+from legacy_herdr_targets import LegacyTargets
+from pane_submission import HerdrEditor, submit_terminal
+from runtime_herdr import compact_readiness, compact_refusal
+
+
+def report(value):
+    print(json.dumps(value, ensure_ascii=False))
+
+
+def observe(editor, target):
+    frame = editor.capture()
+    observation = editor.last_observation
+    if frame is None or observation is None:
+        raise BindingError('HERDR_EDITOR_UNAVAILABLE')
+    readiness = compact_readiness('\n'.join(observation.lines), frame.editor)
+    refusal = compact_refusal(readiness)
+    if refusal is None and (not frame.empty or not frame.bracketed or frame.scrolled
+                            or observation.foreground_process_group_id is None):
+        refusal = 'HERDR_TARGET_INPUT_NOT_EMPTY' if frame.draft else 'HERDR_EDITOR_UNAVAILABLE'
+    evidence = [target.identity, observation.revision, observation.foreground_process_group_id,
+                observation.cursor_x, observation.cursor_y, observation.lines]
+    digest = hashlib.sha256(json.dumps(evidence, ensure_ascii=False).encode()).hexdigest()
+    return {**readiness, 'refusal': refusal, 'state_digest': digest}
+
+
+def run(targets, name, expected, *, editor_factory=HerdrEditor):
+    target = targets.lookup(name)
+    project = os.environ.get('AGENTSTACK_PROJECT_KEY')
+    caller = os.environ.get('AGENT_NAME')
+    if (target is None or not project or target.binding['project_key'] != project
+            or not caller or target.binding['launch_env'].get('PARENT_AGENT') != caller):
+        report({'ok': False, 'reason': 'HERDR_TARGET_NOT_OWNED'})
+        return 2
+
+    def admit():
+        return targets.still_current(target)
+
+    editor = editor_factory(targets.client, target.target, admit=admit)
+    observed = observe(editor, target)
+    if expected is None:
+        report({'ok': True, **observed})
+        return 0
+    refusal = observed['refusal'] or ('HERDR_TARGET_STATE_CHANGED' if expected != observed['state_digest'] else None)
+    if refusal:
+        report({'ok': False, 'reason': refusal})
+        return 2
+
+    def confirm_before_write(*, resuming):
+        if resuming or not admit():
+            return False
+        checked = observe(editor, target)
+        return checked['refusal'] is None and checked['state_digest'] == expected
+
+    reasons = []
+    result = submit_terminal(editor, admit, '/compact', operator=True,
+                             on_wait=reasons.append, claim_handoff=confirm_before_write)
+    if result == 'accepted':
+        report({'ok': True, 'status': 'submitted'})
+        return 0
+    if reasons == ['prior_delivery_unconfirmed']:
+        report({'ok': False, 'reason': 'HERDR_TARGET_STATE_CHANGED'})
+        return 2
+    report({'ok': False, 'status': result, 'reason': reasons[-1] if reasons else 'HERDR_EDITOR_UNAVAILABLE'})
+    return 3 if result == 'unknown' else 2
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('child')
+    parser.add_argument('--confirm-state-digest')
+    args = parser.parse_args()
+    try:
+        return run(LegacyTargets(), args.child, args.confirm_state_digest)
+    except (BindingError, HerdrError, OSError, RuntimeError, ValueError):
+        report({'ok': False, 'reason': 'HERDR_TARGET_UNAVAILABLE'})
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -31,6 +31,7 @@ from test_spawn_child_embed_task import (  # noqa: E402
     _enable_fake_codex_profile,
     _executable,
     _fake_launch_env,
+    isolated_herdr_socket,
 )
 
 
@@ -44,8 +45,7 @@ def _spawn(env: dict, args: list[str]) -> subprocess.CompletedProcess:
 
 
 def _launched(env: dict) -> bool:
-    log = pathlib.Path(env["FAKE_TMUX_LOG"])
-    return log.exists() and "new-session" in log.read_text(encoding="utf-8")
+    return pathlib.Path(env["PROVIDER_RECORD"]).is_file()
 
 
 def _codex_child(tmp_path: pathlib.Path, name: str, *extra: str, profile: bool = True) -> tuple[dict, list[str]]:

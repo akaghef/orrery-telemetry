@@ -59,10 +59,9 @@ class ProxyConfig:
     endpoint: str
     bearer_token: str | None = None
     bootstrap_wait_seconds: float = 1.0
-    # Direct binding (no Codex App Bridge). A launcher that already knows which
-    # agent this process serves names it here; this is what gives a
-    # tmux-spawned Claude Code child an authenticated connection of its own
-    # without the child ever seeing its token.
+    # Direct binding (no Codex App Bridge). The launcher names the agent here
+    # so the terminal-spawned child gets its own authenticated connection
+    # without seeing its token.
     agent_name: str | None = None
     project_key: str | None = None
     token_file: Path | None = None
@@ -448,7 +447,7 @@ class AgentStackProxy:
         """Bind this process to an agent the launcher already registered.
 
         The Codex App path discovers its binding through the Bridge daemon's
-        identity store. A tmux-spawned child has no Bridge, but its parent
+        identity store. A terminal-spawned child has no Bridge, but its parent
         pre-registered it and holds its owner token, so the launcher can state
         the binding outright. The token stays in this process; the agent on the
         other end of stdio never sees it.

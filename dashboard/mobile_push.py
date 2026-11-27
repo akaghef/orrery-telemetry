@@ -60,7 +60,7 @@ def project_roster(raw):
     for source, agent in zip(raw['agents'],projected):
         # Legacy Mail reserves names permanently; its roster has no I/A.
         # Keep choices by that canonical name, but reset observations whenever
-        # the tmux creation generation changes. Fresh uses its actual I/A.
+        # the Herdr creation generation changes. Fresh uses its actual I/A.
         if identity(agent) is None:
             scope=source.get('project_key')
             agent['_push_id']=digest(['legacy',scope if isinstance(scope,str) else None,agent['name']])

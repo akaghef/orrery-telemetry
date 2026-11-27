@@ -1,4 +1,4 @@
-"""Real standard launcher, synthetic preregistration/pane; no provider or Mail."""
+"""Standard launcher and live Herdr terminal with a fixture harness provider."""
 import json
 import os
 from pathlib import Path
@@ -7,10 +7,13 @@ import sys
 
 import pytest
 
-from test_spawn_child_embed_task import _fake_launch_env, _codex_handoff, _executable, SPAWN, ROOT
+from test_spawn_child_embed_task import (
+    _fake_launch_env, _codex_handoff, _executable, isolated_herdr_socket, SPAWN, ROOT,
+)
+from _herdr_fixture import wait_until
 
 
-def fixture(tmp_path, *, gone=False, harness='dsh'):
+def fixture(tmp_path, *, unavailable=False, harness='dsh', exit_code=None):
     env,work=_fake_launch_env(tmp_path,codex=False)
     token=_codex_handoff(tmp_path,'HarnessChild')
     binding=Path(str(token)+'.binding.json')
@@ -22,7 +25,27 @@ def fixture(tmp_path, *, gone=False, harness='dsh'):
     env['AGENTSTACK_MCP_PROXY']=str(proxy)
     fake=tmp_path/'harness-fixture.py'
     generator=tmp_path/'generator.py'
-    generator.write_text("import argparse,json,os\np=argparse.ArgumentParser();p.add_argument('--input');p.add_argument('--out');a=p.parse_args();v=json.load(open(a.input));json.dump({'argv':['/usr/bin/true'],'env':{},'cwd':v['cwd']},open(a.out,'w'));os.chmod(a.out,0o600)\n")
+    provider=tmp_path/'fixture-provider.py'
+    receipt=tmp_path/'provider-received.json'
+    provider.write_text(f"""import json, os, time
+from pathlib import Path
+receipt = Path({str(receipt)!r})
+temporary = receipt.with_suffix('.tmp')
+temporary.write_text(json.dumps(dict(cwd=os.getcwd(), retention=os.getenv('AGENTSTACK_CHILD_RESUME_RETENTION_DAYS'))))
+temporary.replace(receipt)
+{'time.sleep(120)' if exit_code is None else f'raise SystemExit({exit_code})'}
+""")
+    generator.write_text(f"""import argparse, json, os, sys
+parser = argparse.ArgumentParser()
+parser.add_argument('--input')
+parser.add_argument('--out')
+args = parser.parse_args()
+with open(args.input) as source:
+    spec = json.load(source)
+with open(args.out, 'w') as target:
+    json.dump(dict(argv=[sys.executable, {str(provider)!r}], env={{}}, cwd=spec['cwd']), target)
+os.chmod(args.out, 0o600)
+""")
     fake.write_text('import sys,runpy\nfrom pathlib import Path\nsys.path.insert(0,sys.argv[1]);script=Path(sys.argv.pop(1))/"harness_child.py"\nif sys.argv[1]=="validate":raise SystemExit(0) # Synthetic static admission only.\nm=runpy.run_path(str(script));g=m["prepare"].__globals__;g["selection"]=lambda *a:{"python":sys.executable};g["config_generator"]=lambda *a:Path('+repr(str(generator))+')\nraise SystemExit(m["main"]())\n')
     wrapper=tmp_path/'helper-wrapper.py'
     wrapper.write_text('import os,sys\nos.execv(sys.executable,[sys.executable,'+repr(str(fake))+','+repr(str(ROOT/'hooks'))+',*sys.argv[1:]])\n')
@@ -30,10 +53,8 @@ def fixture(tmp_path, *, gone=False, harness='dsh'):
     env['AGENTSTACK_PYTHON']=sys.executable
     manifest=tmp_path/'manifest.json';manifest.write_text('{}')
     env['AGENTSTACK_MANAGED_SPAWN_CONFIG']=str(manifest)
-    tmux=tmp_path/'bin/tmux';text=tmux.read_text()
-    if gone:
-        text=text.replace('has-session) [[ -f "$FAKE_TMUX_ALIVE" ]]', "has-session) printf \"can't find session: HarnessChild\\n\" >&2; exit 1")
-    tmux.write_text(text)
+    if unavailable:
+        env['AGENTSTACK_HERDR_BIN']='/usr/bin/false'
     for program in ('claude','codex'):
         _executable(tmp_path/'bin'/program,'#!/bin/sh\nprintf called > '+str(tmp_path/'forbidden-native-probe')+'\nexit 91\n')
     return env,work,token
@@ -69,12 +90,13 @@ def test_standard_preregistered_harness_reuses_binding_proxy_and_real_workdir(tm
     assert not (tmp_path/'forbidden-native-probe').exists()
     assert not token.exists() and not Path(str(token)+'.binding.json').exists()
     assert not (Path(env['AGENTSTACK_RUNTIME_DIR'])/'child-agents/.HarnessChild.registration-pending.json').exists()
-    assert '/usr/bin/true' in Path(env['FAKE_TMUX_LOG']).read_text()
-    assert 'AGENTSTACK_CHILD_RESUME_RETENTION_DAYS=0' in Path(env['FAKE_TMUX_LOG']).read_text()
+    receipt=tmp_path/'provider-received.json'
+    wait_until(receipt.is_file)
+    assert json.loads(receipt.read_text()) == {'cwd':str(work.resolve()), 'retention':'0'}
 
 
 def test_failed_harness_start_keeps_identity_and_handoff_when_cleanup_unconfirmed(tmp_path):
-    env,work,token=fixture(tmp_path,gone=True)
+    env,work,token=fixture(tmp_path,unavailable=True)
     result=subprocess.run(['/bin/bash',str(SPAWN),'--pre-registered','HarnessChild','--child-token-file',str(token),
         '--harness','dsh','--backend','strata','--model','formal-model','--standalone','',str(work)],
         env=env,cwd=ROOT,text=True,capture_output=True,timeout=25)
@@ -83,7 +105,8 @@ def test_failed_harness_start_keeps_identity_and_handoff_when_cleanup_unconfirme
     state=Path(env['AGENTSTACK_RUNTIME_DIR'])/'child-agents/HarnessChild.json'
     assert state.exists() and json.loads(state.read_text())['harness_state_dir']
     assert 'cleanup unconfirmed' in result.stderr
-    assert 'kill-session' not in Path(env['FAKE_TMUX_LOG']).read_text()
+    assert not Path(env['AGENTSTACK_HERDR_SOCKET']).exists()
+    assert not (tmp_path/'provider-received.json').exists()
 
 
 @pytest.mark.parametrize('flags',[
@@ -91,12 +114,12 @@ def test_failed_harness_start_keeps_identity_and_handoff_when_cleanup_unconfirme
  ['--harness','dsh','--backend','strata','--codex'],
  ['--harness','dsh','--backend','strata','--tools','browser'],
 ])
-def test_bad_harness_flags_stop_before_any_registration_or_tmux(tmp_path,flags):
+def test_bad_harness_flags_stop_before_any_registration_or_terminal(tmp_path,flags):
     env,work=_fake_launch_env(tmp_path,codex=False)
     result=subprocess.run(['/bin/bash',str(SPAWN),*flags,'--model','formal-model','--unsafe-no-resources','task',str(work)],
         env=env,cwd=ROOT,text=True,capture_output=True,timeout=10)
     assert result.returncode!=0
-    assert not Path(env['FAKE_TMUX_LOG']).exists()
+    assert not Path(env['AGENTSTACK_HERDR_SOCKET']).exists()
 
 
 @pytest.mark.parametrize('harness,explicit,overrides,expected', [
@@ -146,7 +169,6 @@ def test_harness_resolves_installer_default_tools(tmp_path, harness, explicit, o
 
 @pytest.mark.parametrize('stop_fails,start_pending', [(False, False), (True, False), (False, True)])
 def test_interrupted_native_stops_before_remote_cleanup_and_keeps_unknown(tmp_path, stop_fails, start_pending):
-    import shlex
     text = SPAWN.read_text()
     start = text.index('\ncleanup_harness_failure() {') + 1
     function = text[start:text.index('\n}\n', start) + 3]
@@ -159,15 +181,12 @@ CHILD_NAME=HarnessChild
 SPAWN_TRAP_SESSION=HarnessChild
 PRE_REGISTERED_ADOPTION_PENDING=false
 cleanup_worktree() { printf 'worktree\n' >> "$TRACE"; }
-tmux() {
- case "$1" in
- kill-session)
-   printf 'stop\n' >> "$TRACE"
-   [[ "$STOP_FAILS" == false ]] || return 1
-   kill "$NATIVE_PID" || return 1
-   return 0 ;;
- has-session) [[ -f "$TRACE" ]] && return 1; return 0 ;;
- esac
+ags_child_terminal_exists() { [[ ! -f "$TRACE" ]]; }
+ags_bound_terminal() {
+ [[ "$1 $2" == 'close HarnessChild' ]] || return 2
+ printf 'stop\n' >> "$TRACE"
+ [[ "$STOP_FAILS" == false ]] || return 1
+ kill "$NATIVE_PID"
 }
 trap cleanup_harness_failure EXIT
 trap 'exit 143' TERM
@@ -200,9 +219,8 @@ kill -TERM $$
 
 def test_native_early_exit_is_not_ready_while_cleanup_is_still_running(tmp_path):
     import time
-    env, work, token = fixture(tmp_path)
-    generator = tmp_path / 'generator.py'
-    generator.write_text(generator.read_text().replace("['/usr/bin/true']", "['/bin/sh','-c','exit 17']"))
+    env, work, token = fixture(tmp_path, exit_code=17)
+    _executable(tmp_path / 'bin/sleep', '#!/bin/bash\nexec /bin/sleep "$@"\n')
     product = tmp_path / 'pane-product'; (product / 'hooks').mkdir(parents=True)
     cleanup_started = tmp_path / 'cleanup-started'; cleanup_done = tmp_path / 'cleanup-done'
     cleanup_release = tmp_path / 'cleanup-release'
@@ -213,15 +231,6 @@ def test_native_early_exit_is_not_ready_while_cleanup_is_still_running(tmp_path)
     helper = tmp_path / 'harness-fixture.py'
     helper.write_text(helper.read_text().replace('raise SystemExit(m["main"]())',
         'if sys.argv[1]=="command":g["ROOT"]=Path(' + repr(str(product)) + ')\nraise SystemExit(m["main"]())'))
-    tmux = tmp_path / 'bin/tmux'; text = tmux.read_text()
-    # Execute the real generated pane command, including its early-exit marker
-    # and deliberately slow cleanup; this remains a fake tmux, not a server.
-    text = text.replace('case "${1:-}" in\n',
-        'if [[ "${1:-}" == new-session ]]; then\n'
-        ' /bin/bash -c "${!#}" >/dev/null 2>&1 &\n'
-        ' for ((i=0; i<200; i++)); do [[ -e ' + str(cleanup_started) + ' ]] && break; /bin/sleep 0.01; done\n'
-        'fi\ncase "${1:-}" in\n', 1)
-    tmux.write_text(text)
     try:
         result = subprocess.run(['/bin/bash', str(SPAWN), '--pre-registered', 'HarnessChild',
             '--child-token-file', str(token), '--harness', 'dsh', '--backend', 'strata',
@@ -242,7 +251,6 @@ def test_native_early_exit_is_not_ready_while_cleanup_is_still_running(tmp_path)
 
 @pytest.mark.parametrize('case', ['connection-denied', 'session-absent', 'native-ended', 'other-error'])
 def test_failure_cleanup_distinguishes_absent_session_from_unknown(tmp_path, case):
-    import shlex
     text = SPAWN.read_text()
     start = text.index('\ncleanup_harness_failure() {') + 1
     function = text[start:text.index('\n}\n', start) + 3]
@@ -259,15 +267,12 @@ HARNESS_START_PENDING=false
 PRE_REGISTERED_ADOPTION_PENDING=true
 finish_child_registration() { printf 'finish\n' >> "$TRACE"; }
 cleanup_worktree() { printf 'worktree\n' >> "$TRACE"; }
-tmux() {
- if [[ "$1" == has-session ]]; then
-   if [[ "$CASE" == session-absent ]]; then printf "can't find session: HarnessChild\n" >&2
-   else printf 'error connecting to /fixture/tmux.sock (Permission denied)\n' >&2; fi
-   [[ "$CASE" != other-error ]] || return 2
-   return 1
- fi
- printf 'unexpected kill\n' >> "$TRACE"; return 1
+ags_child_terminal_exists() {
+ [[ "$CASE" != session-absent ]] || return 1
+ [[ "$CASE" != other-error ]] || return 2
+ return 3
 }
+ags_bound_terminal() { printf 'unexpected close\n' >> "$TRACE"; return 1; }
 cleanup_harness_failure
 '''
     result = subprocess.run(['/bin/bash', '-c', script], capture_output=True, text=True,

@@ -84,6 +84,34 @@ mcp_merge_tool = pathlib.Path(sys.argv[5]).expanduser()
 
 data = json.loads(manifest_path.read_text(encoding="utf-8"))
 
+
+def require_stopped_terminal_for_purge():
+    terminal = data.get("terminal_runtime")
+    if not purge_data or terminal is None:
+        return
+    install = manifest_path.parent
+    executable = install / "bin/agentstack-herdr"
+    endpoints = [pathlib.Path(raw) for raw in terminal["sockets"]]
+    interpreter = pathlib.Path(terminal["interpreter"])
+    if (terminal.get("backend") != "herdr" or not endpoints
+            or any(not endpoint.is_absolute() for endpoint in endpoints) or not interpreter.is_absolute()):
+        raise SystemExit("refusing to purge an unverifiable terminal runtime")
+    for endpoint in endpoints:
+        try:
+            result = subprocess.run([str(interpreter), str(executable), "--socket", str(endpoint), "status"],
+                                    capture_output=True, text=True, timeout=10)
+            stopped = result.returncode == 3 and json.loads(result.stdout).get("status") == "not-running"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            stopped = False
+        if not stopped:
+            message = f"refusing to purge while the Herdr runtime is running or unverified ({endpoint})"
+            if not dry_run:
+                raise SystemExit(message)
+            print(f"DRY-RUN: {message}", file=sys.stderr)
+
+
+require_stopped_terminal_for_purge()
+
 def say(action, path):
     prefix = "DRY-RUN would" if dry_run else "will"
     print(f"{prefix} {action}: {path}")

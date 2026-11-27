@@ -5,16 +5,17 @@ import json
 import os
 from pathlib import Path
 import runpy
-import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from agentstack_mail import fresh_delivery as delivery
 from agentstack_mail.fresh_client import FreshBoundClient
 from agentstack_mail.fresh_launch import identity, record_session
 from agentstack_mail.fresh_runtime import _read_private, _write_private
@@ -59,66 +60,83 @@ def replace(path,value):
 async def setup(client,tmp_path,monkeypatch,*,ended=False):
     run,row=await prepared_route(client,tmp_path,monkeypatch)
     intent=_read_private(run/'intent.json');intent['cwd']=str(tmp_path);replace(run/'intent.json',intent)
-    commands,tmux,processes=mocked_os(monkeypatch)
-    tmux['Transport'].binary='/fixture/tmux'
-    tmux['Transport'].argv=property(lambda self:[self.binary,'-S',str(self.path)])
-    old=processes['belongs_to']
-    processes['belongs_to']=lambda child,parent,uid,**kw:(child,parent)==(100,100) or old(child,parent,uid,**kw)
-    if ended:_write_private(run/'ended.json',dict(launch_id=row['launch_id'],exit_code=0))
-    return run,row,commands,tmux,processes
+    commands,transport,processes=mocked_os(monkeypatch)
+    if ended:
+        _write_private(run/'ended.json',dict(launch_id=row['launch_id'],exit_code=0))
+        processes['process_snapshot']=lambda **kw:{}
+        monkeypatch.setenv('AGENTSTACK_FRESH_DASHBOARD_SOCKET','/private/tmp/fixture-only.sock')
+    return run,row,commands,transport,processes
+
+
+def native_socket_identity(path):
+    parent=path.parent.lstat();socket=path.lstat()
+    return [parent.st_dev,parent.st_ino,socket.st_dev,socket.st_ino]
 
 
 @asynccontextmanager
 async def cleanup_fixture(tmp_path,monkeypatch):
     async with live(tmp_path) as (runtime,people,client,_):
-        run,row,calls,tmux,processes=await setup(client,tmp_path,monkeypatch,ended=True)
+        run,row,calls,transport,processes=await setup(client,tmp_path,monkeypatch,ended=True)
         operator=await FreshBoundClient.prepare(runtime.root/'config.json',people[1]['binding_path'],
             client.context['endpoint'],client_id=str(uuid4()))
         socket=tmp_path/'private.sock';socket.touch()
-        row=dict(row,socket_path=str(socket));replace(run/'tmux.json',row)
-        state=dict(present=True,attached=False,failure=False,provider=False,changed=False)
-        tmux['validate_socket']=lambda path:(11,22)
+        row=dict(row,socket_path=str(socket),socket_identity=native_socket_identity(socket))
+        replace(run/delivery.ROUTE_FILE,row)
+        state=dict(present=False,attached=None,epoch_changed=False,provider=False,changed=False,reads_before_failure=None)
         processes['process_snapshot']=lambda **kw:({100:(1,os.getuid(),'wrong' if state['changed'] else 'pane-birth')}
-            if state['present'] else {})|({102:(100,os.getuid(),'provider-birth')} if state['provider'] else {})|{999:(1,os.getuid(),'unrelated')}
-        def command(self,*args,**kwargs):
-            calls.append((args,kwargs))
-            stdout=''
-            if args[0]=='list-panes':stdout='$1\t%2\t100\t0\tzsh\n' if state['present'] else ''
-            if args[0]=='list-clients':stdout='$1\n' if state['attached'] else ''
-            if args[0]=='kill-pane':
-                from agentstack_mail.fresh_launch import operation
-                with pytest.raises(B1Error,match='FRESH_LAUNCH_BUSY'):
-                    with operation(run.parent.parent):pass
-                if not state['failure']:state['present']=False
-            return subprocess.CompletedProcess(args,1 if args[0]=='kill-pane' and state['failure'] else 0,stdout,'')
-        monkeypatch.setattr(tmux['Transport'],'command',command)
-        yield runtime,people,client,operator,run,row,calls,tmux,processes,state
+            if state['present'] or state['changed'] else {})|(
+            {102:(100,os.getuid(),'provider-birth')} if state['provider'] else {})|{999:(1,os.getuid(),'unrelated')}
+        cls=transport['HerdrClient']
+        def epoch(self):
+            identity=native_socket_identity(self.path)
+            if state['epoch_changed']:identity[-1]+=1
+            return tuple(identity),90,'server-birth'
+        def inventory(self,**kwargs):
+            calls.append((('snapshot',),kwargs))
+            cap=state['reads_before_failure']
+            if cap is not None and len(calls)>cap:raise RuntimeError('fixture observation lost')
+            return {'panes':[dict(terminal_id=row['terminal_id'])] if state['present'] else [],
+                    'terminal_attachments':{row['terminal_id']:state['attached']} if state['present'] else {}}
+        def process_info(self,pane_id,**kwargs):
+            return {'foreground_processes':[dict(pid=100,name='zsh')]}
+        def attachment_status(self,target,**kwargs):
+            return state['attached']
+        def close_when_detached(self,target,**kwargs):
+            calls.append((('close',target.terminal_id),kwargs))
+            assert target.terminal_id==row['terminal_id']
+            if state['attached'] is not False:raise RuntimeError('still attached')
+            state['present']=False
+        monkeypatch.setattr(cls,'epoch',property(epoch))
+        monkeypatch.setattr(cls,'snapshot',inventory,raising=False)
+        monkeypatch.setattr(cls,'process_info',process_info,raising=False)
+        monkeypatch.setattr(cls,'attachment_status',attachment_status,raising=False)
+        monkeypatch.setattr(cls,'close_when_detached',close_when_detached,raising=False)
+        yield runtime,people,client,operator,run,row,calls,transport,processes,state
 
 
-@pytest.mark.parametrize('mode',['both','retire','tmux'])
+@pytest.mark.parametrize('mode',['both','retire','terminal'])
 def test_host_cleanup_same_identity_effects_and_exactly_once(tmp_path,monkeypatch,mode):
     async def scenario():
         async with cleanup_fixture(tmp_path,monkeypatch) as (runtime,people,client,operator,run,row,calls,*_):
             target=Targets(operator,ROOT);query=dict(mail_instance_id=runtime.config['instance_id'],mail_agent_id=people[0]['agent_id'])
             result=await target.cleanup(query,mode=mode)
             assert result['ok'] and result['execution']=='completed'
-            assert result['effects']['tmux']==('not_requested' if mode=='retire' else 'pane_removed')
-            assert result['effects']['retire']==('not_requested' if mode=='tmux' else 'retired')
+            assert result['effects']['terminal']==('not_requested' if mode=='retire' else 'already_absent')
+            assert result['effects']['retire']==('not_requested' if mode=='terminal' else 'retired')
             before=len(calls);assert await target.cleanup(query,mode=mode)==result
             assert len(calls)==before
-            if mode!='tmux':
+            if mode!='terminal':
                 with pytest.raises(B1Error,match='TARGET_RETIRED'):await target.select(query)
             assert not any(args[0]=='kill-session' for args,kw in calls)
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('damage',['attached','provider','changed','not_ended','unknown_socket','own_operator'])
+@pytest.mark.parametrize('damage',['present','provider','changed','not_ended','epoch_changed','own_operator'])
 def test_cleanup_rejects_unproven_or_attached_target_before_effect(tmp_path,monkeypatch,damage):
     async def scenario():
         async with cleanup_fixture(tmp_path,monkeypatch) as (runtime,people,client,operator,run,row,calls,tmux,processes,state):
             if damage in state:state[damage]=True
             if damage=='not_ended':(run/'ended.json').unlink()
-            if damage=='unknown_socket':tmux['validate_socket']=lambda path:(33,44)
             if damage=='own_operator':operator=client
             before=await snapshot(runtime)
             if damage=='own_operator':
@@ -133,13 +151,71 @@ def test_cleanup_rejects_unproven_or_attached_target_before_effect(tmp_path,monk
 def test_cleanup_partial_retire_survives_unknown_kill_without_resend(tmp_path,monkeypatch):
     async def scenario():
         async with cleanup_fixture(tmp_path,monkeypatch) as (runtime,people,client,operator,run,row,calls,tmux,processes,state):
-            state['failure']=True;targets=Targets(operator,ROOT)
+            state['reads_before_failure']=2;targets=Targets(operator,ROOT)
             result=await targets.cleanup(dict(session='Alpha'))
-            assert not result['ok'] and result['effects']==dict(retire='retired',tmux='unknown')
+            assert not result['ok'] and result['effects']==dict(retire='retired',terminal='not_attempted')
             count=len(calls);assert await targets.cleanup(dict(session='Alpha'))==result
             assert len(calls)==count
-            assert len([a for a,k in calls if a[0]=='kill-pane'])==1
+            assert sum(a[0]=='snapshot' for a,k in calls)==3
             with pytest.raises(B1Error,match='TARGET_RETIRED'):await targets.select(dict(session='Alpha'))
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('attach_race',[False,True])
+def test_cleanup_calls_native_fenced_close_only_for_detached_shell(tmp_path,monkeypatch,attach_race):
+    async def scenario():
+        async with cleanup_fixture(tmp_path,monkeypatch) as (runtime,people,client,operator,run,row,calls,herdr,processes,state):
+            state.update(present=True,attached=False)
+            if attach_race:
+                close=herdr['HerdrClient'].close_when_detached
+                def attached_during_close(self,target,**kw):
+                    state['attached']=True
+                    return close(self,target,**kw)
+                monkeypatch.setattr(herdr['HerdrClient'],'close_when_detached',attached_during_close)
+            targets=Targets(operator,ROOT);query=dict(session='Alpha')
+            result=await targets.cleanup(query)
+            assert result['effects']['retire']=='retired'
+            assert result['ok'] is not attach_race and state['present'] is attach_race
+            assert result['effects']['terminal']==('unknown' if attach_race else 'closed')
+            assert sum(args[0]=='close' for args,_ in calls)==1
+            assert await targets.cleanup(query)==result
+            assert sum(args[0]=='close' for args,_ in calls)==1
+    asyncio.run(scenario())
+
+
+def test_real_herdr_fresh_cleanup_closes_only_the_recorded_detached_shell(tmp_path,monkeypatch):
+    """The Mail authority is real and the terminal effect uses native Herdr."""
+    from test_fresh_child import private_herdr
+
+    async def scenario():
+        async with live(tmp_path) as (runtime,people,client,_):
+            run,route=await prepared_route(client,tmp_path,monkeypatch)
+            operator=await FreshBoundClient.prepare(runtime.root/'config.json',people[1]['binding_path'],
+                client.context['endpoint'],client_id=str(uuid4()))
+            with private_herdr() as herdr:
+                old=herdr.launch('ended fixture shell',tmp_path,['/bin/bash','--noprofile','--norc','-i'])
+                neighbor=herdr.launch('neighbor shell',tmp_path,['/bin/bash','--noprofile','--norc','-i'])
+                # Two disposable provider job roles are already gone when
+                # cleanup begins. The surviving target is the exact idle shell.
+                with subprocess.Popen(['/usr/bin/true']) as runner:
+                    runner.wait(timeout=5)
+                with subprocess.Popen(['/usr/bin/true']) as provider:
+                    provider.wait(timeout=5)
+                route.update(socket_path=str(herdr.path),socket_identity=list(old.socket_identity),
+                    server_pid=old.server_pid,server_start=old.server_start,terminal_id=old.terminal_id,
+                    pane=dict(pid=old.pid),pane_process_start=old.process_start,
+                    runner=dict(pid=runner.pid,process_start='fixture-ended-runner'),
+                    provider=dict(pid=provider.pid,process_start='fixture-ended-provider'))
+                replace(run/delivery.ROUTE_FILE,route)
+                _write_private(run/'ended.json',dict(launch_id=run.name,exit_code=0))
+                targets=Targets(operator,ROOT)
+                selected=await targets.select_managed(dict(session='Alpha'))
+                display=targets.display_snapshot([selected],deadline=time.monotonic()+5)
+                assert display[client.context['mail_agent_id']]==dict(category='finished',running=False,attached=False)
+                result=await targets.cleanup(dict(session='Alpha'),mode='terminal')
+                assert result['ok'] and result['effects']['terminal']=='closed',result
+                terminals={pane['terminal_id'] for pane in herdr.snapshot()['panes']}
+                assert old.terminal_id not in terminals and neighbor.terminal_id in terminals
     asyncio.run(scenario())
 
 
@@ -150,18 +226,17 @@ def test_real_handler_cleanup_and_existing_pc_predicates(tmp_path,monkeypatch):
             with dashboard(operator,backend,monkeypatch,tmp_path) as (_,request):
                 code,roster=await asyncio.to_thread(request,'/api/agents')
                 a=next(a for a in roster['agents'] if a['name']=='Alpha')
-                assert code==200 and a['category']=='finished' and a['attached'] is False
+                assert code==200 and a['category']=='gone' and a['attached'] is False
                 page=(ROOT/'dashboard/index.html').read_text()
                 start=page.index('function canKill(');end=page.index('\n',start)
                 script=page[start:end]+'\nconst a='+json.dumps(a)+';if(!canKill(a)||a.running)process.exit(1);'
                 node=shutil.which('node');assert node, 'node is required to check the dashboard predicate'
                 checked=await asyncio.to_thread(subprocess.run,[node,'-e',script],capture_output=True,text=True,timeout=15)
                 assert checked.returncode==0,checked.stderr
-                state['attached']=True
+                state['present']=True
                 code,rejected=await asyncio.to_thread(request,'/api/kill',dict(session='Alpha'))
-                assert code==409 and rejected['error_code']=='FRESH_CLEANUP_ATTACHED'
-                assert 'Close the attached' in rejected['error']
-                state['attached']=False
+                assert code==409 and rejected['error_code']=='FRESH_CLEANUP_ATTACHMENT_UNKNOWN'
+                state['present']=False
                 code,result=await asyncio.to_thread(request,'/api/kill',dict(session='Alpha'))
                 assert code==200 and result['ok']
     asyncio.run(scenario())
@@ -179,18 +254,17 @@ def test_display_batch_limits_sockets_and_snapshots_and_never_grants_cleanup(tmp
             for index in range(128):
                 path=tmp_path/('batch-'+str(index%3)+'.sock');path.touch(exist_ok=True)
                 chosen.append(selected_copy(selected,client=SimpleNamespace(context=dict(mail_agent_id=index+1)),
-                    route=dict(row,socket_path=str(path))))
+                    route=dict(row,socket_path=str(path),socket_identity=native_socket_identity(path))))
             facts=target.display_snapshot(chosen,deadline=time.monotonic()+1)
             assert len(observed)==2
-            assert sum(a[0]=='list-panes' for a,k in calls)==2
-            assert sum(a[0]=='list-clients' for a,k in calls)==2
-            assert facts and all(v['category']=='finished' for v in facts.values())
+            assert sum(a[0]=='snapshot' for a,k in calls)==2
+            assert facts and all(v['category']=='gone' for v in facts.values())
             assert 3 not in facts  # Third socket remains explicitly unobserved.
             count=(len(observed),len(calls))
             assert target.display_snapshot(chosen,deadline=time.monotonic()-1)=={}
             assert count==(len(observed),len(calls))
-            state['attached']=True
-            with pytest.raises(B1Error,match='FRESH_CLEANUP_ATTACHED'):
+            state['present']=True
+            with pytest.raises(B1Error,match='FRESH_CLEANUP_ATTACHMENT_UNKNOWN'):
                 await target.cleanup(dict(session='Alpha'))
             assert not any(a[0]=='kill-pane' for a,k in calls)
     asyncio.run(scenario())
@@ -211,15 +285,14 @@ def test_display_budget_and_failed_observations_stay_unknown(tmp_path,monkeypatc
                 if damage=='uid':value[100]=(1,os.getuid()+1,'pane-birth')
                 return value
             processes['process_snapshot']=snapshot
-            original_command=tmux['Transport'].command
-            def command(self,*args,**kw):
-                result=original_command(self,*args,**kw)
-                if args[0]=='list-panes':
-                    if damage=='deadline':clock[0]+=.3
-                    if damage=='malformed':result.stdout='unparseable row'
+            original=tmux['HerdrClient'].snapshot
+            def observed(self,**kw):
+                result=original(self,**kw)
+                if damage=='deadline':clock[0]+=.3
+                if damage=='malformed':result['panes']='unparseable terminal'
+                if damage=='socket_after':Path(row['socket_path']).unlink()
                 return result
-            monkeypatch.setattr(tmux['Transport'],'command',command)
-            if damage=='socket_after':tmux['validate_socket']=lambda p:(33,44)
+            monkeypatch.setattr(tmux['HerdrClient'],'snapshot',observed)
             monkeypatch.setattr(module,'time',SimpleNamespace(monotonic=lambda:clock[0]))
             started=time.monotonic();assert target.display_snapshot([selected],deadline=10.25)=={}
             elapsed=time.monotonic()-started
@@ -227,7 +300,7 @@ def test_display_budget_and_failed_observations_stay_unknown(tmp_path,monkeypatc
             if damage=='deadline':assert len(snapshots)==1 and len(calls)==1
             if damage=='ps_unavailable':assert not calls
             (tmp_path/'display-budget-proof.json').write_text(json.dumps(dict(synthetic_os=True,case=damage,
-                snapshots=len(snapshots),tmux_commands=len(calls),elapsed_ms=elapsed*1000,unknown=True)))
+                snapshots=len(snapshots),terminal_calls=len(calls),elapsed_ms=elapsed*1000,unknown=True)))
     asyncio.run(scenario())
 
 
@@ -245,11 +318,51 @@ def test_borrowed_runtime_rechecks_target_without_closing_owner(tmp_path,monkeyp
     asyncio.run(run())
 
 
+def test_existing_draft_allows_interaction_but_refuses_new_input(tmp_path,monkeypatch):
+    async def scenario():
+        async with live(tmp_path) as (runtime,_,client,_):
+            run,route=await prepared_route(client,tmp_path,monkeypatch)
+            _,transport,processes=mocked_os(monkeypatch,screen='❯ existing draft')
+            implementation=transport['HerdrClient']
+            native_target=implementation.target
+            process_snapshot=processes['process_snapshot']
+            observed=[]
+            snapshots=[]
+
+            def observe(self, *args, **kwargs):
+                target=native_target(self,*args,**kwargs)
+                observed.append(target)
+                return target
+
+            def observe_processes(**kwargs):
+                snapshot=process_snapshot(**kwargs)
+                snapshots.append(snapshot)
+                return snapshot
+
+            monkeypatch.setattr(implementation,'target',observe)
+            monkeypatch.setitem(processes,'process_snapshot',observe_processes)
+            targets=Targets(client,ROOT,runtime=runtime)
+            query={'session':'Alpha'}
+            with pytest.raises(B1Error,match='FRESH_TERMINAL_TARGET_NOT_READY'):
+                await targets.inspect(query,purpose='input')
+            observed.clear()
+            snapshots.clear()
+            proof=await targets.inspect(query,purpose='interaction')
+            assert len(observed)==1 and observed[0].terminal_id==route['terminal_id']
+            assert len(snapshots)==1 and set(snapshots[0]) >= {100,101,102}
+            assert proof['terminal']==dict(backend='herdr',**observed[0].as_dict())
+            assert await targets.inspect(query,purpose='interaction',expected=proof['revision'])==proof
+            _write_private(run/'ended.json',dict(launch_id=run.name,exit_code=0))
+            with pytest.raises(B1Error,match='FRESH_TERMINAL_TARGET_ENDED'):
+                await targets.inspect(query,purpose='interaction')
+    asyncio.run(scenario())
+
+
 def test_real_handler_capture_history_jump_exit_are_current_and_finite(tmp_path,monkeypatch):
     async def run_test():
         async with live(tmp_path) as (runtime,people,parent,_):
             run,row,commands,tmux,_=await setup(parent,tmp_path,monkeypatch)
-            mock_exit_composer(monkeypatch, row, tmux)
+            mock_exit_composer(monkeypatch)
             receipt=_read_private(run/'session.json');transcript=Path(receipt['transcript_path'])
             binding=_read_private(Path(parent.context['binding_path']))
             transcript.write_text(json.dumps(dict(type='assistant',message=dict(role='assistant',content=[
@@ -259,10 +372,10 @@ def test_real_handler_capture_history_jump_exit_are_current_and_finite(tmp_path,
             before=await snapshot(runtime);backend=Backend(parent.path,ROOT)
             opened=[]
             with dashboard(parent,backend,monkeypatch,tmp_path) as (module,request):
-                monkeypatch.setattr(module,'_open_terminal_tmux',lambda argv,title:opened.append((argv,title)) or dict(ok=True))
+                monkeypatch.setattr(module,'_open_terminal',lambda argv,title:opened.append((argv,title)) or dict(ok=True))
                 code,term=await asyncio.to_thread(request,'/api/term?session=Alpha&lines=1')
                 assert code==200 and term['content']=='❯ ' and term['mail_agent_id']==people[0]['agent_id']
-                assert commands[-1][0][-1]=='-40'
+                assert commands[-1]==(('read',),dict(source='recent-unwrapped',lines=40,ansi=True))
                 code,history=await asyncio.to_thread(request,'/api/history?session=Alpha&limit=2')
                 assert code==200 and history['shown']==1 and history['events'][0]['text'].startswith('Visible text [private]')
                 assert 'TOOL-' not in json.dumps(history) and str(parent.path) not in json.dumps(history)
@@ -270,13 +383,13 @@ def test_real_handler_capture_history_jump_exit_are_current_and_finite(tmp_path,
                 code,focused=await asyncio.to_thread(request,'/api/jump',dict(session='Alpha',open=True))
                 assert code==200 and focused['execution']=='active' and len(opened)==1
                 assert opened[0][0][0]=='env' and 'target-json' in opened[0][0]
-                assert not any(c[0][0]=='respawn-pane' for c in commands)
+                assert not any(c[0][0]=='launch' for c in commands)
                 code,exited=await asyncio.to_thread(request,'/api/exit',dict(session='Alpha'))
                 assert code==200 and exited['execution']=='accepted'
-                sent=sum(c[0][0]=='send-keys' for c in commands)
+                sent=sum(c[0][0]=='enter' for c in commands)
                 code,repeated=await asyncio.to_thread(request,'/api/exit',dict(session='Alpha'))
                 assert code==409 and repeated['execution']=='unknown'
-                assert sum(c[0][0]=='send-keys' for c in commands)==sent==1
+                assert sum(c[0][0]=='enter' for c in commands)==sent==1
                 for payload in (dict(session='Alpha',socket_path='/other'),dict(session='Alpha',open='true'),
                                 dict(session='Alpha',mail_instance_id='0'*32,mail_agent_id=people[0]['agent_id'])):
                     code,error=await asyncio.to_thread(request,'/api/jump',payload)
@@ -433,252 +546,196 @@ def test_changed_current_identity_or_os_facts_refuse_before_capture(tmp_path,mon
                 await runtime.core.recover(actor['agent_id'],expected_generation=actor['credential_generation'],
                                            new_token='private-target-generation-recovery')
             elif changed=='pane':
-                tmux['panes']=lambda *a,**kw:[dict(session_id='$1',session='Other',pane_id='%9',pid=100)]
-            elif changed=='socket':tmux['Transport'].identity=(33,44)
+                def gone(*_args,**_kw):raise RuntimeError('replacement terminal')
+                tmux['HerdrClient'].target=gone
+            elif changed=='socket':tmux['HerdrClient'].epoch=((7,8,33,44),90,'server-birth')
             elif changed=='birth':processes['process_snapshot']=lambda **kw:{100:(1,os.getuid(),'reused')}
             with pytest.raises(B1Error):
                 await targets.again(selected);targets.pane(selected)
-            assert not any(c[0][0] in {'capture-pane','load-buffer','paste-buffer','send-keys','respawn-pane'} for c in commands)
+            assert not any(c[0][0] in {'read','prepare','paste','enter','launch'} for c in commands)
     asyncio.run(run_test())
 
 
-def test_ended_husk_capture_and_single_resume_are_distinct_from_delivery(tmp_path,monkeypatch):
+def test_ended_terminal_refuses_effects_and_resumes_exact_history_once(tmp_path,monkeypatch):
     async def run_test():
-        async with live(tmp_path) as (runtime,people,parent,_):
-            run,row,commands,_,processes=await setup(parent,tmp_path,monkeypatch,ended=True)
-            # Ended husk stays owned; dead native runner/provider are not a
-            # reason to weaken the active notification target admission.
-            start=processes['process_start'];processes['process_start']=lambda pid,**kw:start(pid) if pid==100 else 'absent'
-            original_snapshot=processes['process_snapshot']
-            processes['process_snapshot']=lambda **kw:{pid:row for pid,row in original_snapshot(**kw).items() if pid==100}
-            from agentstack_mail import fresh_delivery
-            with pytest.raises(B1Error,match='ENDED'):fresh_delivery.target(parent,ROOT)
-            targets=Targets(parent,ROOT)
-            assert (await targets.capture(dict(session='Alpha')))['ok']
+        async with live(tmp_path) as (_,_,parent,_):
+            run,row,commands,_,_=await setup(parent,tmp_path,monkeypatch,ended=True)
             _,binary=prepare_provider(parent,'claude',tmp_path)
             monkeypatch.setenv('AGENTSTACK_CLAUDE_BIN',str(binary))
+            with pytest.raises(B1Error,match='ENDED'):delivery.target(parent,ROOT)
+            targets=Targets(parent,ROOT)
+            with pytest.raises(B1Error,match='ENDED'):await targets.capture(dict(session='Alpha'))
+            history=await targets.inspect(dict(session='Alpha'),purpose='history')
+            assert history['ended'] and history['route'] is None and history['terminal'] is None
+            assert history['native_session_id']==_read_private(run/'session.json')['native_session_id']
+            assert await targets.inspect(dict(session='Alpha'),purpose='history',expected=history['revision'])==history
             result=await targets.jump(dict(session='Alpha'),open_terminal=False)
             assert result['ok'] and result['execution']=='unknown' and not result['native_ready']
-            resumed=[c for c in commands if c[0][0]=='respawn-pane']
-            assert len(resumed)==1 and resumed[0][0][3]=='%2'
-            assert '--session-id' in resumed[0][0][-1] and row['launch_id'] not in resumed[0][0][-1]
-            again=await targets.jump(dict(session='Alpha'),open_terminal=False)
-            assert not again['ok'] and len([c for c in commands if c[0][0]=='respawn-pane'])==1
-            # The dispatched resume has an unknown outcome: a present PID must
-            # still prevent cleanup even if the recorded run was ended.
-            processes['process_snapshot']=original_snapshot
-            with pytest.raises(B1Error,match='FRESH_CLEANUP_PROCESS_PRESENT'):await targets.exit(dict(session='Alpha'))
-            assert not any(c[0][0]=='kill-pane' for c in commands)
+            launched=[c for c in commands if c[0][0]=='launch']
+            assert len(launched)==1
+            argv=launched[0][0][-1]
+            assert argv[-4:]==['--session-id',_read_private(run/'session.json')['native_session_id'],
+                              '--from-launch',row['launch_id']]
+            repeated=await targets.jump(dict(session='Alpha'),open_terminal=False)
+            assert repeated['execution']=='unknown' and not repeated['ok']
+            assert sum(c[0][0]=='launch' for c in commands)==1
     asyncio.run(run_test())
 
 
-def mock_exit_composer(monkeypatch, row, tmux, when=None):
-    runtime = runpy.run_path(str(ROOT / "bin/lib/runtime_tmux.py"))
-    tmux["submit_terminal_exit"] = runtime["submit_terminal_exit"]
-    submission = runtime["module_api"]("pane_submission")
-    monkeypatch.setitem(submission["submit"].__globals__, "try_lock",
-                        lambda _: os.open(os.devnull, os.O_RDONLY))
-    previous_command = tmux["Transport"].command
-    draft = ""
-
-    def command(self, *args, **kwargs):
-        nonlocal draft
-        if args[0] == "display-message" and submission["METADATA"] in args:
-            modal = when == "before" or when == "after-paste" and draft
-            screen = ("Do you want to make this edit to test.txt?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"
-                      if modal else f"› {draft}\n? for shortcuts\n")
-            cursor_y, cursor_x = (1, 2) if modal else (0, 2 + len(draft))
-            metadata = f"{self.path}\t17\t{row['pane']['pane_id']}\t100\t{cursor_y}\t0\t{cursor_x}\t1\tcodex"
-            return subprocess.CompletedProcess(args, 0, f"{metadata}\n{screen}", "")
-        if args[0] == "paste-buffer":
-            draft = "/exit"
-        elif args[0] == "send-keys":
-            draft = ""
-        return previous_command(self, *args, **kwargs)
-
-    tmux["Transport"].command = command
+def mock_exit_composer(monkeypatch, when=None):
+    from dataclasses import replace as frame_replace
+    submit=delivery.submission(ROOT)
+    base=submit['HerdrEditor']
+    class Editor(base):
+        def capture(self):
+            view=super().capture()
+            if when=='before' or when=='after-paste' and view.draft:
+                return frame_replace(view,draft=None,waiting=True)
+            return frame_replace(view,slash_picker=True,
+                                 selected_command='/exit' if view.draft=='/exit' else None)
+    monkeypatch.setattr(delivery,'submission',lambda root:dict(submit,HerdrEditor=Editor))
 
 
 @pytest.mark.parametrize("when", ["before", "after-paste"])
-def test_exit_on_approval_does_not_confirm_or_record_a_submission(tmp_path, monkeypatch, when):
-    async def scenario():
-        async with live(tmp_path) as (_, _, parent, _):
-            run, row, calls, tmux, _ = await setup(parent, tmp_path, monkeypatch)
-            mock_exit_composer(monkeypatch, row, tmux, when)
-            result = await Targets(parent, ROOT).exit({"session": "Alpha"})
-            assert result["ok"] is False
-            expected = "Cannot confirm /exit" if when == "after-paste" else "Close any selection or approval"
-            assert expected in result["error"]
-            assert any(args[0] == "paste-buffer" for args, _ in calls) is (when == "after-paste")
-            assert not any(args[0] == "send-keys" for args, _ in calls)
-            assert not (run / "pc-exit.json").exists()
-    asyncio.run(scenario())
-
-
-def test_capture_rechecks_after_os_command_and_missing_pane_is_not_an_app_template(tmp_path,monkeypatch):
+def test_exit_on_approval_never_sends_enter(tmp_path,monkeypatch,when):
     async def run_test():
         async with live(tmp_path) as (_,_,parent,_):
-            run,row,commands,tmux,_=await setup(parent,tmp_path,monkeypatch)
-            original=tmux['Transport'].command
-            def change(self,*args,**kwargs):
-                done=original(self,*args,**kwargs)
-                if args[0]=='capture-pane':replace(run.parent.parent/'current.json',dict(launch_id=str(uuid4())))
-                return done
-            monkeypatch.setattr(tmux['Transport'],'command',change)
+            run,_,commands,_,_=await setup(parent,tmp_path,monkeypatch)
+            mock_exit_composer(monkeypatch,when)
+            result=await Targets(parent,ROOT).exit(dict(session='Alpha'))
+            assert not result['ok'] and result['execution']==('refused' if when=='before' else 'unknown')
+            assert (run/'pc-exit.json').exists() is (when=='after-paste')
+            assert not any(args[0]=='enter' for args,_ in commands)
+    asyncio.run(run_test())
+
+
+def test_capture_rechecks_after_os_command_and_missing_terminal_is_not_an_app_template(tmp_path,monkeypatch):
+    async def run_test():
+        async with live(tmp_path) as (_,_,parent,_):
+            run,row,commands,herdr,_=await setup(parent,tmp_path,monkeypatch)
+            original=herdr['HerdrClient'].read
+            def read(self,*args,**kwargs):
+                content=original(self,*args,**kwargs)
+                replace(run.parent.parent/'current.json',dict(launch_id=str(uuid4())))
+                return content
+            monkeypatch.setattr(herdr['HerdrClient'],'read',read)
             with pytest.raises(B1Error):await Targets(parent,ROOT).capture(dict(session='Alpha'))
             replace(run.parent.parent/'current.json',dict(launch_id=row['launch_id']))
-            (run/'tmux.json').unlink()
+            (run/delivery.ROUTE_FILE).unlink()
             with pytest.raises(B1Error,match='HAS_NO_PANE'):await Targets(parent,ROOT).capture(dict(session='Alpha'))
     asyncio.run(run_test())
 
 
-def test_resume_ack_during_native_startup_and_attach_require_same_saved_session(tmp_path,monkeypatch):
+def test_resume_ack_before_native_startup_and_attach_requires_same_saved_session(tmp_path,monkeypatch):
     async def run_test():
         from agentstack_mail import fresh_targets
         async with live(tmp_path) as (_,_,parent,_):
-            old,row,commands,tmux,_=await setup(parent,tmp_path,monkeypatch,ended=True)
-            targets=Targets(parent,ROOT);selected=await targets.select(dict(session='Alpha'))
+            old,row,commands,herdr,processes=await setup(parent,tmp_path,monkeypatch,ended=True)
             _,binary=prepare_provider(parent,'claude',tmp_path)
             monkeypatch.setenv('AGENTSTACK_CLAUDE_BIN',str(binary))
+            targets=Targets(parent,ROOT);selected=await targets.select(dict(session='Alpha'))
             launch_id=str(uuid4());new=old.parent/launch_id;new.mkdir(mode=0o700)
             intent=dict(selected.intent,launch_id=launch_id,resume_session_id=selected.receipt['native_session_id'])
-            original=tmux['Transport'].command
-            def start(self,*args,**kwargs):
-                result=original(self,*args,**kwargs)
-                if args[0]=='wait-for':
-                    assert args[1]=='-S'
-                    # Real startup publishes current before the native callback.
-                    _write_private(new/'intent.json',intent)
-                    replace(old.parent.parent/'current.json',dict(launch_id=launch_id))
-                return result
-            monkeypatch.setattr(tmux['Transport'],'command',start)
             response=await targets.jump(dict(session='Alpha'),open_terminal=False)
             assert response['ok'] and response['execution']=='unknown' and not response['native_ready']
             assert not (new/'session.json').exists()
-            # Simulate the trusted native callback and route, not an OS launch.
+            # Synthetic provider callback, exercising the production attach precondition.
+            _write_private(new/'intent.json',intent)
+            replace(old.parent.parent/'current.json',dict(launch_id=launch_id))
             _write_private(new/'session.json',dict(selected.receipt,launch_id=launch_id))
-            _write_private(new/'tmux.json',dict(row,launch_id=launch_id))
+            _write_private(new/delivery.ROUTE_FILE,dict(row,launch_id=launch_id))
+            processes['process_snapshot']=lambda **kw:{100:(1,os.getuid(),'pane-birth'),
+                101:(100,os.getuid(),'runner-birth'),102:(101,os.getuid(),'provider-birth')}
             request=dict(operation='attach-resumed',resume_from=old.name,expected=selected.signature,**selected.public())
             attached=[]
             class ExecReached(Exception):pass
-            def attach(binary,argv):
-                attached.append(argv);raise ExecReached
-            monkeypatch.setattr(fresh_targets.os,'execv',attach)
+            def attach(binary,argv,env):
+                attached.append((argv,env));raise ExecReached
+            monkeypatch.setattr(fresh_targets.os,'execve',attach)
             with pytest.raises(ExecReached):
                 await fresh_targets.execute(SimpleNamespace(context=parent.path,wrapper_root=ROOT),request)
-            assert len(attached)==1 and attached[0][-3:]==['attach-session','-t','$1']
-            assert [c[0] for c in commands if c[0][0].startswith('select-')]==[
-                ('select-window','-t','$1:.%2'),('select-pane','-t','%2')]
+            assert len(attached)==1 and attached[0][0][-3:]==['terminal','attach',row['terminal_id']]
+            assert attached[0][1]=={'HERDR_SOCKET_PATH':row['socket_path']}
             replace(new/'intent.json',dict(intent,resume_session_id=str(uuid4())))
             with pytest.raises(B1Error,match='TARGET_CHANGED'):
                 await fresh_targets.execute(SimpleNamespace(context=parent.path,wrapper_root=ROOT),request)
-            assert len(attached)==1 and sum(c[0][0]=='respawn-pane' for c in commands)==1
+            assert len(attached)==1 and sum(c[0][0]=='launch' for c in commands)==1
     asyncio.run(run_test())
 
 
-@pytest.mark.parametrize('failure',['none','dispatch-rc','dispatch-exception','signal-rc','signal-exception'])
-def test_resume_orders_final_check_dispatch_lock_and_gate_without_retry(tmp_path,monkeypatch,failure):
+@pytest.mark.parametrize('failure',['none','dispatch-exception','changed-before-dispatch'])
+def test_resume_writes_attempt_before_native_launch_and_does_not_retry_unknown(tmp_path,monkeypatch,failure):
     async def run_test():
         from agentstack_mail.fresh_launch import operation
         async with live(tmp_path) as (_,_,parent,_):
-            run,row,commands,tmux,_=await setup(parent,tmp_path,monkeypatch,ended=True)
+            run,row,commands,herdr,_=await setup(parent,tmp_path,monkeypatch,ended=True)
             targets=Targets(parent,ROOT);base=run.parent.parent
             _,binary=prepare_provider(parent,'claude',tmp_path)
             monkeypatch.setenv('AGENTSTACK_CLAUDE_BIN',str(binary))
-            original_pane=targets.pane;attempts=[];order=[]
-            def competing_writer():
-                with pytest.raises(B1Error,match='FRESH_LAUNCH_BUSY'):
-                    with operation(base):
-                        # A competing regular writer must not reach publication.
-                        replace(base/'current.json',dict(launch_id=str(uuid4())))
-                attempts.append('blocked')
-            def final_pane(selected,**kwargs):
-                result=original_pane(selected,**kwargs)
-                if (run/'pc-resume.json').exists() and not order:competing_writer()
+            previous_again=targets.again
+            async def final_check(selected):
+                result=await previous_again(selected)
+                if failure=='changed-before-dispatch' and (run/'pc-resume.json').exists():
+                    raise B1Error('FRESH_TERMINAL_TARGET_CHANGED')
                 return result
-            monkeypatch.setattr(targets,'pane',final_pane)
-            original=tmux['Transport'].command
-            def command(self,*args,**kwargs):
-                result=original(self,*args,**kwargs)
-                if args[0]=='respawn-pane':
-                    competing_writer();order.append('dispatch-locked')
+            monkeypatch.setattr(targets,'again',final_check)
+            previous_launch=herdr['HerdrClient'].launch
+            def command(self,name,cwd,argv,*,env):
+                # Native launch can enter the same mutex. It receives an exact
+                # prior launch precondition rather than an unsafe gate signal.
+                with operation(base):
                     assert _read_private(base/'current.json')==dict(launch_id=row['launch_id'])
-                    gate=_read_private(run/'pc-resume.json')['gate']
-                    assert shlex.split(args[-1])[:8]==[
-                        '/fixture/tmux','-S','/private/tmp/fixture-only.sock','wait-for',gate,'&&','exec','env']
-                    assert shlex.split(args[-1])[-2:]==['--session-id',_read_private(run/'session.json')['native_session_id']]
-                    if failure=='dispatch-exception':raise RuntimeError('fixture lost command ACK')
-                    if failure=='dispatch-rc':return subprocess.CompletedProcess(args,1,'','')
-                if args[0]=='wait-for':
-                    assert args==('wait-for','-S',_read_private(run/'pc-resume.json')['gate'])
-                    # Same nonblocking lock is now available to the child.
-                    with operation(base):order.append('signal-unlocked')
-                    if failure=='signal-exception':raise RuntimeError('fixture lost gate ACK')
-                    if failure=='signal-rc':return subprocess.CompletedProcess(args,1,'','')
-                return result
-            monkeypatch.setattr(tmux['Transport'],'command',command)
+                    assert _read_private(run/'pc-resume.json')['execution']=='unknown'
+                previous_launch(self,name,cwd,argv,env=env)
+                if failure=='dispatch-exception':raise RuntimeError('fixture lost dispatch ACK')
+            monkeypatch.setattr(herdr['HerdrClient'],'launch',command)
             if failure=='none':
                 response=await targets.jump(dict(session='Alpha'),open_terminal=False)
                 assert response['ok'] and response['execution']=='unknown' and not response['native_ready']
             else:
-                with pytest.raises(B1Error,match='FRESH_RESUME_OUTCOME_UNKNOWN'):
+                error='FRESH_TERMINAL_TARGET_CHANGED' if failure=='changed-before-dispatch' else 'FRESH_RESUME_OUTCOME_UNKNOWN'
+                with pytest.raises(B1Error,match=error):
                     await targets.jump(dict(session='Alpha'),open_terminal=False)
-            assert len(attempts)==2 and order[0]=='dispatch-locked'
-            assert order==(['dispatch-locked'] if failure.startswith('dispatch-') else ['dispatch-locked','signal-unlocked'])
             marker=_read_private(run/'pc-resume.json');assert marker['execution']=='unknown'
-            before=len(commands)
+            monkeypatch.setattr(targets,'again',previous_again)
+            count=len(commands)
             response=await targets.jump(dict(session='Alpha'),open_terminal=False)
             assert not response['ok'] and response['execution']=='unknown'
-            assert len(commands)==before and sum(c[0][0]=='respawn-pane' for c in commands)==1
+            assert len(commands)==count and sum(c[0][0]=='launch' for c in commands)==int(failure!='changed-before-dispatch')
     asyncio.run(run_test())
 
 
-@pytest.mark.parametrize('damage',['none','window-rc','pane-rc','current','birth'])
-def test_attach_focuses_selected_pane_window_and_refuses_failed_or_changed_target(tmp_path,monkeypatch,damage):
+@pytest.mark.parametrize('damage',['none','current','birth'])
+def test_attach_uses_stable_terminal_and_refuses_changed_target(tmp_path,monkeypatch,damage):
     async def run_test():
         from agentstack_mail import fresh_targets
         async with live(tmp_path) as (_,_,parent,_):
-            run,_,commands,tmux,processes=await setup(parent,tmp_path,monkeypatch)
-            targets=Targets(parent,ROOT);selected=await targets.select(dict(session='Alpha'))
-            # Another agent's window/pane starts active in the same session.
-            active=dict(window='@9',pane='%9');order=[]
-            original=tmux['Transport'].command
-            def command(self,*args,**kwargs):
-                result=original(self,*args,**kwargs)
-                if args[0]=='select-window':
-                    assert args==('select-window','-t','$1:.%2')
-                    order.append('window')
-                    if damage=='window-rc':return subprocess.CompletedProcess(args,1,'','')
-                    active['window']='@2'
-                    if damage=='current':replace(run.parent.parent/'current.json',dict(launch_id=str(uuid4())))
-                if args[0]=='select-pane':
-                    assert args==('select-pane','-t','%2')
-                    order.append('pane')
-                    if damage=='pane-rc':return subprocess.CompletedProcess(args,1,'','')
-                    active['pane']='%2'
-                    if damage=='birth':
-                        processes['process_start']=lambda *a,**kw:'reused'
-                        processes['process_snapshot']=lambda **kw:{100:(1,os.getuid(),'reused')}
+            run,row,commands,herdr,processes=await setup(parent,tmp_path,monkeypatch)
+            selected=await Targets(parent,ROOT).select(dict(session='Alpha'))
+            original=herdr['HerdrClient'].attach_argv
+            def prepare(self,target):
+                result=original(self,target)
+                assert target.terminal_id==row['terminal_id']
+                if damage=='current':replace(run.parent.parent/'current.json',dict(launch_id=str(uuid4())))
+                if damage=='birth':processes['process_snapshot']=lambda **kw:{100:(1,os.getuid(),'reused')}
                 return result
-            monkeypatch.setattr(tmux['Transport'],'command',command)
-            class ExecReached(Exception):pass
+            monkeypatch.setattr(herdr['HerdrClient'],'attach_argv',prepare)
             attached=[]
-            def attach(binary,argv):
-                assert active==dict(window='@2',pane='%2')
-                assert argv==['/fixture/tmux','-S','/private/tmp/fixture-only.sock','attach-session','-t','$1']
-                attached.append(argv);order.append('attach');raise ExecReached
-            monkeypatch.setattr(fresh_targets.os,'execv',attach)
+            class ExecReached(Exception):pass
+            def attach(binary,argv,env):
+                assert argv==['/fixture/herdr','terminal','attach',row['terminal_id']]
+                assert env['HERDR_SOCKET_PATH']==row['socket_path']
+                attached.append(argv);raise ExecReached
+            monkeypatch.setattr(fresh_targets.os,'execve',attach)
             request=dict(operation='attach',expected=selected.signature,**selected.public())
             if damage=='none':
                 with pytest.raises(ExecReached):
                     await fresh_targets.execute(SimpleNamespace(context=parent.path,wrapper_root=ROOT),request)
-                assert order==['window','pane','attach'] and len(attached)==1
+                assert len(attached)==1
             else:
-                error='FOCUS_FAILED' if damage.endswith('-rc') else 'TARGET_UNAVAILABLE' if damage=='current' else 'TARGET_CHANGED'
-                with pytest.raises(B1Error,match=error):
+                with pytest.raises(B1Error):
                     await fresh_targets.execute(SimpleNamespace(context=parent.path,wrapper_root=ROOT),request)
-                assert not attached and 'attach' not in order
-                if damage in {'window-rc','current'}:assert order==['window']
+                assert not attached
     asyncio.run(run_test())
 
 
@@ -748,27 +805,26 @@ def test_catalog_and_use_specific_inspection_keep_current_owner_and_bounded_publ
 
 
 
-@pytest.mark.parametrize('damage',['none','pid-reuse','runner','provider','session','different-pid','empty-live'])
-def test_dead_empty_pid_inventory_keeps_recorded_process_and_identity_checks(damage):
+@pytest.mark.parametrize('damage',['none','terminal-present','pid-reuse','runner','provider','malformed'])
+def test_terminal_inventory_keeps_recorded_process_and_identity_checks(damage):
     import time
     class Transport:
-        def command(self,*args,**kwargs):
-            text='$1\t%2\t\t1\tpython\n' if args[0]=='list-panes' else ''
-            if damage=='session':text=text.replace('$1','$2')
-            if damage=='different-pid':text=text.replace('%2\t\t','%2\t300\t')
-            if damage=='empty-live':text=text.replace('\t1\tpython','\t0\tpython')
-            return subprocess.CompletedProcess(args,0,text,'')
-    route=dict(pane=dict(session_id='$1',pane_id='%2',pid=100),pane_process_start='pane-birth',
+        def snapshot(self,**kwargs):
+            if damage=='malformed':return {'panes':['unexpected']}
+            return {'panes':[dict(terminal_id='term-fixture')] if damage=='terminal-present' else []}
+    route=dict(terminal_id='term-fixture',pane=dict(pid=100),pane_process_start='pane-birth',
         runner=dict(pid=101,process_start='runner-birth'),provider=dict(pid=102,process_start='provider-birth'))
     selected=SimpleNamespace(route=route,ended=object())
     rows={999:(1,os.getuid(),'other')}
     if damage=='pid-reuse':rows[100]=(1,os.getuid(),'reused-birth')
+    if damage=='terminal-present':rows[100]=(1,os.getuid(),'pane-birth')
     if damage in {'runner','provider'}:
         member=route[damage];rows[member['pid']]=(1,os.getuid(),member['process_start'])
-    if damage=='none':
+    if damage in {'none','terminal-present'}:
         inventory=Targets._inventory(Transport(),time.monotonic()+5)
-        assert inventory[0][0]['pid'] is None
-        assert Targets._ended_view(selected,rows,inventory)==dict(category='finished',running=False,attached=False)
+        expected=dict(category='finished',running=False,attached=None) if damage=='terminal-present' else (
+            dict(category='gone',running=False,attached=False))
+        assert Targets._ended_view(selected,rows,inventory)==expected
     else:
         with pytest.raises(B1Error):
             inventory=Targets._inventory(Transport(),time.monotonic()+5)
@@ -777,43 +833,33 @@ def test_dead_empty_pid_inventory_keeps_recorded_process_and_identity_checks(dam
 
 @pytest.mark.parametrize('kind',['normal','resolved'])
 @pytest.mark.parametrize('reused',[False,True])
-def test_dead_empty_pid_display_and_cleanup_after_real_end_reader(tmp_path,monkeypatch,kind,reused):
+def test_gone_terminal_display_and_cleanup_after_real_end_reader(tmp_path,monkeypatch,kind,reused):
     from agentstack_mail import fresh_end
     import time
     async def check():
-        async with cleanup_fixture(tmp_path,monkeypatch) as (runtime,people,client,operator,run,row,calls,tmux,processes,state):
+        async with cleanup_fixture(tmp_path,monkeypatch) as (runtime,people,client,operator,run,row,calls,herdr,processes,state):
             uid=os.getuid()
             capture={100:(1,uid,'pane-birth',100),101:(100,uid,'runner-birth',101),102:(101,uid,'provider-birth',101)}
             row['process_observation']=fresh_end.capture_groups(dict(process_snapshot=lambda **_:capture),row)
-            replace(run/'tmux.json',row)
+            replace(run/delivery.ROUTE_FILE,row)
             observed={999:(1,uid,'other-birth',999)}
             processes['process_snapshot']=lambda **kwargs:(dict(observed) if kwargs.get('include_groups') else
                 {pid:value[:3] for pid,value in observed.items()})
             processes['process_start']=lambda pid,**_:observed[pid][2] if pid in observed else 'absent'
-            original=tmux['Transport'].command
-            def command(self,*args,**kwargs):
-                if args[0]=='list-panes' and state['present']:
-                    calls.append((args,kwargs))
-                    suffix='\tpython' if 'pane_current_command' in args[-1] else ''
-                    return subprocess.CompletedProcess(args,0,'$1\t%2\t\t1'+suffix+'\n','')
-                return original(self,*args,**kwargs)
-            monkeypatch.setattr(tmux['Transport'],'command',command)
             if kind=='resolved':
                 (run/'ended.json').rename(run/'fixture-observed-ended.json')
                 result=await asyncio.to_thread(fresh_end.resolve_ended,client,ROOT,run.name,confirm_ended=True)
                 assert result['end_kind']=='resolved'
-            targets=Targets(operator,ROOT)
-            query=dict(session='Alpha')
-            selected=await targets.select(query)
-            assert selected.ended.kind==kind
+            targets=Targets(operator,ROOT);query=dict(session='Alpha')
+            selected=await targets.select(query);assert selected.ended.kind==kind
             if reused:
                 observed[100]=(1,uid,'different-pane-birth',100)
-                with pytest.raises(B1Error):await targets.cleanup(query,mode='tmux')
-                assert not any(args[0]=='kill-pane' for args,_ in calls)
+                with pytest.raises(B1Error):await targets.cleanup(query,mode='terminal')
+                assert not any(args[0]=='close' for args,_ in calls)
             else:
                 facts=targets.display_snapshot([selected],deadline=time.monotonic()+5)
-                assert facts[client.context['mail_agent_id']]==dict(category='finished',running=False,attached=False)
-                result=await targets.cleanup(query,mode='tmux')
-                assert result['ok'] and result['effects']['tmux']=='pane_removed'
-                assert len([args for args,_ in calls if args[0]=='kill-pane'])==1
+                assert facts[client.context['mail_agent_id']]==dict(category='gone',running=False,attached=False)
+                result=await targets.cleanup(query,mode='terminal')
+                assert result['ok'] and result['effects']['terminal']=='already_absent'
+                assert not any(args[0]=='close' for args,_ in calls)
     asyncio.run(check())

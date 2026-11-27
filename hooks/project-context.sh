@@ -116,6 +116,8 @@ AGENTSTACK_TERMINAL
 AGENTSTACK_MCP_URL
 AGENTSTACK_PATH
 AGENTSTACK_PYTHON
+AGENTSTACK_HERDR_BIN
+AGENTSTACK_HERDR_SOCKET
 AGENTSTACK_MAIL_STATE_ROOT
 AGENTSTACK_MAIL_DIR
 AGENTSTACK_MAIL_MANAGEMENT_SOCKET
@@ -234,7 +236,7 @@ agentstack_resolve_extra_protected_roots() {
 # Warn about discarded legacy inputs, but do not repeat a warning when the
 # bootstrap resolves the exact tuple the top-level launcher just exported.
 # EXTRAS marks an installed legacy value as migrated; it does not legitimize
-# a different inherited ROOTS value from an older shell or tmux server.
+# a different inherited ROOTS value from an older shell or terminal server.
 agentstack_warn_legacy_protected_roots() {
     local project="$1" repository="$2" work_dir="$3" worktree="$4" roots="$5" extras="$6"
     local env_file="${7:-${AGENTSTACK_HOME:-$HOME/.agentstack}/env.sh}"
@@ -267,7 +269,7 @@ agentstack_warn_legacy_protected_roots() {
     fi
     if [ -n "$legacy" ]; then
         printf 'agentstack: legacy AGENTSTACK_PROTECTED_ROOTS ignored for this launch: %s\n' "$legacy" >&2
-        printf 'agentstack: run scripts/install.sh (install/update) for automatic migration of installed protection settings; inherited shell/tmux roots are ignored.\n' >&2
+        printf 'agentstack: run scripts/install.sh (install/update) for automatic migration of installed protection settings; inherited protected roots are ignored.\n' >&2
         printf 'agentstack: finish/release existing reservations before updating, then restart cooperating sessions together after the update.\n' >&2
     fi
 }

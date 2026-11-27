@@ -5,11 +5,15 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
 import os
-import runpy
 from pathlib import Path
 import stat
-import subprocess
 import time
+
+
+try:
+    from dashboard import herdr_state
+except ModuleNotFoundError:
+    import herdr_state
 
 # A recently stopped recipient can resume and still receive its notification.
 ORPHAN_AGE_SECONDS = 24 * 60 * 60
@@ -25,20 +29,17 @@ class Signal:
 
 
 def session_names() -> set[str] | None:
-    """Unknown is not absent: tool errors/timeouts must retain backlog."""
-    try:
-        helper=Path(__file__).resolve().parents[1]/'bin/lib/runtime_tmux.py'
-        if not helper.is_file():return None
-        api=runpy.run_path(str(helper))
-        home=Path(os.environ.get('AGENTSTACK_HOME',str(Path(__file__).resolve().parents[1])))
-        consumer=api['LegacyConsumer'](home)
-        if not api['global_inventory'](home)['global_complete']:return None
-        result=consumer.command(['list-sessions','-F','#{session_name}'])
-    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+    """Unknown is not absent: retain backlog when Herdr cannot be read."""
+    if os.environ.get("AGENTSTACK_RUNTIME_MODE") in {"fresh", "global"}:
         return None
-    if result.returncode == 0:
-        return set(result.stdout.splitlines())
-    return None
+    try:
+        herdr = herdr_state.client()
+        return {row["name"] for row in herdr_state.configured_bindings(herdr).list(
+            exclude_prefix="pending-orrery-resume-", snapshot=herdr.snapshot())}
+    except (OSError, RuntimeError, ValueError) as exc:
+        if getattr(exc, "code", None) == "HERDR_SERVER_NOT_RUNNING":
+            return set()
+        return None
 
 
 def inventory(agent_dirs: list[str]) -> list[Signal]:
@@ -71,7 +72,7 @@ def inventory(agent_dirs: list[str]) -> list[Signal]:
 
 def is_orphan(signal: Signal, sessions: set[str] | None, runtime_dir: Path, now: float) -> bool:
     # Even a broken headless manifest belongs to the headless retry path. Do
-    # not hide failed headless deliveries just because they have no tmux pane.
+    # not hide failed headless deliveries just because they have no Herdr terminal.
     return (sessions is not None and signal.agent not in sessions
             and now - signal.info.st_mtime >= ORPHAN_AGE_SECONDS
             and not os.path.lexists(runtime_dir / 'persistent' / f'{signal.agent}.json'))
@@ -147,7 +148,7 @@ def prune(signals_dir: Path, runtime_dir: Path, *, apply: bool = False) -> int:
     candidates = inventory(agent_dirs)
     sessions = session_names()
     if sessions is None:
-        raise ValueError('cannot confirm tmux sessions; no signals removed')
+        raise ValueError('cannot confirm Herdr terminals; no signals removed')
     removed = 0
     for signal in candidates:
         if not is_orphan(signal, sessions, runtime_dir, time.time()):

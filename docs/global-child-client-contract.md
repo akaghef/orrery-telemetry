@@ -39,8 +39,8 @@
 | T04 | registration planned | 同じ保存intentでS1 register(new)。NAME_CONFLICT時だけ親resolve→子token whois→owner照合。 | registered row or registration unknown | 未送信/既着/遅延を同じ再送で扱う。通信不明は保持して同intent再試行。確定した別ownerだけoperator例外。 |
 | T05 | registered row | credential → context → metadata の既存4a順で保存 | identity active; child-state未完成でも可 | 各保存後中断は4a explicit finalize-create 同IDで再開。新 token/name/root を作らない。 |
 | T06 | identity active | child-state/tools/task 確定、明示 policy/予約/task-mail があれば共通 mutation | prepared | 途中は固定 lifecycle intent を再提示、message/予約は同UUID。embedded は task-mail なし。 |
-| T07 | prepared | 4c capability/launch handoff確認→tmuxの新paneへ唯一のlaunch_idを付与 | launch pending | 4c無しはready=falseで停止。tmux起動前・後中断は同launch_idのpane/runtime receiptを観測、blind再起動しない。 |
-| T08 | launch pending | 専用 tmux/server/process証跡の再観測 | running / prepared / launch unknown | matching pane ありは二重起動禁止。確実に未実行は同準備から再開。unknownは非破壊inspectで止める。 |
+| T07 | prepared | 4c capability と launch handoff を確認し、専用 Herdr に同じ launch_id と nonce の wrapper を起動 | launch pending | 4c無しはready=falseで停止。起動前後の中断は同じ launch_id・nonce の runtime receipt と端末を照合する。 |
+| T08 | launch pending | 専用 Herdr の endpoint、server birth、terminal ID と process birth の再照合 | running / prepared / launch unknown | 照合済みの端末があれば二重起動を拒否する。確実に未実行は同準備から再開。unknownは非破壊inspectで止める。 |
 | T09 | running | SessionEnd/cleanup共通endで別sessionのlive/unknownを先に判定、最後のchildならretireのみ。 | retire pending → retained | live/unknownなら解放もretireも無し。retire応答喪失はinspectで現在status確認、owner material保持。 |
 | T10 | retained retired | root/provider/session/retention/tools/authorityとcredential fingerprint照合、resume intent保存 | resume planned | retired whoisは使えないので先に管理inspect。legacy rootを変換しない。 |
 | T11 | resume planned | inspect target status→必要ならunretire→whois→refresh/touch/verify | resume identity active | unretire応答喪失は管理inspect。token/ID/generation維持、明示recover/claimは実行しない。 |
@@ -61,12 +61,12 @@
 | A06 | registration-mismatch | 他owner競合は子token whoisで拒否、通信失敗は同pending保持。別binding/偽resolve応答をownerとして採用せず、新token/nameを作らない。 |
 | A07 | local-finish | child-state/task/tools保存前後中断→同intent再開、schema不適合は未完了。1100 provider filesでも全入口動作。 |
 | A08 | policy | 未指定policyのreconnectは書込無し。明示policyだけUUID mutation、quota/pendingを勝手に解消しない。 |
-| A09 | launch | 通常spawnの4c不足は登録前拒否。prepare-onlyはready=false。tmux前/後の中断で同launch_id再照合、unknownで二重起動/retire無し。 |
+| A09 | launch | 通常spawnの4c不足は登録前拒否。prepare-onlyはready=false。Herdr 起動前後の中断で同じ launch_id と nonce を再照合、unknownで二重起動/retire無し。 |
 | A10 | provider | Claude/Codex/Geminiの実CLI argvをstubで確認、元provider session ID維持。native Windows/Gemini stdioの固定reason維持。実LLM/別版binary無し。 |
 | A11 | rename | 表示名変更後もclient_name/root/agent_id/transcript不変、親の送信は保存stable ID。name-keyed旧ファイルを探さない。 |
-| A12 | resume | retired inspect→unretire前/応答喪失/後→whois→metadata/派生HOME→tmux/exec各点。明示cancelは確定未execのみ、unknownは証跡保持。 |
+| A12 | resume | retired inspect→unretire前/応答喪失/後→whois→metadata/派生HOME→Herdr 起動と exec の各点。明示cancelは確定未execのみ、unknownは証跡保持。 |
 | A13 | resume-mismatch | provider/session/header/ID/gen/window/instance/tools破損拒否。expired windowは同mapping touch→verify、新規mappingはreadyにしない。 |
-| A14 | cleanup | 実SessionEnd→cleanup、逆順、重複のA/B同ID連鎖。別session live/ps・tmux unknownは予約不変、最後childだけretire、expiredはreleased NULL維持。 |
+| A14 | cleanup | 実SessionEnd→cleanup、逆順、重複のA/B同ID連鎖。別 session が live、または OS／Herdr の観測が unknown の場合は予約を保持、最後childだけretire、expiredはreleased NULL維持。 |
 | A15 | hooks-self | PostToolUse register childが親のschema3 index/flag/titleを変えない。startup/resume/compact/clear実payload、false旧flag拒否。 |
 | A16 | hooks-path | Edit/Write/MultiEdit等の実payload、2cwd相対名/同absolute/symlink/未作成/glob/Unicode/空白/WSL。coverageはserver check→ID renew、relative+absolute二重送信無し。 |
 | A17 | hook-race | grace workerに昔のcontext/owner/epoch/lease ID→新contextの予約を解放しない。再予約後のworkerはlocal generationで無効化。 |

@@ -1,7 +1,7 @@
 """Inside the ORRERY cockpit, RESUME must ask this server to resume (2026-10-02).
 
 Embedded, jump() only handed the name to the cockpit (postMessage
-'orrery-jump'), and the cockpit only waits for a tmux session to appear. For a
+'orrery-jump'), and the cockpit only waits for a Herdr terminal to appear. For a
 retired or gone agent nothing ever appeared: RESUME did nothing. Now the server
 decides first (POST /api/jump with open:false): it leaves a running session as
 it is, resumes one that is not running and replaces a husk -- from its own
@@ -68,9 +68,9 @@ HANDED = [{"type": "orrery-jump", "name": "HazyCurie"}]
 
 def test_embedded_resume_asks_the_server_first_then_hands_over():
     out = _run("await jump('HazyCurie',ev);", embed=True,
-               reply={"ok": True, "action": "resumed", "detail": "Resumed in tmux"})
+               reply={"ok": True, "action": "resumed", "detail": "Herdr で会話を再開 (/demo/project)"})
     assert out["calls"] == ASKED and out["posted"] == HANDED
-    assert out["toasts"] == [["▸ RESUME", "> HazyCurie  ::  Resumed in tmux", False]]
+    assert out["toasts"] == [["▸ RESUME", "> HazyCurie  ::  Herdr で会話を再開 (/demo/project)", False]]
 
 
 def test_a_running_agent_is_asked_about_and_handed_over_without_noise():

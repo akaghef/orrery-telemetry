@@ -19,7 +19,7 @@ def test_private_host_rechecks_current_and_context_and_closes(tmp_path, monkeypa
         async with live(tmp_path) as (_, people, client, _):
             run, _, _, _, _ = await setup(client, tmp_path, monkeypatch)
             host = Host(Backend(client.path, ROOT))
-            wire = runpy.run_path(str(ROOT / 'bin/lib/runtime_tmux.py'))
+            wire = runpy.run_path(str(ROOT / 'bin/lib/runtime_herdr.py'))
             await asyncio.to_thread(host.start)
             try:
                 async def call(value, identity=None):
@@ -27,6 +27,7 @@ def test_private_host_rechecks_current_and_context_and_closes(tmp_path, monkeypa
                 sock, hello = await call({'operation': 'hello'})
                 pin = hello['pin']
                 assert hello['result'] == {'ok': True}
+                assert pin['contract'] == 'orrery-fresh-host-v2'
                 assert pin['mail_instance_id'] == client.context['mail_instance_id']
                 _, catalog = await call({'operation': 'catalog', 'pin': pin}, sock)
                 assert catalog['result']['agents'][0]['mail_agent_id'] == people[0]['agent_id']

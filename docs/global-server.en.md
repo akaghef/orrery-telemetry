@@ -29,7 +29,7 @@ fixture = None
 try:
     for key in list(os.environ):
         if key.startswith(("AGENTSTACK_", "AGS_")) or key in {
-            "TMUX", "CODEX_HOME", "CLAUDE_CONFIG_DIR"
+            "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR"
         }:
             patch.delenv(key, raising=False)
     patch.setenv("HOME", temporary_home.name)
@@ -87,8 +87,8 @@ Run the file below without `-n` for acceptance checks. Every node is in the same
 
 ```sh
 check_root="$(mktemp -d)"
-mkdir "$check_root/home" "$check_root/tmux"
-HOME="$check_root/home" TMUX_TMPDIR="$check_root/tmux" \
+mkdir -m 700 "$check_root/home"
+HOME="$check_root/home" \
   PYTHONPATH=.:packages/agentstack_mail/src \
   .venv/bin/python -m pytest -q packages/agentstack_mail/tests/test_global_server.py
 ```
@@ -111,7 +111,7 @@ HOME="$check_root/home" TMUX_TMPDIR="$check_root/tmux" \
 
 The source of truth is `fixtures/global-server-s1.json` in the package and the actual signatures in `global_server.py`. Discover capabilities through `tools/list`; do not fall back when a required capability is absent.
 
-Health returns the stable `server_instance_id`, `candidate_generation`, `authority_epoch`, `mutation_revision`, supported tools and unsupported resources. Owner operations require `expected_server_instance_id`, `candidate_generation`, `authority_epoch`, numeric `agent_id` and `registration_token`. Optional legacy `project_key` is ignored. Names, cwd and inherited tmux project settings cannot select the owner.
+Health returns the stable `server_instance_id`, `candidate_generation`, `authority_epoch`, `mutation_revision`, supported tools and unsupported resources. Owner operations require `expected_server_instance_id`, `candidate_generation`, `authority_epoch`, numeric `agent_id` and `registration_token`. Optional legacy `project_key` is ignored. Names, cwd and inherited terminal settings cannot select the owner.
 
 Registration authenticates an existing ID/token and returns its canonical name and credential generation after an approved rename. Reconnection can supply both `window_row_id` and `window_uuid` for owner verification. An existing identity without an owner token is never claimed by silently generating one. New registration omits the ID and rejects lookup/name conflicts; it creates no project membership. `whois` and inbox expose only the authenticated identity and its recipient rows. BCC peers and credentials are excluded. Inbox does not clear signals or mutate read/ack state in S1. Retirement and restoration require the same owner token. `ensure_project` creates nothing.
 
@@ -159,12 +159,12 @@ Messaging/notification/archive/signals remain S2b; reservations/GC remain S2c; i
 
 ### Try the isolated fixtures
 
-Create the [development venv](../CONTRIBUTING.md#test-environment), then run serially with a separate HOME. These files prepare synthetic source databases and exercise real loopback HTTP and Unix control sockets. They do not launch a provider.
+Prepare the [development venv](../CONTRIBUTING.md#test-environment) and the build in [Herdr setup](runtime-herdr.en.md), then run serially with a separate HOME. These files prepare synthetic source databases and exercise real loopback HTTP and Unix control sockets.
 
 ```sh
 check_root="$(mktemp -d)"
-mkdir "$check_root/home" "$check_root/tmux"
-HOME="$check_root/home" TMUX_TMPDIR="$check_root/tmux" \
+mkdir -m 700 "$check_root/home"
+HOME="$check_root/home" \
   AGENTSTACK_MAIL_ENV_FILE="$check_root/absent.env" \
   PYTHONPATH=.:packages/agentstack_mail/src \
   .venv/bin/python -m pytest -q \
@@ -188,7 +188,7 @@ Stop old callers and retain the old client root as recovery evidence, rather tha
 
 Create a new fixed client_name root for the new candidate. Inspect current instance/candidate/epoch and ID/token-state/generation, then use [explicit operator enrollment/finalize](global-runtime-client.en.md). Never infer continuity from an old token or equal numeric ID. Verify whois, self inbox, and the current window mapping before redirecting callers:
 
-1. Set `AGENTSTACK_CLIENT_CONFIG` to the new absolute `runtime-client.json`. Explicitly update terminals/tmux panes that inherited the old value.
+1. Set `AGENTSTACK_CLIENT_CONFIG` to the new absolute `runtime-client.json`. Explicitly update any running terminal that inherited the old value.
 2. The implicit wrapper/hook default is that wrapper checkout's `runtime-client.json`. Prefer explicit `AGENTSTACK_CLIENT_CONFIG` in the environment invoking the test wrapper/hooks. Installed settings are not changed automatically.
 3. Create the new fixed `profile.json` with the new client and select that profile. Do not hand-edit/reuse an old profile whose `client_config` points at the old root.
 4. Old-entry `CONTEXT_CHANGED`, `WRITER_FENCED`, `STALE_RUNTIME_BINDING`, or `MUTATION_PENDING_REQUIRES_RESOLUTION` calls for checking env/profile client_config first. The schema2 reason never auto-discovers a new root: use the operator-selected candidate_name/client_name and completed receipt.

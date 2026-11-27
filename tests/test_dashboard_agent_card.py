@@ -295,13 +295,15 @@ def test_card_requires_current_codex_launch_for_retained_parent(tmp_path, monkey
     _write_private_json(tmp_path / "1.json", {"launch_id": "known-launch", "expected_at": 100})
     monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(server, "CODEX_LAUNCH_DIR", str(tmp_path))
-    monkeypatch.setattr(server, "_tmux", lambda _args: "AGENTSTACK_CODEX_LAUNCH_ID=known-launch\n")
     monkeypatch.setattr(server, "_codex_resume_provenance",
                         lambda *args, **kwargs: ({"launch_origin": "child"}, None))
     row = {"name": "Worker", "program": "codex", "history_binding": "bound",
            "transcript_path": str(tmp_path / "rollout.jsonl")}
     registration = {"agent_id": 1, "project_key": "test", "program": "codex"}
-    active = {"created": 101, "codex_launch_id": "known-launch", "cwd": str(tmp_path)}
+    active = {
+        "created": 101, "codex_launch_id": "known-launch", "cwd": str(tmp_path),
+        "environment": {"AGENTSTACK_CODEX_LAUNCH_ID": "known-launch"},
+    }
     assert server._agent_card_fields(row, active, {}, registration, ())["parent_state"] == "top"
     for stale in ("", "different-launch"):
         session = dict(active, codex_launch_id=stale)
@@ -342,17 +344,12 @@ def test_codex_view_preserves_browser_off_from_the_generated_config(tmp_path, mo
         assert (browser["mode"], browser["source"]) == ("off", "launch")
 
 
-def test_card_rejects_global_tmux_parent_and_reuses_the_local_check(monkeypatch):
-    monkeypatch.setattr(server.time, "monotonic", lambda: 100.0)
-    server._card_local_tmux_value.cache_clear()
-    calls = []
-    monkeypatch.setattr(server, "_tmux", lambda args: calls.append(args) or "")
-    session = {"server_pid": "1", "session_id": "$2", "created": 3, "parent_agent": "GlobalParent"}
+def test_card_rejects_parent_without_verified_launch_metadata():
+    session = {"server_pid": 1, "session_id": "term_worker", "created": 3,
+               "parent_agent": "GlobalParent", "environment": {}}
     row = {"name": "Worker", "program": "claude-code"}
-    for _ in range(2):
-        card = server._agent_card_fields(row, session, {}, None, ())
-        assert card["parent_agent"] is card["parent_state"] is None
-    assert calls == [["show-environment", "-t", "=Worker", "PARENT_AGENT"]]
+    card = server._agent_card_fields(row, session, {}, None, ())
+    assert card["parent_agent"] is card["parent_state"] is None
 
 
 def test_card_uses_native_metadata_only_for_the_bound_launch(tmp_path, monkeypatch):
@@ -392,18 +389,22 @@ def test_card_uses_native_metadata_only_for_the_bound_launch(tmp_path, monkeypat
 
 
 def test_roster_exposes_card_fields_from_the_batched_active_pane(monkeypatch, tmp_path):
-    sep = server.SEP
-    replies = {
-        "list-sessions": sep.join(("Worker", "100", "102", "$1", "", "", "Parent", "launch-private", "9")),
-        "list-panes": "\n".join([
-            sep.join(("Worker", "10", "zsh", "50", "cwd=/other", "Other")),
-            sep.join(("Worker", "11", "node", "51", f"cwd={tmp_path}", "Ready")),
-        ]),
-        "list-clients": "",
-        "show-environment": "PARENT_AGENT=Parent\n",
-    }
+    client = object()
+
+    def observe(runtime, project, herdr):
+        assert herdr is client
+        calls.append((runtime, project))
+        return {"Worker": {
+            "name": "Worker", "session_id": "term_worker", "pane_id": "p_worker",
+            "created": 100, "activity": 102, "server_pid": 9, "attached": None,
+            "pane_pid": 51, "cmd": "node", "title": "Ready", "cwd": str(tmp_path),
+            "parent_agent": "Parent", "codex_launch_id": "launch-private",
+            "environment": {"PARENT_AGENT": "Parent", "AGENTSTACK_CODEX_LAUNCH_ID": "launch-private"},
+        }}
+
     calls = []
-    monkeypatch.setattr(server, "_tmux", lambda args: calls.append(args[0]) or replies[args[0]])
+    monkeypatch.setattr(server.herdr_state, "client", lambda: client)
+    monkeypatch.setattr(server.herdr_state, "observe", observe)
     monkeypatch.setattr(server, "_project_key", lambda: None)
     monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(server, "DB_PATH", str(tmp_path / "absent.sqlite3"))
@@ -431,5 +432,5 @@ def test_roster_exposes_card_fields_from_the_batched_active_pane(monkeypatch, tm
     assert row["annot"] == {"role": "Reviewer"}
     assert (row["parent_state"], row["parent_agent"]) == ("child", "Parent")
     assert row["computer_use"] is row["browser_use"] is row["parentless"] is None
-    assert calls == ["list-sessions", "list-panes", "list-clients", "show-environment"]
+    assert calls == [(str(tmp_path), None)]
     assert "launch-private" not in full.body("").decode()

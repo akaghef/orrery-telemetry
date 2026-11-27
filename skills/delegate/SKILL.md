@@ -14,7 +14,7 @@ When `AGENTSTACK_CLIENT_CONFIG` selects global mode, use the fixed client contex
 
 Use this skill when the user asks you to delegate work to another agent, spawn a child agent, or run a parallel implementation/review/research task.
 
-Do not use Claude Code's built-in Agent or Task tool, agent teams, or `SendMessage` / `ListAgents` for this: the built-in tools can reach a child's tmux session, but nothing goes through ORRERY Mail, so the child has no inbox record and the dashboard shows no conversation. Every message to the child, and every reply you send it, goes through the ORRERY Mail `send_message` you were given; its exact tool name follows the connection's actual schema (for example `mcp__orrery-mail__send_message`, `mcp__orrery_mail__send_message` or `agentstack.send_message`), and a different prefix is not a missing connection. If the spawn helper or launcher fails, or you have no ORRERY Mail send and fetch tools at all, report that exact failure and stop; do not fall back to a built-in agent or another transport.
+Do not use Claude Code's built-in Agent or Task tool, agent teams, or `SendMessage` / `ListAgents` for this: the built-in tools can reach a child's terminal, but nothing goes through ORRERY Mail, so the child has no inbox record and the dashboard shows no conversation. Every message to the child, and every reply you send it, goes through the ORRERY Mail `send_message` you were given; its exact tool name follows the connection's actual schema (for example `mcp__orrery-mail__send_message`, `mcp__orrery_mail__send_message` or `agentstack.send_message`), and a different prefix is not a missing connection. If the spawn helper or launcher fails, or you have no ORRERY Mail send and fetch tools at all, report that exact failure and stop; do not fall back to a built-in agent or another transport.
 
 The goal is not only to launch a child. The parent agent remains responsible for scoping the task, reducing collision risk, monitoring the child, reading the result, and reporting a verified outcome to the user.
 
@@ -104,7 +104,7 @@ If the child runs outside the project directory, explicitly tell it to use `$PRO
 - Do not use `create_agent_identity` for delegate children.
 - Delegate children are registered by the preregistration helper (`agentstack-preregister-child`, section 3), which calls `ensure_project` and `register_agent(name=<Adjective-Scientist>, program=...)` itself. You do not call those tools. The name has no `cc-` or `cx-` prefix; the program type is recorded in `program`.
 - Generate names through the stack picker (`bin/lib/agentstack-register.sh` or `spawn_child.sh`) so the suffix matches a bundled dashboard scientist portrait.
-- After spawning, verify that the name the helper returned, the tmux session name and the dashboard entry all match, and later that the completion message comes from that name. A child started with `--embed-task` does not read its inbox at startup, so there is no startup fetch to check.
+- After spawning, verify that the name the helper returned, the Herdr terminal binding and the dashboard entry all match, and later that the completion message comes from that name. A child started with `--embed-task` does not read its inbox at startup, so there is no startup fetch to check.
 
 ## Usage
 
@@ -160,11 +160,11 @@ MCP defaults are deliberately backward-compatible: omit `--codex-mcp` or use `--
 
 ## Resume an existing child with different tools
 
-A tools-changing resume succeeds when tmux/the terminal accepts startup; it does not wait for shell bootstrap/authentication. A later failure keeps the committed tools record for the next resume. The final child report/receipt confirmation in this procedure must not be skipped.
+A tools-changing resume succeeds when Herdr accepts terminal startup; it does not wait for shell bootstrap/authentication. A later failure keeps the committed tools record for the next resume. The final child report/receipt confirmation in this procedure must not be skipped.
 
 Route `/delegate --resume <NAME> [--base default|mail-only] [--tools <spec>]` here **before preregistration**. This changes an existing child, so do not name, register or spawn a new agent.
 
-1. Agree on a work boundary over ORRERY Mail, let the child save its work, and release its reservations. Send instructions through Mail; never through its tmux pane.
+1. Agree on a work boundary over ORRERY Mail, let the child save its work, and release its reservations. Send instructions through Mail; never through its terminal.
 2. Use the dashboard `POST /api/exit` for that exact child, then confirm its category is `gone` or `finished` using `GET /api/agents`. Do not change tools while it is running or its state is unknown.
 3. Run `"${AGENTSTACK_HOME:-$HOME/.agentstack}/bin/agentstack-resume" <NAME> --tools <spec>` (same repeated/comma grammar as spawn). `--clear-tools` removes extra tools; `--base` alone retains existing tools. `--detached` avoids opening a terminal. A provided tools list replaces the whole list, so include choices you want to keep. Omitted base retains the child's base; omitting both preserves its selection. Installer defaults are never added on resume.
 4. Require a successful API response, then ask the resumed child over ORRERY Mail to confirm the same conversation and actually call the needed tool. API success confirms startup, not a successful MCP call. Report an unavailable tool without claiming it works or launching a substitute child silently.
@@ -248,7 +248,7 @@ This is the canonical flow, not one option among interchangeable transports.
 If the preregistration helper or the launcher is missing or fails,
 report the exact failure and stop delegation. Do not inspect mailbox files or
 the ORRERY Mail database, start an ad hoc watcher/poll loop, inject the task into
-tmux, use a built-in child tool, or invoke the launcher's direct mode as a
+a terminal directly, use a built-in child tool, or invoke the launcher's direct mode as a
 substitute.
 
 For a Codex child, resolve the requested model before step 3, in the same shell environment that will run the launcher:
@@ -323,11 +323,11 @@ AGENTSTACK_CODEX_BIN="$CODEX_BIN" PARENT_AGENT="<parent-name>" bash "${AGENTSTAC
 
 When the user selected `/delegate --codex-mcp orrery-only`, add the same `--codex-mcp orrery-only` to that launcher command. Omit it for the backward-compatible `inherit` default.
 
-When the user selected `/delegate --base` or `--tools`, add exactly the same flags to the launcher command, for Claude or Codex. Never add a tool, a server name or `mail-only` the user did not ask for. With a selection the launcher stops before tmux when it cannot apply it (no Mail proxy, a server it cannot copy, `mail-only` where the macOS computer use is enabled, read only for a server not in the table); report that error to the user instead of retrying without the flags. See docs/delegation.en.md (Choosing the tools a child gets).
+When the user selected `/delegate --base` or `--tools`, add exactly the same flags to the launcher command, for Claude or Codex. Never add a tool, a server name or `mail-only` the user did not ask for. With a selection the launcher stops before creating a terminal when it cannot apply it (no Mail proxy, a server it cannot copy, `mail-only` where the macOS computer use is enabled, read only for a server not in the table); report that error to the user instead of retrying without the flags. See docs/delegation.en.md (Choosing the tools a child gets).
 
 When the user selected `/delegate --claude-chrome` or `--claude-chrome-device <deviceId>` for a Claude child, add the same flag to the launcher command. Never pick a deviceId yourself: pass only the one the user gave. Without either flag the launch is unchanged and the child inherits the user's Claude settings. The deviceId is an instruction the child follows, not a lock on other browsers; see docs/delegation.en.md.
 
-`spawn_child.sh --embed-task` requires `--pre-registered`, and `--task-file` takes precedence over a positional task. The launcher reads the file before starting tmux, adds the child and parent names, spawn time, project key, and completion-report instruction, then injects the same canonical prompt into Claude or Codex. It warns on stderr not to send task mail.
+`spawn_child.sh --embed-task` requires `--pre-registered`, and `--task-file` takes precedence over a positional task. The launcher reads the file before starting the terminal, adds the child and parent names, spawn time, project key, and completion-report instruction, then injects the same canonical prompt into Claude or Codex. It warns on stderr not to send task mail.
 
 `spawn_child.sh --pre-registered` will refuse to start without a child-owned token file or existing `AGENTSTACK_RUNTIME_DIR/child-agents/<child-name>.json` state. It intentionally ignores any ambient `CHILD_REGISTRATION_TOKEN` from the parent so the parent's owner token is not forwarded to the child.
 
@@ -446,7 +446,7 @@ Monitor exit codes:
 | --- | --- | --- |
 | 0 | healthy | keep watching |
 | 10 | shell prompt returned | fetch inbox and verify completion |
-| 11 | session missing | inspect inbox and tmux history |
+| 11 | session missing | inspect inbox and terminal history |
 | 20 | warning only | report or intervene if repeated |
 | 30 | soft stop sent | inspect the child before continuing |
 | 40 | process group frozen | decide whether to resume or terminate |
@@ -462,13 +462,17 @@ Known false positives — check the pane before acting on a code:
 
 ### Manage the child's context
 
-The child is busy with its task and will not choose a good moment to compact. That is the parent's job. Both Claude Code and Codex auto-compact, so a low `Context NN% left` in the pane footer is not an emergency and is never a reason to interrupt work in progress. Compact deliberately at task boundaries instead: when the child is idle at its prompt, its results are persisted (mail report, files, log), and the next task benefits from a fresh head (new code to review, a different subsystem, after a long trial-and-error). `/compact` is a REPL command, so this is the one case where a keystroke is sent to the pane:
+Compact at a task boundary after the child has reported and saved its work, while its input is empty. Claude Code and Codex can compact automatically during normal work.
+
+In the ordinary Herdr-backed runtime, observe a delegated child's editor first:
 
 ```bash
-tmux send-keys -t "$CHILD_NAME" -l "/compact"; sleep 0.3; tmux send-keys -t "$CHILD_NAME" C-m
+"${AGENTSTACK_PYTHON:-python3}" "$AGENTSTACK_HOME/bin/agentstack-herdr-compact" "$CHILD_NAME"
 ```
 
-In global mode, use the shared client instead of the legacy keystroke command: `agentstack-runtime-client target --context <parent-context> --agent-id <child-id> --print`, followed by `send-compact` with the returned `--confirm-state-digest`. The child must be positively idle with an empty input box. Work/unknown refuses with `TMUX_TARGET_NOT_IDLE`; any input text, including suggestions and placeholders, refuses with `TMUX_TARGET_INPUT_NOT_EMPTY`. **Known limitation:** Claude compact is often refused because suggestions look like drafts; no color heuristic is used. Wait for a subsequent empty-idle prompt or let automatic compact run. Never clear the input with `send-keys` or inject a harmless character to distinguish suggestions. Exit 3 means submission outcome unknown, not safe-to-retry; inspect target/capture and explicitly reconfirm, accepting possible duplication. Child instructions still go through Mail.
+Proceed only when the result has `state: "idle"`, `input_empty: true`, and no refusal. Pass the returned `state_digest` to the same command with `--confirm-state-digest`. It verifies the child belongs to this parent and project, rechecks the observed editor under the input lock, and submits `/compact` through guarded Herdr input.
+
+For an explicit global context, use `agentstack-runtime-client target --context <parent-context> --agent-id <child-id> --print`, followed by `send-compact` with its returned `--confirm-state-digest`. `HERDR_TARGET_NOT_IDLE` or `HERDR_TARGET_INPUT_NOT_EMPTY` calls for a new observation after the editor changes. Exit 3 means submission is unconfirmed. Inspect the existing editor before deciding whether another operation is appropriate.
 
 Then send the next task with `send_message`; the child re-orients from the files and mail the task points to.
 
@@ -489,16 +493,16 @@ If the child reports uncertainty, partial completion, or skipped tests, preserve
 
 ### Reuse before you retire
 
-Do not retire a child the moment it reports. Sending a related follow-up task to the same child with `send_message` skips the spawn cost (tmux window, registration, bootstrap), keeps the context of the previous work, and keeps the parent-child edge on the dashboard. Reuse while the child still has roughly half its context; below that, compact it at the boundary (above) or spawn a fresh child for the next task. Reviewer children in particular stay alive so additional review angles go to the agent that already read the code.
+Do not retire a child the moment it reports. Sending a related follow-up task to the same child with `send_message` skips the spawn cost (terminal launch, registration, bootstrap), keeps the context of the previous work, and keeps the parent-child edge on the dashboard. Reuse while the child still has roughly half its context; below that, compact it at the boundary (above) or spawn a fresh child for the next task. Reviewer children in particular stay alive so additional review angles go to the agent that already read the code.
 
-When a child is truly finished, end its tmux session; `cleanup-child-agent.sh` retires the registration and removes its runtime files. Retire only agents you spawned and named explicitly.
+When a child is truly finished, end its Herdr terminal session; `cleanup-child-agent.sh` retires the registration and removes its runtime files. Retire only agents you spawned and named explicitly.
 
 ## 8. Codex Child Notes
 
 Codex children differ from Claude Code children in a few operational details:
 
 - Codex may use a different REPL prompt, so monitor logic must avoid treating a visible input prompt as proof of completion.
-- Instructions, follow-ups and corrections go to the child over `send_message`, never by typing into its pane: keystrokes can land in the input box without submitting, nothing records that they arrived, and a human then has to press Enter for you. The only pane keystroke the parent sends is `/compact` (section 6), as text and `C-m` in separate calls.
+- Instructions, follow-ups and corrections go to the child over `send_message`, never by typing into its pane: keystrokes can land in the input box without submitting, nothing records that they arrived, and a human then has to press Enter for you. Use the guarded `/compact` procedure in section 6 for that operator action.
 - Codex may be sandboxed differently from Claude Code; include test commands and allowed paths explicitly in the task.
 - With `--embed-task` (this skill's flow) the launch prompt is the canonical task, exactly as for a Claude child: there is no startup inbox ritual. The child reads its inbox later only when it is told a message is waiting, or when the task needs it. Reservations taken through your proxy belong to you; a child that edits files takes its own.
 
@@ -519,7 +523,7 @@ Use acquire/release pairing rather than a short time window. Long legitimate ope
 
 - Delegate only bounded work with clear ownership.
 - Keep project identity stable with `$AGENTSTACK_PROJECT_KEY`.
-- Messages, never raw tmux injection (the sole exception is `/compact`).
+- Use ORRERY Mail for messages and the guarded terminal command for `/compact`.
 - Wait with `agentstack-await-reply` or not at all; never with a loop of your own.
 - A child is reused before it is retired, and compacted at task boundaries, not mid-task.
 - Watch startup closely, then adjust cadence by risk.

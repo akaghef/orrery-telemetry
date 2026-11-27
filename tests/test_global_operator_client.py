@@ -81,7 +81,7 @@ def test_parallel_root_prepare_does_not_overwrite_identity(operator):
 
 
 @pytest.mark.parametrize('placement',['client-home','installed-config','installed-helper'])
-def test_tmux_global_protection_reads_existing_snapshot_without_new_state(operator,placement):
+def test_herdr_global_protection_reads_existing_snapshot_without_new_state(operator,placement):
     operator.create('protected',agent_name='ProtectedStandalone',program='daemon',model='deterministic')
     client=operator.client('protected')
     with client.operation_mutex():
@@ -94,7 +94,7 @@ def test_tmux_global_protection_reads_existing_snapshot_without_new_state(operat
     operator.api['atomic_json'](directory/'standalone.json',live)
     before={p.relative_to(client.client_root):p.read_bytes() for p in client.client_root.rglob('*') if p.is_file()}
     revision=operator.read({'kind':'health'})['as_of_revision']
-    helper=runpy.run_path(str(ROOT/'bin/lib/runtime_tmux.py'))
+    helper=runpy.run_path(str(ROOT/'bin/lib/runtime_herdr.py'))
     home=operator.clients_parent.parent
     if placement in ('installed-config','installed-helper'):
         import shlex
@@ -103,13 +103,14 @@ def test_tmux_global_protection_reads_existing_snapshot_without_new_state(operat
             +shlex.quote(str(operator.path))+'\nexport UNRELATED=$(touch '+shlex.quote(str(home/'must-not-execute'))+')\n')
     if placement=='installed-helper':
         from _installed_client_payload import copy_client_library
-        installed=operator.isolation/'installed-tmux-helper'
+        installed=operator.isolation/'installed-herdr-helper'
         copy_client_library(installed)
-        helper=runpy.run_path(str(installed/'bin/lib/runtime_tmux.py'))
+        helper=runpy.run_path(str(installed/'bin/lib/runtime_herdr.py'))
         proofs=helper['global_proofs'](home)
     else:
         proofs=helper['global_proofs'](home,api=operator.api)
     assert len(proofs)==1 and proofs[0]['live']==live
+    assert helper['protected_names'](home)=={'ProtectedStandalone'}
     assert 'registration_token' not in json.dumps(proofs)
     assert operator.read({'kind':'health'})['as_of_revision']==revision
     assert {p.relative_to(client.client_root):p.read_bytes() for p in client.client_root.rglob('*') if p.is_file()}==before
@@ -162,7 +163,8 @@ def test_installed_operator_uses_installer_payload_and_shared_schema(operator,mo
     shutil.copy2(ROOT/'dashboard/http_operator.py',installed/'dashboard/http_operator.py')
     declaration=re.search(r'^RUNTIME_PUBLIC_ENTRY_SOURCES=\(\n(.*?)^\)',(ROOT/'scripts/install.sh').read_text(),re.M|re.S)
     sources=re.findall(r'"\$REPO_ROOT/([^"\n]+)"',declaration.group(1))
-    assert set(sources)=={'bin/agentstack-http-operator','bin/agentstack-ui-client'}
+    assert set(sources)=={'bin/agentstack-http-operator','bin/agentstack-ui-client',
+        'bin/agentstack-herdr','bin/agentstack-herdr-compact','bin/agentstack-herdr-notify'}
     for source in sources:shutil.copy2(ROOT/source,installed/source)
     env={**os.environ,'AGENTSTACK_GLOBAL_SERVER_CONFIG':str(operator.path),'AGENTSTACK_MCP_URL':os.environ['AGENTSTACK_MCP_URL']}
     result=subprocess.run([sys.executable,str(installed/'bin/agentstack-ui-client'),'register','--client-name','installed',

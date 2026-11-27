@@ -117,8 +117,6 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError('This experimental helper requires native Windows')
     if not shutil.which('git'):
         raise RuntimeError('git must be on PATH')
-    if not shutil.which('tmux'):
-        print('tmux is missing: runtime session discovery is unavailable.', file=sys.stderr)
     if not (1 <= args.mail_port <= 65535 and 1 <= args.dashboard_port <= 65535
             and args.mail_port != args.dashboard_port):
         raise RuntimeError('Choose two distinct valid ports')

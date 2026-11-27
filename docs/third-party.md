@@ -19,7 +19,8 @@ license は [`AGENTSTACK_LICENSE`](../packages/agentstack_mail/AGENTSTACK_LICENS
 | ORRERY Telemetry | この repository | launcher、hook、dashboard、skill、installer | [`LICENSE`](../LICENSE) |
 | ORRERY Mail | `packages/agentstack_mail` | identity、mail、reservation、signal、SQLite | [`NOTICE.md`](../packages/agentstack_mail/NOTICE.md)、[`UPSTREAM_LICENSE`](../packages/agentstack_mail/UPSTREAM_LICENSE)、[`AGENTSTACK_LICENSE`](../packages/agentstack_mail/AGENTSTACK_LICENSE) |
 | Claude Code / Codex CLI | user install | agent runtime | vendor terms |
-| tmux / uv / git / Python | user environment | local runtime dependency | 各 upstream |
+| [Herdr](https://github.com/herdrdev/herdr/tree/2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01) | 固定版と [ローカルパッチ](../vendor/herdr/orrery-terminal-contract.patch) からビルド | 端末とプロセスの管理 | [Apache License 2.0](../vendor/herdr/LICENSE) |
+| uv / git / Python | user environment | local runtime dependency | 各 upstream |
 
 ## provider のロゴ
 

@@ -61,7 +61,7 @@ def test_last_standalone_releases_only_own_active_lease(server,monkeypatch):
     owned=client.call('file_reservation_paths',{'paths':[str(client.isolation/'own.py')]})['granted'][0]['id']
     foreign=other.call('file_reservation_paths',{'paths':[str(client.isolation/'other.py')]})['granted'][0]['id']
     monkeypatch.setitem(type(client).record_live.__globals__,'process_start',lambda *a,**kw:'fixture-birth')
-    monkeypatch.delenv('TMUX_PANE',raising=False)
+    monkeypatch.delenv('HERDR_PANE_ID',raising=False)
     client.record_live({'session_id':'standalone','provider_pid':123})
     assert client.end_session({'session_id':'standalone'})['end']=='last-session'
     assert not client.outputs['launch'].exists()

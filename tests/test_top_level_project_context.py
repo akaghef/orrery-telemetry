@@ -1,6 +1,7 @@
-"""Top-level launcher boundary with real Git and isolated external-command doubles."""
+"""Top-level launcher boundary with real Git and isolated native Herdr."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
+from unittest.mock import patch
+from uuid import uuid4
 
+from _herdr_fixture import HerdrClient, HerdrError, running_herdr, wait_until
 from _installed_client_payload import copy_client_library
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +24,52 @@ KEYS = ("AGENTSTACK_PROJECT_KEY", "PROJECT_KEY", "AGENTSTACK_PROJECT_REPOSITORY"
         "AGENTSTACK_PROJECT_WORK_DIR", "AGENTSTACK_PROJECT_WORKTREE_ROOT",
         "AGENTSTACK_PROTECTED_ROOTS", "AGENTSTACK_EXTRA_PROTECTED_ROOTS", "AGENTSTACK_PROTECTION_CONTEXT", "AGENTSTACK_PROJECT_CONTEXT",
         "AGENTSTACK_LOOKUP_PROJECT_KEY", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
+
+
+def invoke_in_pane(herdr, root, command, cwd, env):
+    result_path = root / f"result-{uuid4().hex}.json"
+    runner = """
+import json, subprocess, sys, time
+from pathlib import Path
+out = Path(sys.argv[1])
+result = subprocess.run(sys.argv[2:], capture_output=True, text=True, timeout=30)
+temporary = out.with_suffix('.tmp')
+temporary.write_text(json.dumps([result.returncode, result.stdout, result.stderr]))
+temporary.replace(out)
+time.sleep(30)
+"""
+    herdr.launch("Invoking shell", cwd, [sys.executable, "-c", runner,
+                                      str(result_path), *command], env)
+    wait_until(result_path.is_file, timeout=32)
+    return subprocess.CompletedProcess(command, *json.loads(result_path.read_text()))
+
+
+@contextmanager
+def inherited_herdr(environment):
+    # Exercise a separately running native server that already inherited a
+    # different project, without changing its process environment after startup.
+    with tempfile.TemporaryDirectory(prefix="ot-inherited-", dir="/tmp") as directory:
+        root = Path(directory).resolve()
+        config = root / "herdr.toml"
+        config.write_text("[session]\nresume_agents_on_restore = false\n")
+        client = HerdrClient(root / "herdr.sock")
+        env = {**environment, "SHELL": "/bin/sh", "HERDR_CONFIG_PATH": str(config),
+               "HERDR_SOCKET_PATH": str(client.path), "XDG_CONFIG_HOME": str(root),
+               "XDG_STATE_HOME": str(root), "XDG_CACHE_HOME": str(root)}
+        with (root / "server.log").open("wb") as log:
+            with subprocess.Popen([environment["AGENTSTACK_HERDR_BIN"], "server"], cwd=root,
+                                  env=env, stdout=log, stderr=log) as server:
+                try:
+                    wait_until((root / "herdr-client.sock").is_socket)
+                    client.status()
+                    yield client
+                finally:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait(timeout=8)
 
 
 @unittest.skipIf(os.name == "nt", "POSIX top-level launchers")
@@ -37,14 +86,22 @@ class TopLevelProjectContextTests(unittest.TestCase):
         (self.install / "hooks").mkdir()
         self.output = self.root / "output"
         self.output.mkdir()
+        fixture = running_herdr()
+        with patch.dict(os.environ, {"SHELL": "/bin/sh"}):
+            _, self.herdr = fixture.__enter__()
+        self.addCleanup(fixture.__exit__, None, None, None)
         self.env = {
             "PATH": os.environ.get("PATH", os.defpath), "HOME": str(self.home),
             "TMPDIR": str(self.root), "LC_ALL": "C", "SHELL": "/usr/bin/true",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_TERMINAL_PROMPT": "0", "AGENTSTACK_PYTHON": sys.executable,
             "AGENTSTACK_HOME": str(self.install),
+            "AGENTSTACK_RUNTIME_DIR": str(self.install / "runtime"),
+            "AGENTSTACK_HERDR_SOCKET": str(self.herdr.path),
+            "AGENTSTACK_HERDR_BIN": shutil.which("herdr"),
+            "AGENTSTACK_HOOKS_DIR": str(self.install / "hooks"),
+            "AGENTSTACK_MCP_URL": "http://127.0.0.1:9/mcp",
             "AGENTSTACK_LABEL_PREFIX": f"org.agentstack.top-level-context.{self.root.name}",
-            "TEST_OUTPUT": str(self.output), "TEST_KEYS": json.dumps(KEYS),
         }
         self.repo = self.root / "repo A"
         self.other = self.root / "repo B"
@@ -56,56 +113,18 @@ class TopLevelProjectContextTests(unittest.TestCase):
         self.git("worktree", "add", "-q", "--detach", str(self.linked), cwd=self.repo)
         self.plain = self.root / "plain workspace"
         self.plain.mkdir()
-        self.snapshot = self.executable("snapshot", '''
+        self.snapshot = self.executable("snapshot", f'''
 import json, os, pathlib, sys
-out = pathlib.Path(os.environ["TEST_OUTPUT"]) / (sys.argv[1] + ".json")
+out = pathlib.Path({str(self.output)!r}) / (sys.argv[1] + ".json")
 temporary = out.with_suffix(".tmp")
-temporary.write_text(json.dumps({"cwd": os.getcwd(), "args": sys.argv[2:],
-    "env": {key: os.environ.get(key) for key in json.loads(os.environ["TEST_KEYS"])},
-    "identity": {key: os.environ.get(key) for key in ("AGENT_NAME", "PARENT_AGENT", "CHILD_REGISTRATION_TOKEN", "AGENTSTACK_RESERVED_IDENTITY")},
-    "api_key": os.environ.get("OPENAI_API_KEY")}))
+temporary.write_text(json.dumps({{"cwd": os.getcwd(), "args": sys.argv[2:],
+    "env": {{key: os.environ.get(key) for key in {KEYS!r}}},
+    "identity": {{key: os.environ.get(key) for key in ("AGENT_NAME", "PARENT_AGENT", "CHILD_REGISTRATION_TOKEN", "AGENTSTACK_RESERVED_IDENTITY")}},
+    "api_key": os.environ.get("OPENAI_API_KEY"),
+    "pane": os.environ.get("HERDR_PANE_ID"),
+    "socket": os.environ.get("HERDR_SOCKET_PATH")}}))
 temporary.replace(out)
 ''')
-        self.tmux = self.executable("tmux-double", '''
-import json, os, pathlib, subprocess, sys
-args = sys.argv[1:]
-out = pathlib.Path(os.environ["TEST_OUTPUT"])
-if args[0] == "display-message":
-    print("TestAgent")
-    raise SystemExit(0)
-if args[0] == "has-session":
-    raise SystemExit(1)
-if args[0] == "set-environment":
-    if len(args) != 5 or args[1:3] != ["-r", "-t"] or not args[3].startswith("="):
-        raise SystemExit("non-session environment mutation: " + repr(args))
-    if args[4] not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
-        raise SystemExit("unexpected environment removal: " + repr(args))
-    raise SystemExit(0)
-if args[0] != "new-session":
-    raise SystemExit("unexpected tmux mutation: " + repr(args))
-keys = json.loads(os.environ["TEST_KEYS"])
-(out / "tmux-client.json").write_text(json.dumps({key: os.environ.get(key) for key in keys}))
-env = dict(os.environ)
-env.update(json.loads(os.environ["TEST_SERVER_ENV"]))
-i = 1
-cwd = None
-while i < len(args) - 1:
-    option, value = args[i:i+2]
-    if option == "-e":
-        key, value = value.split("=", 1)
-        env[key] = value
-    elif option == "-c":
-        cwd = value
-    elif option != "-s":
-        raise SystemExit("unexpected option: " + option)
-    i += 2
-env.update(json.loads(os.environ.get("TEST_SHELL_STARTUP_ENV", "{}")))
-cwd = os.environ.get("TEST_SHELL_STARTUP_CWD", cwd)
-env["TMUX"] = "isolated-double,1,0"
-subprocess.run(["/bin/bash", "-c", args[-1]], cwd=cwd, env=env, check=True, timeout=20)
-''')
-        self.env["TEST_TMUX"] = str(self.tmux)
-        self.env["TEST_SNAPSHOT"] = str(self.snapshot)
         # A project key is a coordination namespace, not repository ownership.
         # The live namespace is intentional even when the workspace provenance
         # inherited beside it is stale and points at another repository.
@@ -126,26 +145,22 @@ subprocess.run(["/bin/bash", "-c", args[-1]], cwd=cwd, env=env, check=True, time
             "CHILD_REGISTRATION_TOKEN": "stale-token",
             "AGENTSTACK_RESERVED_IDENTITY": "1",
         }
-        # A pre-existing tmux server can hold a different namespace and stale
-        # repository selectors. Per-session launch context must override these
-        # without mutating the server-global environment.
+        # A resident terminal can have a different namespace and stale
+        # repository selectors. Each launch must pin its own context.
         self.server_stale = {
             **self.ambient,
             "AGENTSTACK_PROJECT_KEY": "server-stale-project",
             "PROJECT_KEY": "server-stale-project",
         }
-        self.env["TEST_SERVER_ENV"] = json.dumps(self.server_stale)
-        for name in LAUNCHERS.values():
+        for name in (*LAUNCHERS.values(), "agentstack-herdr"):
             shutil.copy2(ROOT / "bin" / name, self.bin / name)
         shutil.copy2(ROOT / "hooks/project-context.sh", self.install / "hooks/project-context.sh")
         shutil.copy2(ROOT / "hooks/installed-env.py", self.install / "hooks/installed-env.py")
         copy_client_library(self.install)
-        # Only external command discovery is replaced; argument/context helpers are real.
-        (self.bin / "lib/agentstack-launch.sh").write_text(
-            '. ' + shlex.quote(str(ROOT / "bin/lib/agentstack-launch.sh")) + '\n'
-            'ags_resolve_tmux() { printf "%s\\n" "$TEST_TMUX"; }\n'
-            'ags_pick_dir() { printf "%s\\n" "$TEST_PICK_DIR"; }\n')
-        (self.bin / "lib/agentstack-register.sh").write_text('''
+        register = self.bin / "lib/agentstack-register.sh"
+        register.rename(register.with_name("agentstack-register-real.sh"))
+        register.write_text('''
+. "${BASH_SOURCE[0]%/*}/agentstack-register-real.sh"
 ags_pick_adjective_scientist_name() { printf 'TestAgent\\n'; }
 ags_mail_load_token() { :; }
 ags_mcp_call() { :; }
@@ -153,22 +168,20 @@ ags_start_mail_watcher() { :; }
 ags_record_managed_agent() { :; }
 ags_registration_token_file() { :; }
 ags_register_session() {
-  "$TEST_SNAPSHOT" registration "$@"
+  SNAPSHOT registration "$@"
   AGS_REGISTERED_AGENT_NAME=TestAgent
 }
-''')
+'''.replace('SNAPSHOT', shlex.quote(str(self.snapshot))))
         for provider in ("codex", "gemini"):
             (self.bin / f"agentstack-{provider}-bootstrap").write_text('''
-"$TEST_SNAPSHOT" bootstrap "$@"
+SNAPSHOT bootstrap "$@"
 [[ "${TEST_BOOTSTRAP_FAIL:-0}" != 1 ]] || return 1
 export AGENT_NAME=TestAgent
-''')
+'''.replace('SNAPSHOT', shlex.quote(str(self.snapshot))))
         for provider in PROVIDERS:
-            executable = self.executable(provider, '''
-import os, subprocess, sys, time
-subprocess.run([os.environ["TEST_SNAPSHOT"], "provider", *sys.argv[1:]], check=True)
-if os.environ.get("TEST_PROVIDER_HOLD") == "1":
-    time.sleep(60)
+            executable = self.executable(provider, f'''
+import os, subprocess, sys
+subprocess.run([{str(self.snapshot)!r}, "provider", *sys.argv[1:]], check=True)
 raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
 ''')
             self.env[f"AGENTSTACK_{provider.upper()}_BIN"] = str(executable)
@@ -190,14 +203,51 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
                        text=True, check=True, timeout=20)
 
     def run_launcher(self, provider: str, *args: str | Path, inside: bool = False,
-                     ambient: bool = True,
+                     ambient: bool = True, keep_terminal: bool = False,
                      extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         for path in self.output.glob("*.json"):
             path.unlink()
-        env = {**self.env, **(self.ambient if ambient else {}),
-               "TMUX": "isolated-double,1,0" if inside else "", **(extra or {})}
-        return subprocess.run(["/bin/bash", str(self.bin / LAUNCHERS[provider]), *map(str, args)],
-                              cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+        settings = dict(extra or {})
+        command = ["/bin/bash", str(self.bin / LAUNCHERS[provider]), *map(str, args)]
+        # These values originate in a stale parent shell before the launch
+        # binds the native pane's explicit workspace.
+        startup = json.loads(settings.pop("TEST_SHELL_STARTUP_ENV", "{}"))
+        cwd = settings.pop("TEST_SHELL_STARTUP_CWD", str(self.root))
+        inherited = self.ambient if ambient else {}
+        chosen_key = {"AGENTSTACK_PROJECT_KEY": inherited["AGENTSTACK_PROJECT_KEY"]} if ambient else {}
+        env = {**self.env, **inherited, **startup, **chosen_key, **settings}
+        existing = {pane["terminal_id"] for pane in self.herdr.snapshot()["panes"]}
+        try:
+            if inside:
+                return invoke_in_pane(self.herdr, self.root, command, cwd, env)
+            result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+            if result.returncode == 0 and "--dry-run" not in args:
+                try:
+                    wait_until((self.output / "provider.json").is_file, timeout=15)
+                except AssertionError:
+                    evidence = []
+                    for pane in self.herdr.snapshot()["panes"]:
+                        terminal = pane["terminal_id"]
+                        if terminal not in existing:
+                            try:
+                                evidence.append(self.herdr.read(self.herdr.target(terminal)))
+                            except HerdrError as error:
+                                evidence.append(str(error))
+                    self.fail(f"Native provider never started: {result.stderr} {evidence!r}")
+            return result
+        finally:
+            if not keep_terminal:
+                self.close_new_terminals(existing)
+
+    def close_new_terminals(self, existing):
+        for pane in self.herdr.snapshot()["panes"]:
+            terminal = pane["terminal_id"]
+            if terminal not in existing:
+                try:
+                    self.herdr.close(self.herdr.target(terminal))
+                except HerdrError as error:
+                    if error.code != "HERDR_TARGET_UNAVAILABLE":
+                        raise
 
     def read(self, name: str) -> dict:
         return json.loads((self.output / (name + ".json")).read_text())
@@ -230,8 +280,8 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
                         self.assert_context(boundary, target)
                         self.assertFalse(boundary["identity"]["CHILD_REGISTRATION_TOKEN"])
                         self.assertFalse(boundary["identity"]["AGENTSTACK_RESERVED_IDENTITY"])
-                        if not inside:
-                            self.assertTrue(all(value is None for value in self.read("tmux-client").values()))
+                        self.assertEqual(self.read("provider")["socket"], str(self.herdr.path))
+                        self.assertTrue(self.read("provider")["pane"])
 
     def test_explicit_namespace_is_literal_and_never_selects_protected_roots(self) -> None:
         key = 'custom:$(touch UNEXPECTED)-"quoted";value'
@@ -462,14 +512,14 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
                     self.assertEqual(env["AGENTSTACK_PROJECT_WORK_DIR"], str(self.other))
                     self.assertNotIn(str(self.repo), env["AGENTSTACK_PROTECTED_ROOTS"].split(":"))
 
-    def test_empty_extra_roots_override_installed_and_tmux_server_settings(self) -> None:
+    def test_empty_extra_roots_override_installed_and_herdr_parent_settings(self) -> None:
         with (self.install / "env.sh").open("a") as stream:
             stream.write(f'export AGENTSTACK_EXTRA_PROTECTED_ROOTS={shlex.quote(str(self.plain))}\n')
         server = {**self.server_stale, "AGENTSTACK_EXTRA_PROTECTED_ROOTS": str(self.other)}
         for provider in PROVIDERS:
             with self.subTest(provider=provider):
-                result = self.run_launcher(provider, self.repo, extra={
-                    "AGENTSTACK_EXTRA_PROTECTED_ROOTS": "", "TEST_SERVER_ENV": json.dumps(server)})
+                result = self.run_launcher(provider, self.repo, inside=True, extra={
+                    "AGENTSTACK_EXTRA_PROTECTED_ROOTS": "", "TEST_SHELL_STARTUP_ENV": json.dumps(server)})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 env = self.read("provider")["env"]
                 self.assertEqual(env["AGENTSTACK_EXTRA_PROTECTED_ROOTS"], "")
@@ -499,7 +549,7 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"legacy AGENTSTACK_PROTECTED_ROOTS ignored for this launch: {self.other}", result.stderr)
         self.assertIn("run scripts/install.sh (install/update) for automatic migration", result.stderr)
-        self.assertIn("inherited shell/tmux roots are ignored", result.stderr)
+        self.assertIn("inherited protected roots are ignored", result.stderr)
         self.assertIn("finish/release existing reservations before updating", result.stderr)
         self.assertIn("restart cooperating sessions together", result.stderr)
         self.assertFalse(list(self.output.glob("*.json")))
@@ -748,96 +798,65 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.output / "provider.json").exists())
 
-    @unittest.skipUnless(shutil.which("tmux"), "real tmux is exercised in macOS CI")
-    def test_real_tmux_socket_overrides_stale_server_without_changing_globals(self) -> None:
-        real = shutil.which("tmux")
-        socket = str(self.root / "tmux.sock")
-        command = [real, "-S", socket, "-f", os.devnull]
+    def test_real_herdr_launch_scope_does_not_change_another_pane_or_server(self) -> None:
         shared = self.root / "shared vault"
         shared.mkdir()
         stale = {**self.server_stale, "AGENTSTACK_EXTRA_PROTECTED_ROOTS": str(self.other),
                  "AGENTSTACK_PROTECTION_CONTEXT": "workspace-v1"}
-        # Only tmux/Git are real. The fake providers record their environment
-        # and stay alive until the isolated session is killed; no AI CLI runs.
-        server_env = {**self.env, **stale, "SHELL": "/bin/bash",
-                      "TEST_REAL_TMUX": real, "TEST_SOCKET": socket, "TEST_PROVIDER_HOLD": "1"}
-        try:
-            subprocess.run([*command, "new-session", "-d", "-s", "seed", "-c", str(self.other),
-                            "sleep 120"], env=server_env, check=True, capture_output=True, timeout=10)
-            wrapper = self.executable("tmux-isolated", """
-import os, subprocess, sys
-args = sys.argv[1:]
-if args[0] == "new-session":
-    args.insert(1, "-d")
-raise SystemExit(subprocess.run([os.environ["TEST_REAL_TMUX"], "-S", os.environ["TEST_SOCKET"],
-                                "-f", os.devnull, *args], timeout=15).returncode)
-""")
-            for provider in PROVIDERS:
-                for target in (self.linked, self.plain):
-                    for extras in (str(shared), ""):
-                        with self.subTest(provider=provider, target=target, extras=extras):
-                            result = self.run_launcher(provider, target, extra={
-                                "TEST_TMUX": str(wrapper), "TEST_REAL_TMUX": real,
-                                "TEST_SOCKET": socket, "TEST_PROVIDER_HOLD": "1",
-                                "AGENTSTACK_EXTRA_PROTECTED_ROOTS": extras})
+        with inherited_herdr({**self.env, **stale}) as native, patch.object(self, "herdr", native):
+            with patch.dict(self.env, {"AGENTSTACK_HERDR_SOCKET": str(native.path)}):
+                self.check_launch_scope_against_resident_server(shared, stale)
+
+    def check_launch_scope_against_resident_server(self, shared, stale):
+        seed = self.herdr.launch("Unrelated resident", str(self.other), ["/bin/cat"], {})
+        original_ids = {pane["terminal_id"] for pane in self.herdr.snapshot()["panes"]}
+        for provider in PROVIDERS:
+            for target in (self.linked, self.plain):
+                for extras in (str(shared), ""):
+                    with self.subTest(provider=provider, target=target, extras=extras):
+                        try:
+                            result = self.run_launcher(provider, target, keep_terminal=True,
+                                                       extra={"AGENTSTACK_EXTRA_PROTECTED_ROOTS": extras})
                             self.assertEqual(result.returncode, 0, result.stderr)
-                            expected = {
-                                "AGENTSTACK_PROJECT_KEY": "live-project", "PROJECT_KEY": "live-project",
-                                "AGENTSTACK_PROJECT_REPOSITORY": str(self.repo) if target == self.linked else "",
-                                "AGENTSTACK_PROJECT_WORK_DIR": str(target),
-                                "AGENTSTACK_PROJECT_WORKTREE_ROOT": str(target) if target == self.linked else "",
-                                "AGENTSTACK_PROTECTED_ROOTS": f"{extras}:{target}" if extras else str(target),
-                                "AGENTSTACK_EXTRA_PROTECTED_ROOTS": extras,
-                                "AGENTSTACK_PROTECTION_CONTEXT": "workspace-v1",
-                            }
-                            deadline = time.monotonic() + 15
-                            while not (self.output / "provider.json").exists() and time.monotonic() < deadline:
-                                time.sleep(0.05)
-                            self.assertTrue((self.output / "provider.json").exists(), result.stderr)
-                            sessions = subprocess.run(
-                                [*command, "list-sessions", "-F", "#{session_name}"], env=self.env,
-                                check=True, capture_output=True, text=True, timeout=10,
-                            ).stdout.splitlines()
-                            launched = [session for session in sessions if session != "seed"]
-                            self.assertEqual(len(launched), 1, sessions)
-                            session = "=" + launched[0]
-                            for name, value in expected.items():
-                                actual = subprocess.run(
-                                    [*command, "show-environment", "-t", session, name], env=self.env,
-                                    check=True, capture_output=True, text=True, timeout=10)
-                                self.assertEqual(actual.stdout.rstrip("\n"), name + "=" + value)
-                            for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
-                                removal = subprocess.run(
-                                    [*command, "show-environment", "-t", session, name], env=self.env,
-                                    check=True, capture_output=True, text=True, timeout=10)
-                                self.assertEqual(removal.stdout.strip(), "-" + name)
-                            subprocess.run(
-                                [*command, "new-window", "-d", "-t", session, "-c", str(target),
-                                 shlex.quote(str(self.snapshot)) + " new-window"], env=self.env,
-                                check=True, capture_output=True, timeout=10)
-                            deadline = time.monotonic() + 15
-                            while not (self.output / "new-window.json").exists() and time.monotonic() < deadline:
-                                time.sleep(0.05)
-                            self.assertTrue((self.output / "new-window.json").exists())
-                            for record_name in ("provider", "new-window"):
-                                record = self.read(record_name)
-                                self.assertEqual(record["cwd"], str(target))
-                                for name, value in expected.items():
-                                    self.assertEqual(record["env"][name], value, (record_name, name))
-                                for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
-                                             "AGENTSTACK_PROJECT_CONTEXT", "AGENTSTACK_LOOKUP_PROJECT_KEY"):
-                                    self.assertFalse(record["env"][name], (record_name, name))
-                            # Check after each launch, rather than letting a later
-                            # launch accidentally restore a globally leaked value.
-                            for name, value in stale.items():
-                                unchanged = subprocess.run(
-                                    [*command, "show-environment", "-g", name], env=self.env,
-                                    check=True, capture_output=True, text=True, timeout=10)
-                                self.assertEqual(unchanged.stdout.rstrip("\n"), name + "=" + value)
-                            subprocess.run([*command, "kill-session", "-t", session], env=self.env,
-                                           check=True, capture_output=True, timeout=10)
-        finally:
-            subprocess.run([*command, "kill-server"], env=self.env, capture_output=True, timeout=10)
+                            record = self.read("provider")
+                            launch = [pane for pane in self.herdr.snapshot()["panes"]
+                                      if pane["terminal_id"] not in original_ids]
+                            self.assertEqual(len(launch), 1)
+                            self.assertEqual(record["pane"], launch[0]["pane_id"])
+                            self.assertEqual(record["socket"], str(self.herdr.path))
+                            repository = self.repo if target == self.linked else ""
+                            worktree = target if target == self.linked else ""
+                            self.assert_context_for_extra_roots(record, target, repository, worktree, extras)
+                            self.assertEqual(self.herdr.refresh(seed), seed)
+
+                            # Independently observe the server's inherited
+                            # defaults on a newly created native terminal.
+                            self.herdr.launch("Independent native probe", str(self.other), [
+                                "/bin/bash", "-c", '"$1" independent; exec /bin/sleep 60', "_", str(self.snapshot)
+                            ], {})
+                            wait_until((self.output / "independent.json").is_file)
+                            independent = self.read("independent")
+                            self.assertEqual(independent["cwd"], str(self.other))
+                            self.assertEqual(independent["env"], {key: stale.get(key) for key in KEYS})
+                        finally:
+                            self.close_new_terminals(original_ids)
+
+    def assert_context_for_extra_roots(self, record, target, repository, worktree, extras):
+        self.assertEqual(record["cwd"], str(target))
+        expected = {
+            "AGENTSTACK_PROJECT_KEY": "live-project", "PROJECT_KEY": "live-project",
+            "AGENTSTACK_PROJECT_REPOSITORY": str(repository),
+            "AGENTSTACK_PROJECT_WORK_DIR": str(target),
+            "AGENTSTACK_PROJECT_WORKTREE_ROOT": str(worktree),
+            "AGENTSTACK_PROTECTED_ROOTS": f"{extras}:{target}" if extras else str(target),
+            "AGENTSTACK_EXTRA_PROTECTED_ROOTS": extras,
+            "AGENTSTACK_PROTECTION_CONTEXT": "workspace-v1",
+        }
+        for name, value in expected.items():
+            self.assertEqual(record["env"][name], value, (name, record))
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+                     "AGENTSTACK_PROJECT_CONTEXT", "AGENTSTACK_LOOKUP_PROJECT_KEY"):
+            self.assertFalse(record["env"][name], (name, record))
 
     def test_failed_resolution_leaves_callers_environment_unchanged(self) -> None:
         script = '. "$1"; BIN_DIR="$2"; before="$(export -p)"; '

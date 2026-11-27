@@ -8,7 +8,7 @@
 
 ## 隔離設定
 
-`AGENTSTACK_CLIENT_CONFIG` に owner の0600 JSONを明示します。cwd・旧 project env・tmux の name は宛先を選びません。省略時にだけ wrapper root の `runtime-client.json` を確認し、それも無ければ旧経路です。明示した設定が無い・不正・fenced のとき、旧経路へ fallback しません。
+`AGENTSTACK_CLIENT_CONFIG` に owner の0600 JSONを明示します。cwd、継承したプロジェクト設定、Herdr の workspace 名は宛先の選択に使いません。省略時にだけ wrapper root の `runtime-client.json` を確認し、それも無ければ旧経路です。明示した設定が無い・不正・fenced のとき、旧経路へ fallback しません。
 
 設定の kind は `orrery-runtime-client-s1`、mode は `global`、`activation_enabled=false`。`wrapper_root` はこの helper の install/checkout root、`isolation_root` は0700の専用一時 directoryです。以下を指定します。
 
@@ -43,7 +43,7 @@ client root は兄弟なので入れ子になりません。固定の親と Mail
 
 `agentstack-reregister` は保存済み ID/token で再接続し、server の canonical name を表示します。旧名前の引数は routing に使いません。program/model の明示引数・env・provider model は登録に反映し、成功した値を private な `client_root/runtime/registration-metadata.json`（`orrery-global-registration-metadata-v1`）に保存します。context は変えないので、別 process の通常再登録で待機中の client を止めません。旧 context の `registration_metadata` は読込み互換だけ維持します。無指定の再接続は保存値で再送します。保存値が無い既存 identity は S1 whois が program/model を返さないため register を呼ばず、`reconnect_mode=observe-only` / `registration_verified=false` を返し、server row を上書きしません。この場合の reregister は `observed ... (registration not refreshed; pass program/model)`、exit 3 です。明示または保存値で register を行った場合だけ `registered`、exit 0 になります。contact policy は `tools/list` を見て、その能力が無い S1 には呼びません。`agentstack-await-reply` は同じ owner の inbox を読み、従来の sender/after-id/timeout の動作を保ちます。一時的な `TRANSPORT_FAILED` は timeout まで再試行し、authority の変更は即停止します。S1 では read/ack と signal clear を変更しません。
 
-provider bootstrap は source した shell に canonical identity を export します。global の `agent-start`、`agent-start-codex`、`agent-start-gemini` は明示した context で登録して provider を起動します。この隔離準備経路は現在の terminal で実行し、新しい tmux session を自動生成しません。旧 mode の picker/tmux 起動は従来どおりです。試験では provider を shell stub に置き換え、実 LLM を起動しません。
+provider bootstrap は source した shell に canonical identity を export します。global の `agent-start`、`agent-start-codex`、`agent-start-gemini` は明示した context で登録して provider を起動します。この隔離準備経路は現在の端末で実行します。別途 detached 起動を指定すると、global 専用の Herdr endpoint を使います。旧 mode の launcher はディレクトリ選択と旧 mode 用の Herdr endpoint での起動を行います。試験では provider に shell stub を使います。
 
 名前解決と session policy は同じ context を照合します。session index の新形式は schema 3 / `global-self` で、instance・agent ID・credential generation・authority epoch を持ちます。window は context の identity だけが保存し、credential/profile/session にある旧 global の余分な window 欄は読むだけで、次の正規保存で省きます。別 agent の登録結果を自分の session に保存しません。旧 schema 2 は旧経路に残します。S1 に対する read-only inspect の window は `window_verification=local-only-server-unverified` と表示し、ready を立てません。明示または保存した program/model で register する再接続時には S1 register で server 照合し `server-verified-by-register` を返します。observe のみの再接続は server 未照合のままです。S2a 以降の server では read-only window capability と program/model を保つ登録更新を使い、server 照合結果を区別します。
 
@@ -71,12 +71,12 @@ S2 の送信・返信・予約・contact、子の lifecycle と共通 proxy は 
 
 ## 確認手順
 
-[開発 venv](../CONTRIBUTING.md#test-environment) と新しい checkout を使います。`tests/test_global_runtime_client.py` は正本 S1 fixture が合成旧 DB を PR3 candidate に変換し、実 HTTP と管理 socket を専用 HOME・空き port で起動します。手元の DB を指定する必要はありません。server は各試験の finally で TERM/必要なら kill し、socket と一時 root を片付けます。
+[開発 venv](../CONTRIBUTING.md#test-environment) と新しい checkout を使います。端末の試験には [Herdr の導入手順](runtime-herdr.md) にあるビルドを使います。`tests/test_global_runtime_client.py` は正本 S1 fixture が合成旧 DB を PR3 candidate に変換し、実 HTTP と管理 socket を専用 HOME・空き port で起動します。手元の DB を指定する必要はありません。server は各試験の finally で TERM/必要なら kill し、socket と一時 root を片付けます。
 
 ```sh
 check_root=$(mktemp -d)
-mkdir -m 700 "$check_root/home" "$check_root/tmux"
-HOME="$check_root/home" TMUX_TMPDIR="$check_root/tmux" \
+mkdir -m 700 "$check_root/home"
+HOME="$check_root/home" \
   PYTHONPATH=.:packages/agentstack_mail/src .venv/bin/python -m pytest -q \
   tests/test_global_runtime_client.py tests/test_await_reply.py \
   tests/test_reregister_diagnostics.py tests/test_persistent_agents.py
@@ -100,7 +100,7 @@ private_home = tempfile.TemporaryDirectory(prefix='client-check-home-')
 fixture = None
 try:
     for key in list(os.environ):
-        if key.startswith(('AGENTSTACK_', 'AGS_')) or key in {'TMUX', 'TMUX_PANE', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'}:
+        if key.startswith(('AGENTSTACK_', 'AGS_')) or key in {'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'}:
             patch.delenv(key, raising=False)
     patch.setenv('HOME', private_home.name)
     patch.setenv('AGENTSTACK_MAIL_ENV_FILE', str(Path(private_home.name) / 'absent.env'))

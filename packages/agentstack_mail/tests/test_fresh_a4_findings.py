@@ -87,8 +87,8 @@ def test_fresh_delivery_admission_uses_observed_composer(tmp_path, monkeypatch, 
             commands, _, _ = mocked_os(monkeypatch, screen=screen)
             if ready:delivery.target(client, ROOT)
             else:
-                with pytest.raises(B1Error, match='FRESH_TMUX_TARGET_NOT_READY'):delivery.target(client, ROOT)
-            assert commands and all(row[0][0] == 'capture-pane' for row in commands)
+                with pytest.raises(B1Error, match='FRESH_TERMINAL_TARGET_NOT_READY'):delivery.target(client, ROOT)
+            assert commands and all(row[0][0] == 'read' for row in commands)
     asyncio.run(run())
 
 
@@ -100,11 +100,11 @@ def test_old_localized_birth_stays_refused_instead_of_rebinding(tmp_path, monkey
             current = 'Wed Oct 21 22:30:25 2026'
             row['pane_process_start'] = old
             row['runner']['process_start'] = row['provider']['process_start'] = old
-            (run/'tmux.json').write_text(json.dumps(row));(run/'tmux.json').chmod(0o600)
+            (run/delivery.ROUTE_FILE).write_text(json.dumps(row));(run/delivery.ROUTE_FILE).chmod(0o600)
             commands, _, processes = mocked_os(monkeypatch)
             processes['process_snapshot'] = lambda: {100: (1, os.getuid(), current),
                 101: (100, os.getuid(), current), 102: (101, os.getuid(), current)}
-            with pytest.raises(B1Error, match='FRESH_TMUX_TARGET_CHANGED'):delivery.target(client, ROOT)
+            with pytest.raises(B1Error, match='FRESH_TERMINAL_TARGET_CHANGED'):delivery.target(client, ROOT)
             assert commands == []
     asyncio.run(run())
 
@@ -128,9 +128,9 @@ def test_multiline_footer_shaped_draft_is_not_delivered(tmp_path, monkeypatch, d
             commands, _, _ = mocked_os(monkeypatch, screen=screen)
             await runtime.core.write_message('send', **send_args(runtime, people,
                 auth=people[1]['auth'], recipients=[{'target_name': 'Alpha'}]))
-            with pytest.raises(B1Error, match='FRESH_TMUX_TARGET_NOT_READY'):
+            with pytest.raises(B1Error, match='FRESH_TERMINAL_TARGET_NOT_READY'):
                 await delivery.deliver(client, ROOT)
-            assert all(args[0] not in ('paste-buffer', 'send-keys') for args, _ in commands)
+            assert all(args[0] not in ('paste', 'enter') for args, _ in commands)
     asyncio.run(run())
 
 

@@ -1,4 +1,4 @@
-"""The deck's LINKED badge must mean tmux/mail identity linkage."""
+"""The deck's LINKED badge must mean terminal/mail identity linkage."""
 from __future__ import annotations
 
 import pathlib
@@ -19,10 +19,10 @@ def _session(name: str, *, attached: bool) -> dict:
     }
 
 
-def _build(monkeypatch, tmux_name: str, mail_name: str, *, attached: bool):
+def _build(monkeypatch, terminal_name: str, mail_name: str, *, attached: bool):
     monkeypatch.setattr(
-        server, "tmux_state",
-        lambda: {tmux_name: _session(tmux_name, attached=attached)},
+        server, "terminal_sessions",
+        lambda: {terminal_name: _session(terminal_name, attached=attached)},
     )
     monkeypatch.setattr(
         server, "agentmail_state",
@@ -43,7 +43,7 @@ def _build(monkeypatch, tmux_name: str, mail_name: str, *, attached: bool):
     return server.build_agents()[0]
 
 
-def test_attached_tmux_client_is_not_an_identity_link(monkeypatch):
+def test_attached_terminal_client_is_not_an_identity_link(monkeypatch):
     row = _build(
         monkeypatch, "Zesty-Einstein", "MossyEagle", attached=True,
     )
@@ -51,7 +51,7 @@ def test_attached_tmux_client_is_not_an_identity_link(monkeypatch):
     assert row["mail_linked"] is False
 
 
-def test_exact_tmux_and_mail_name_is_linked_even_without_a_client(monkeypatch):
+def test_exact_terminal_and_mail_name_is_linked_even_without_a_client(monkeypatch):
     row = _build(
         monkeypatch, "MossyEagle", "MossyEagle", attached=False,
     )
@@ -59,7 +59,7 @@ def test_exact_tmux_and_mail_name_is_linked_even_without_a_client(monkeypatch):
     assert row["mail_linked"] is True
 
 
-def test_linked_badge_uses_mail_linkage_not_tmux_attachment():
+def test_linked_badge_uses_mail_linkage_not_terminal_attachment():
     ui = (
         pathlib.Path(__file__).resolve().parent.parent
         / "dashboard" / "index.html"

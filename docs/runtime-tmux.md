@@ -1,5 +1,7 @@
 # tmux consumer の共有境界
 
+現在の端末バックエンドの設定と切替は [Herdr の端末実行と対象照合](runtime-herdr.md) を参照してください。この文書は旧環境の復旧用です。
+
 この draft の共有 helper は、旧 consumer の transport 固定と対象保護のためのものです。公開 Mail tool・dashboard API は増えません。既定の legacy と activation=false は維持し、専用 server での新規 global 起動はまだ有効にしません。cockpit の global terminal/protocol 移植は後続です。
 
 ## CLI と schema

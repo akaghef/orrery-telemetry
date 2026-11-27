@@ -20,7 +20,7 @@ WORK = "• Working (1s • esc to interrupt)\n" + IDLE
 
 def sample(capture=1, text=CAPACITY, **extra):
     return dict(name="ChildCurie", agent_id=2, project_key="/project",
-                generation="101:$1:17", parent="ParentNewton", capture_id=capture,
+                generation="101:term_first:17", parent="ParentNewton", capture_id=capture,
                 evidence=stalls.classify(text), **extra)
 
 
@@ -179,7 +179,7 @@ def test_two_captures_one_notice_restart_then_work_rearms(tmp_path):
     assert sent == []
     monitor.tick([sample(2)], now=110)
     assert len(sent) == 1
-    assert monitor.view("ChildCurie", "101:$1:17")["notification_status"] == "sent"
+    assert monitor.view("ChildCurie", "101:term_first:17")["notification_status"] == "sent"
     for n in range(3, 6):
         monitor.tick([sample(n)], now=110 + n)
     restarted = stalls.Monitor(path, lambda row, event: sent.append(event) or "sent")
@@ -189,7 +189,7 @@ def test_two_captures_one_notice_restart_then_work_rearms(tmp_path):
     restarted.tick([sample(9)], now=135)
     assert len(sent) == 1
     restarted.tick([sample(10, text=WORK)], now=140)
-    assert restarted.view("ChildCurie", "101:$1:17") is None
+    assert restarted.view("ChildCurie", "101:term_first:17") is None
     restarted.tick([sample(11)], now=145)
     restarted.tick([sample(12)], now=150)
     assert len(sent) == 2
@@ -217,7 +217,7 @@ def test_delivery_errors_are_not_retried(tmp_path, result):
     for n in range(1, 6):
         monitor.tick([sample(n)], now=100 + n * 5)
     assert len(sent) == 1
-    assert monitor.view("ChildCurie", "101:$1:17")["notification_status"] == result
+    assert monitor.view("ChildCurie", "101:term_first:17")["notification_status"] == result
 
 
 def test_generation_change_and_two_monitors_do_not_duplicate(tmp_path):
@@ -230,7 +230,7 @@ def test_generation_change_and_two_monitors_do_not_duplicate(tmp_path):
     first.tick([sample(3)], now=110)
     assert len(sent) == 1
     row = sample(4)
-    row["generation"] = "101:$2:18"
+    row["generation"] = "101:term_second:18"
     first.tick([row], now=115)
     row["capture_id"] = 5
     second.tick([row], now=120)
@@ -264,53 +264,32 @@ def test_worker_runs_without_http_requests(tmp_path):
     assert not worker.is_alive()
 
 
-def test_isolated_real_tmux_capture(tmp_path):
-    """No default tmux socket or agent panes are read in this integration check."""
-    import shutil
-    if not shutil.which("tmux"):
-        pytest.skip("tmux unavailable")
-    import os
-    import tempfile
-    directory = tempfile.TemporaryDirectory(prefix="stall-tmux-", dir="/private/tmp")
-    socket = directory.name + "/s"
-    env = {**os.environ, "HOME": str(tmp_path), "TMUX": ""}
-    def tmux(*args):
-        return subprocess.run(["tmux", "-f", "/dev/null", "-S", socket, *args], capture_output=True,
-                              text=True, timeout=5, check=True, env=env)
-    screen = tmp_path / "screen.txt"
-    screen.write_text(CAPACITY)
-    tmux("new-session", "-d", "-s", "FixtureCurie", "-x", "130", "-y", "20",
-         "cat " + str(screen) + "; sleep 10")
-    try:
-        import time
-        end = time.monotonic() + 2
-        text = ""
-        while time.monotonic() < end:
-            text = tmux("capture-pane", "-p", "-J", "-t", "FixtureCurie").stdout
-            if "Selected model" in text:
-                break
-            time.sleep(.02)
-        assert stalls.classify(text)["state"] == "capacity"
-    finally:
-        tmux("kill-server")
-        directory.cleanup()
+def test_isolated_real_herdr_capture(tmp_path):
+    import sys
+
+    from _herdr_fixture import running_herdr, wait_until
+
+    writer = "import sys, time; print(sys.argv[1], flush=True); time.sleep(30)"
+    with running_herdr(headless_geometry=(131, 20)) as (_, client):
+        target = client.launch("FixtureCurie", str(tmp_path), [sys.executable, "-c", writer, CAPACITY])
+
+        def captured_capacity():
+            text = client.read(target, source="recent-unwrapped")
+            return text if "Selected model" in text else None
+
+        assert stalls.classify(wait_until(captured_capacity))["state"] == "capacity"
 
 
 @pytest.mark.parametrize("width", [60, 80, 100, 120])
 @pytest.mark.parametrize("remote", [False, True])
 def test_capacity_in_real_pane_after_codex_wrap(tmp_path, monkeypatch, width, remote):
-    """Codex's explicit history newlines survive capture-pane -J."""
-    import os
-    import shlex
-    import shutil
+    """Explicit history newlines survive Herdr capture at the actual PTY width."""
     import sys
-    import tempfile
     import textwrap
-    import time
+
+    from _herdr_fixture import ROOT, running_herdr, wait_until
     from dashboard import server
 
-    if not shutil.which("tmux"):
-        pytest.skip("tmux unavailable")
     error = ERROR if not remote else "■ Error running remote compact task: " + ERROR.removeprefix("■ ")
     wrapped = textwrap.fill(error, width=width, subsequent_indent="  ")
     frame = tmp_path / "frame.txt"
@@ -318,59 +297,54 @@ def test_capacity_in_real_pane_after_codex_wrap(tmp_path, monkeypatch, width, re
     if remote and width == 80:
         fixture = Path(__file__).parent / "fixtures" / "codex-remote-compact-capacity-80.txt"
         assert fixture.read_text().startswith(wrapped + "\n")
-    env = {**os.environ, "HOME": str(tmp_path), "TMUX": ""}
-    run = subprocess.run
-    with tempfile.TemporaryDirectory(prefix="stall-wrap-", dir="/private/tmp" if Path("/private/tmp").is_dir() else None) as directory:
-        socket = directory + "/s"
+    writer = """import os, pathlib, sys, time
+sys.path.insert(0, sys.argv[1])
+from herdr_agent_bindings import AgentBindings
+from herdr_runtime import HerdrClient
+AgentBindings(pathlib.Path.cwd(), HerdrClient.from_env()).bind_current("FixtureWrap", os.getpid())
+print(f"Fixture PTY columns: {os.get_terminal_size().columns}", flush=True)
+print(pathlib.Path(sys.argv[2]).read_text(), flush=True)
+time.sleep(30)
+"""
+    # Herdr reserves one viewport column for the pane edge.
+    with running_herdr(headless_geometry=(width + 1, 24)) as (_, client):
+        monkeypatch.setenv("AGENTSTACK_HERDR_SOCKET", str(client.path))
+        monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
+        monkeypatch.setattr(server, "_project_key", lambda: str(tmp_path))
+        monkeypatch.setattr(server, "_rt_cache", {})
+        monkeypatch.setattr(server, "_provider_captures", {})
+        target = client.launch(
+            "FixtureWrap", str(tmp_path),
+            [sys.executable, "-c", writer, str(ROOT / "bin" / "lib"), str(frame)],
+            {"AGENTSTACK_HERDR_SOCKET": str(client.path), "AGENTSTACK_PROJECT_KEY": str(tmp_path)},
+        )
 
-        def tmux(*args):
-            return run(["tmux", "-f", "/dev/null", "-S", socket, *args],
-                capture_output=True, text=True, timeout=5, check=True, env=env)
+        def capture():
+            text = client.read(target, source="recent-unwrapped")
+            return text if "sol medium" in text else None
 
-        writer = "import pathlib,sys,time; print(pathlib.Path(sys.argv[1]).read_text(),flush=True); time.sleep(10)"
-        try:
-            tmux("new-session", "-d", "-s", "FixtureWrap", "-x", str(width), "-y", "24",
-                shlex.join([sys.executable, "-c", writer, str(frame)]))
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                captured = tmux("capture-pane", "-p", "-J", "-t", "FixtureWrap").stdout
-                if "sol medium" in captured:
-                    break
-                time.sleep(.02)
-            assert tmux("display-message", "-p", "-t", "FixtureWrap", "#{pane_width}").stdout.strip() == str(width)
-            # Explicit Codex-style newlines survive -J; terminal wraps join.
-            assert wrapped in captured
-            assert len(wrapped.splitlines()) == (2 if len(error) > width else 1)
+        captured = wait_until(capture)
+        assert f"Fixture PTY columns: {width}" in captured
+        assert wrapped in captured
+        assert len(wrapped.splitlines()) == (2 if len(error) > width else 1)
 
-            # Bind the owned real endpoint to the normal shared consumer.
-            # Capture/admission/PID-start checks must use the same server;
-            # a capture-only subprocess mock would skip its transport proof.
-            server_pid = tmux("display-message", "-p", "#{pid}").stdout.strip()
-            monkeypatch.setenv("HOME", str(tmp_path))
-            monkeypatch.setenv("AGENTSTACK_HOME", str(tmp_path / ".agentstack"))
-            monkeypatch.setenv("AGENTSTACK_LABEL_PREFIX", "org.agentstack.test.stall-wrap")
-            monkeypatch.setenv("TMUX", socket + "," + server_pid + ",0")
-            monkeypatch.delenv("TMUX_PANE", raising=False)
-            monkeypatch.setattr(server, "_rt_cache", {})
-            monkeypatch.setattr(server, "_provider_captures", {})
-            server._agent_runtime("FixtureWrap", 101, "$1")
-            assert server._provider_captures["FixtureWrap"][2]["state"] == "capacity"
-        finally:
-            run(["tmux", "-S", socket, "kill-server"], capture_output=True, timeout=5, env=env)
+        server._agent_runtime("FixtureWrap", 101, target.terminal_id)
+        assert server._provider_captures["FixtureWrap"][2]["state"] == "capacity"
 
 
 def test_sampler_uses_shared_capture_and_session_parent(monkeypatch):
     from dashboard import server
-    session = dict(created=101, session_id="$1", pane_pid=17)
-    monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": session})
+    session = dict(created=101, session_id="term_first", pane_pid=17)
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {"ChildCurie": session})
     monkeypatch.setattr(server, "agentmail_state", lambda: ({"ChildCurie": {"program": "codex"}}, {}))
     monkeypatch.setattr(server, "_process_tree_snapshot", lambda: {})
-    monkeypatch.setattr(server, "_tmux_row_state", lambda *a: ("codex", "agent", True, None))
+    monkeypatch.setattr(server, "_terminal_row_state", lambda *a: ("codex", "agent", True, None))
     monkeypatch.setattr(server, "_codex_registration", lambda name: dict(agent_id=2, project_key="/project"))
     monkeypatch.setattr(server, "_batched_registrations", lambda: None)
     monkeypatch.setattr(server, "_agent_runtime", lambda *a: {})
-    monkeypatch.setattr(server, "_tmux", lambda argv: "PARENT_AGENT=ParentNewton\n")
-    monkeypatch.setattr(server, "_provider_captures", {"ChildCurie": ("101:$1", 10, stalls.classify(CAPACITY))})
+    monkeypatch.setattr(server, "_terminal_session_env", lambda name, key: "ParentNewton")
+    monkeypatch.setattr(server, "_parent_env_memo", {})
+    monkeypatch.setattr(server, "_provider_captures", {"ChildCurie": ("101:term_first", 10, stalls.classify(CAPACITY))})
     rows = server._provider_stall_samples()
     assert rows == [sample(10)]
 
@@ -380,9 +354,8 @@ def test_sender_checks_child_owner_and_parent_before_existing_mail_helper(tmp_pa
     from dashboard import server
     from types import SimpleNamespace
     row = sample(2)
-    session = dict(created=101, session_id="$1", pane_pid=17)
-    monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": session})
-    monkeypatch.setattr(server, "_tmux", lambda a: "PARENT_AGENT=ParentNewton")
+    session = dict(created=101, session_id="term_first", pane_pid=17, parent_agent="ParentNewton")
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {"ChildCurie": session})
     monkeypatch.setattr(server, "_codex_registration", lambda n: dict(agent_id=2, project_key="/project"))
     monkeypatch.setattr(server, "_resume_registration", lambda *a: {"agent_id": 1})
     monkeypatch.setattr(server, "_runtime_agent_token", lambda n: "fixture-owner")
@@ -497,7 +470,7 @@ def test_expired_absent_generation_is_pruned_only_with_proof(tmp_path, names, pr
     monitor.tick([sample(1)], now=100)
     monitor.tick([sample(2)], now=105)
     monitor.tick([], now=100 + 31 * 86400)
-    assert (monitor.view("ChildCurie", "101:$1:17") is None) == pruned
+    assert (monitor.view("ChildCurie", "101:term_first:17") is None) == pruned
 
 
 @pytest.mark.parametrize("response, expected", [
@@ -509,8 +482,8 @@ def test_expired_absent_generation_is_pruned_only_with_proof(tmp_path, names, pr
 def test_explicit_mail_rejection_differs_from_unknown_delivery(monkeypatch, response, expected):
     from dashboard import server
     from types import SimpleNamespace
-    monkeypatch.setattr(server, "tmux_state", lambda: {"ChildCurie": dict(created=101, session_id="$1", pane_pid=17)})
-    monkeypatch.setattr(server, "_tmux", lambda a: "PARENT_AGENT=ParentNewton")
+    session = dict(created=101, session_id="term_first", pane_pid=17, parent_agent="ParentNewton")
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {"ChildCurie": session})
     monkeypatch.setattr(server, "_codex_registration", lambda n: dict(agent_id=2, project_key="/project"))
     monkeypatch.setattr(server, "_resume_registration", lambda *a: {"agent_id": 1})
     monkeypatch.setattr(server, "_runtime_agent_token", lambda n: "fixture-owner")
@@ -545,7 +518,7 @@ def test_delayed_work_cannot_rearm_a_newer_stalled_episode(tmp_path):
     a.tick([sample(10)], now=100)
     a.tick([sample(20)], now=105)
     b.tick([sample(15, text=WORK)], now=106)
-    assert b.view("ChildCurie", "101:$1:17") is not None
+    assert b.view("ChildCurie", "101:term_first:17") is not None
     a.tick([sample(30)], now=110)
     a.tick([sample(40)], now=115)
     assert len(sent) == 1
@@ -591,7 +564,7 @@ def test_work_after_clear_advances_shared_capture_floor(tmp_path):
     b.tick([sample(40)], now=120)
     b.tick([sample(45)], now=125)
     assert len(sent) == 1
-    assert b.view("ChildCurie", "101:$1:17") is None
+    assert b.view("ChildCurie", "101:term_first:17") is None
     restarted = stalls.Monitor(path, send)
     restarted.tick([sample(46)], now=130)
     restarted.tick([sample(47)], now=135)
@@ -609,7 +582,7 @@ def test_work_writes_capture_order_only_for_tracked_children(tmp_path, monkeypat
     if history == "never_candidate":
         # Another child's journal must not make this working child writable.
         other = sample(1)
-        other.update(name="OtherChild", agent_id=3, generation="102:$2:18")
+        other.update(name="OtherChild", agent_id=3, generation="102:term_second:18")
         monitor.tick([other], now=100)
     else:
         monitor.tick([sample(10)], now=100)

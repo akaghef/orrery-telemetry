@@ -229,17 +229,12 @@ def _fresh_render(tmp_path,*functions,commands='',overrides=None):
 
 
 @contextmanager
-def _normal_socket_witness():
-    """Stat-only witness; keep sockaddr_un independent of pytest node paths."""
-    import socket,tempfile
-    with tempfile.TemporaryDirectory(prefix='o213-w-',dir='/tmp') as directory:
-        folder=pathlib.Path(directory).resolve();folder.chmod(0o700)
-        path=folder/'s';witness=socket.socket(socket.AF_UNIX)
-        try:
-            assert len(bytes(path))<100,'private socket path exceeds fixture budget'
-            witness.bind(str(path));path.chmod(0o600)
-            yield path
-        finally:witness.close();path.unlink(missing_ok=True)
+def _normal_herdr_endpoint():
+    """Give installer preparation a real private Herdr endpoint to verify."""
+    from _herdr_fixture import running_herdr
+
+    with running_herdr() as (_, herdr):
+        yield herdr.path
 
 
 def _normal_manifest_input_check():
@@ -323,10 +318,9 @@ def test_fresh_and_codex_default_settings_coexist_through_render_and_reload(tmp_
     codex=dict(CODEX_DEFAULT_MODEL_SETTING='gpt-fixture-terra',CODEX_DEFAULT_EFFORT_SETTING='high',
         CHOSEN_SETTINGS=' '.join(chosen_names),PATH_VALUE=DEFAULT_PATH)
     async def scenario():
-        # A real private prepared context, with a stat-only socket witness.
-        # Neither this witness nor the two explicit service-status doubles
-        # below are evidence of a live service or real tmux acceptance.
-        with _normal_socket_witness() as path:
+        # The two service-status doubles exercise reload, alongside the real
+        # native Herdr endpoint used by prepare_fresh_install.
+        with _normal_herdr_endpoint() as path:
             layout=await _normal_startup_layout(tmp_path,path,[19876,19877,19879],render_overrides=codex)
             _normal_assert_layout(layout)
             target=layout['target'];saved=layout['saved']
@@ -669,9 +663,7 @@ def test_normal_startup_setup_uses_actual_payload_render_and_separates_contexts(
     """Telemetry alone: always runs, without a cockpit checkout."""
     import asyncio,socket
     async def scenario():
-        # This is a stat-only socket witness for the mock. It is not a tmux
-        # server and is never reported as actual transport acceptance.
-        with _normal_socket_witness() as path:
+        with _normal_herdr_endpoint() as path:
             layout=await _normal_startup_layout(tmp_path,path,[19876,19877,19879])
             _normal_assert_layout(layout)
             a,b=(_normal_dashboard_environment(layout,row,19877+i,'dashboard-'+str(i))
@@ -697,7 +689,7 @@ def test_normal_startup_external_setup_uses_actual_payload_render_and_saved_load
     if not os.environ.get('ORRERY_TEST_COCKPIT_ROOT') or not (c/'bridge/runtime_target.py').is_file():
         pytest.skip('ORRERY_TEST_COCKPIT_ROOT must name a cockpit checkout')
     async def scenario():
-        with _normal_socket_witness() as path:
+        with _normal_herdr_endpoint() as path:
             layout=await _normal_startup_layout(tmp_path,path,[19876,19877,19879])
             _normal_assert_layout(layout)
             spec=importlib.util.spec_from_file_location('normal_startup_mock_boundary',c/'bridge/runtime_target.py')
@@ -808,19 +800,16 @@ def test_normal_startup_owned_process_cleanup_and_exact_health_checks(tmp_path):
 
 def test_external_normal_startup_private_mail_dashboard_and_saved_cockpit(tmp_path):
     """External operator only: regular entrypoints, no OS manager/live install."""
-    import asyncio,json,os,plistlib,runpy,shutil,socket,sys,tempfile,threading,time
+    import asyncio,json,os,plistlib,socket,sys,threading,time
     import http.server,urllib.request
     from pathlib import Path
     import pytest
+    from _herdr_fixture import running_herdr
     if os.environ.get('ORRERY_EXTERNAL_NORMAL_STARTUP')!='1':pytest.skip('external normal-startup acceptance only')
     cockpit=Path(os.environ.get('ORRERY_TEST_COCKPIT_ROOT',''))
     if not os.environ.get('ORRERY_TEST_COCKPIT_ROOT') or not (cockpit/'bridge').is_dir():
         pytest.skip('ORRERY_TEST_COCKPIT_ROOT must name a cockpit checkout')
     tmp_path.chmod(0o700)
-    private=Path(tempfile.mkdtemp(prefix='o213-normal-tmux-',dir='/private/tmp'));private.chmod(0o700)
-    socket_path=private/'tmux.sock';tmux=shutil.which('tmux');assert tmux,'tmux missing'
-    # Every query/stop below names this exact -S socket. No default/live server.
-    prefix=[tmux,'-u','-S',str(socket_path)]
     reserved=[]
     for _ in range(4):
         s=socket.socket();s.bind(('127.0.0.1',0));reserved.append(s)
@@ -829,6 +818,8 @@ def test_external_normal_startup_private_mail_dashboard_and_saved_cockpit(tmp_pa
     assert len(set(ports))==4 and not set(ports)&{8765,8770,8781,8791}
     proof=dict(last_stage='private-start',real_os_managers=False,finder_gui=False,
         wheel_or_live_install=False,real_provider=False,mail_control={},processes_stopped=False,private_socket_stopped=False)
+    herdr_scope=running_herdr()
+    socket_path=None
     owned=_NormalOwnedProcesses(tmp_path);layout=None;foreign=None;foreign_thread=None;env_bytes=None
     def command(argv,env,timeout=35):
         return subprocess.run(argv,env=env,cwd=tmp_path,stdin=subprocess.DEVNULL,
@@ -854,8 +845,9 @@ def test_external_normal_startup_private_mail_dashboard_and_saved_cockpit(tmp_pa
         data=layout['saved']|{'AGENTSTACK_FRESH_CLIENT_CONTEXT':context['context_path']}
         (layout['target']/'env.sh').write_text('\n'.join('export '+k+'='+shlex.quote(v) for k,v in data.items())+'\n')
     try:
-        env={k:v for k,v in os.environ.items() if k not in {'TMUX','TMUX_PANE'}}
-        rc('private-tmux',[*prefix,'new-session','-d','-s','orrery-normal-fixture','/bin/sleep','300'],env)
+        _, herdr=herdr_scope.__enter__()
+        socket_path=herdr.path
+        herdr.launch('Normal startup fixture', tmp_path, ['/bin/sleep','300'])
         layout=asyncio.run(_normal_startup_layout(tmp_path,socket_path,ports[:3]));_normal_assert_layout(layout)
         env_bytes=(layout['target']/'env.sh').read_bytes()
         proof.update(real_payload_twice=True,real_render_and_manifest=True,prepared_identity_preserved=True,
@@ -878,7 +870,7 @@ def test_external_normal_startup_private_mail_dashboard_and_saved_cockpit(tmp_pa
             env=_normal_dashboard_environment(layout,context,port,label)
             entry=owned.spawn(label,[sys.executable,str(layout['target']/'dashboard/service_runner.py')],env)
             wait_json('http://127.0.0.1:'+str(port)+'/api/version',entry,
-                lambda value:value.get('api')==35 and value.get('runtime_mode')=='fresh' and value.get('mail_instance_id')==layout['instance'])
+                lambda value:value.get('api')==59 and value.get('runtime_mode')=='fresh' and value.get('mail_instance_id')==layout['instance'])
             return entry
         proof['last_stage']='dashboard-and-host'
         dash=start_dashboard('dashboard-a',layout['contexts'][0],ports[1])
@@ -949,12 +941,12 @@ def test_external_normal_startup_private_mail_dashboard_and_saved_cockpit(tmp_pa
                 started=re.findall(r'Started server process \[(\d+)\]',text)
                 finished=re.findall(r'Finished server process \[(\d+)\]',text)
                 proof['owned_server_started_finished_match']=bool(started) and sorted(started)==sorted(finished)
-        def stop_tmux():
-            command([*prefix,'kill-server'],{k:v for k,v in os.environ.items() if k not in {'TMUX','TMUX_PANE'}})
-            remains=command([*prefix,'list-sessions'],{k:v for k,v in os.environ.items() if k not in {'TMUX','TMUX_PANE'}})
-            proof['private_socket_stopped']=remains.returncode!=0
+        def stop_herdr():
+            if socket_path is not None:
+                herdr_scope.__exit__(None,None,None)
+                proof['private_socket_stopped']=not socket_path.exists()
         _normal_cleanup(proof,[('foreign',close_foreign),('settings',restore_settings),
-            ('processes',close_owned),('mail',stop_mail),('tmux',stop_tmux)],
+            ('processes',close_owned),('mail',stop_mail),('herdr',stop_herdr)],
             lambda:(tmp_path/'normal-startup-proof.json').write_text(json.dumps(proof,indent=2)+'\n'))
     assert proof['last_stage']=='accepted'
     assert proof['processes_stopped'] and proof['private_socket_stopped']

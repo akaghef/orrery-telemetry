@@ -42,7 +42,7 @@ PreToolUse は絶対 path の coverage と自己 ACTIVE の期限を read で確
 
 既定/明示 `warn-open` の初期 transport 通信断は、旧 hook と同じ警告・監査付きで編集を許可します。拒否の実設定値は `AGENTSTACK_MAIL_OUTAGE_POLICY=block` です。context/owner/binding/schema 不正、HTTP/MCP の拒否、結果不明の renew は warn-open の対象外です。PostToolUse は完了済み編集を戻せず、失敗を監査します。grace は旧設定 `AGENTSTACK_RELEASE_GRACE_SECONDS`（fallback: `FILE_RESERVATION_RELEASE_GRACE_SECONDS`）、既定90秒です。`runtime/release-debounce/<lease-id>.json` の slot は別 file の編集で上書きしません。worker は世代・捕捉済み lease ID・revision・期限を照合し、遅延中に更新・再取得された予約を解放しません。`AGENTSTACK_MAIL_DISABLED=1` は hook の context/owner 読込みと通信より先に skip します。
 
-SessionEnd と cleanup は同じ end 操作です。同 ID の別 session が live または ps/tmux の結果が unknown なら、解放も退役もしません。最後の child は server の retire 1本（ACTIVE の解放を含む）、最後の standalone は自己 ACTIVE の release だけです。実行の証拠は固定 `runtime/live-sessions/` に保存し、予約の session 別所有表は作りません。provider PID の出生時刻が確認できなければ unknown を保ちます。
+SessionEnd と cleanup は同じ end 操作です。同じ ID に別の生存セッションがある場合や、プロセスと Herdr 端末の証拠から生存を判断できない場合は、予約と登録を保持します。最後の child は server の retire 1本（ACTIVE の解放を含む）、最後の standalone は自己 ACTIVE の release だけです。実行の証拠は固定 `runtime/live-sessions/` に保存し、予約の session 別所有表は作りません。provider PID の出生時刻が確認できなければ unknown を保ちます。
 
 保管期限後の `agentstack-purge-child-resume` は、未完了 pending が無く退役済みと確認できる場合に固定の生成 task だけを消します。credential・self session 記録・provider transcript は保持します。
 

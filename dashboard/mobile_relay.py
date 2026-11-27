@@ -520,7 +520,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400,{'error':'input_request_invalid'});return
         try:self._send(200,self.server.mobile_input.call(operation,payload),utf8=operation=='preview')
         except Exception as error:
-            # A lost response cannot establish whether a commit reached tmux.
+            # A lost response cannot establish whether a commit reached Herdr.
             # The UI retains only the operation ID, offers status, and never
             # repeats the send automatically.
             reason=str(error) if isinstance(error,mobile_input.InputUnavailable) and mobile_input.attachment_error(operation,str(error)) else 'input_unavailable'

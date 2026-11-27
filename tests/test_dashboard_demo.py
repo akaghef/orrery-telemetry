@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import os
-import pytest
-
 import json
 import socket
 import stat
@@ -22,24 +19,27 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-@pytest.mark.skipif(
-    os.environ.get("GITHUB_ACTIONS") == "true",
-    reason="starts a real dashboard/service process; fails only on GitHub-hosted runners (no interactive user session), cause not isolated yet — run 33846626836",
-)
 def test_dashboard_demo_up_verify_down(tmp_path: Path):
     demo = tmp_path / "dashboard-demo"
     port = _free_port()
-    up = subprocess.run(
-        [sys.executable, str(SCRIPT), "up", "--install-dir", str(demo), "--port", str(port)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
     try:
+        up = subprocess.run(
+            [sys.executable, str(SCRIPT), "up", "--install-dir", str(demo), "--port", str(port)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
         result = json.loads(up.stdout)
         assert result["ok"] is True
-        assert stat.S_IMODE((demo / ".agentstack-dashboard-demo.json").stat().st_mode) == 0o600
+        marker_path = demo / ".agentstack-dashboard-demo.json"
+        assert stat.S_IMODE(marker_path.stat().st_mode) == 0o600
+        herdr_path = Path(json.loads(marker_path.read_text())["herdr"]["socket"])
+        assert herdr_path.is_socket()
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/version", timeout=3) as response:
+            backend = json.load(response)["terminal_backend"]
+        assert backend["name"] == "herdr"
+        assert backend["available"] is True
         assert len(result["agents"]) == 13
         assert result["state_counts"] == {
             "agent": 7,
@@ -80,6 +80,9 @@ def test_dashboard_demo_up_verify_down(tmp_path: Path):
             check=True,
         )
         recreated_result = json.loads(recreated.stdout)
+        assert not herdr_path.exists()
+        herdr_path = Path(json.loads(marker_path.read_text())["herdr"]["socket"])
+        assert herdr_path.is_socket()
         assert recreated_result["message_deliveries"] == result["message_deliveries"]
         assert recreated_result["spawn"] == result["spawn"]
 
@@ -125,6 +128,7 @@ def test_dashboard_demo_up_verify_down(tmp_path: Path):
             check=False,
         )
     assert not demo.exists()
+    assert not herdr_path.exists()
 
 
 def test_dashboard_demo_refuses_live_port_and_unowned_directory(tmp_path: Path):
@@ -159,7 +163,13 @@ def test_demo_mode_is_literal_legacy_and_does_not_inherit_global_owner(tmp_path,
     monkeypatch.setenv('AGENTSTACK_RUNTIME_MODE','global')
     monkeypatch.setenv('AGENTSTACK_CLIENT_CONFIG','/unreadable/context')
     monkeypatch.setenv('AGENTSTACK_GLOBAL_SERVER_CONFIG','/unreadable/config')
+    monkeypatch.setenv('AGENTSTACK_HERDR_SOCKET', '/external/agentstack.sock')
+    monkeypatch.setenv('HERDR_PANE_ID', 'ambient-pane')
+    monkeypatch.setenv('PARENT_AGENT', 'Ambient-Parent')
     env=api['_server_env'](tmp_path,12345,'fixture')
     assert env['AGENTSTACK_RUNTIME_MODE']=='legacy'
     assert 'AGENTSTACK_CLIENT_CONFIG' not in env
     assert 'AGENTSTACK_GLOBAL_SERVER_CONFIG' not in env
+    assert 'AGENTSTACK_HERDR_SOCKET' not in env
+    assert 'HERDR_PANE_ID' not in env
+    assert 'PARENT_AGENT' not in env

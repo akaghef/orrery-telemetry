@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from _pane_submission_fixture import load_submission
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -18,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
     ("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", "auto · Gemini 3.8 Flash · low"),
 ])
 def test_early_antigravity_footer_and_mcp_menu_are_recognized(prompt, footer):
-    submission = runpy.run_path(str(ROOT / "bin/lib/pane_submission.py"))
+    submission = load_submission()
     metadata = "/tmp/fixture.sock\t100\t%1\t200\t1\t0\t2\t1\tagy"
     border = "─" * 80
     blank = submission["frame"](metadata,
@@ -38,12 +40,12 @@ def test_early_antigravity_footer_and_mcp_menu_are_recognized(prompt, footer):
     'left-in-editor', 'manual-enter', 'cleared', 'changed-draft', 'changed-inner-space',
 ])
 def test_watcher_restarts_after_pasting_a_wrapped_notice(monkeypatch, tmp_path, editor, interleaving, body_length):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     submit = submission['submit']
-    monkeypatch.setitem(submit.__globals__, 'try_lock',
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'try_lock',
                         lambda view: os.open(tmp_path / 'pane.lock', os.O_RDWR | os.O_CREAT, 0o600))
     now = itertools.count()
-    monkeypatch.setitem(submit.__globals__, 'time', SimpleNamespace(
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'time', SimpleNamespace(
         monotonic=lambda: next(now) * .1, sleep=lambda seconds: None))
     body = ('Several words wrapped in the editor. ' * 60)[:body_length]
     text = ('ORRERY Mail notification: message from FixtureSender [normal]: Ready. '
@@ -121,7 +123,7 @@ def test_watcher_restarts_after_pasting_a_wrapped_notice(monkeypatch, tmp_path, 
 
 @pytest.mark.parametrize('terminator', ['\x1b\\', '\x07'])
 def test_watcher_compares_link_labels_without_osc8_targets(terminator):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     metadata = '/tmp/fixture.sock\t100\t%1\t200\t1\t0\t16\t1\tzsh'
     start = f'\x1b]8;id=1;https://example.test/docs{terminator}'
     end = f'\x1b]8;;{terminator}'
@@ -138,7 +140,7 @@ def test_watcher_compares_link_labels_without_osc8_targets(terminator):
 
 @pytest.mark.parametrize('flags', [{'editor': None}, {'scrolled': True}, {'dsh_clipped': True}])
 def test_watcher_does_not_resume_a_draft_it_cannot_fully_identify(flags):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     text = 'ORRERY Mail notification: message from FixtureSender [normal]: Ready.'
     view = submission['Frame'](Path('/tmp/fixture.sock'), 100, '%1', 200, text, False,
                                **({'editor': 'dsh'} | flags))
@@ -146,7 +148,7 @@ def test_watcher_does_not_resume_a_draft_it_cannot_fully_identify(flags):
 
 
 def test_watcher_does_not_resume_when_draft_has_rows_below_the_cursor():
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     metadata = '/tmp/fixture.sock\t100\t%1\t200\t0\t0\t20\t1\tzsh'
     text = 'ORRERY Mail notification: message from FixtureSender [normal]: Ready.'
     lines = [f'› {text}', '  A separate draft line below the cursor.', '  Context 100% left']
@@ -157,7 +159,7 @@ def test_watcher_does_not_resume_when_draft_has_rows_below_the_cursor():
 
 @pytest.mark.parametrize('width', [56, 100])
 def test_watcher_confirms_a_wrapped_hermes_paste_card(width):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     notice = 'ORRERY Mail notification: message from FixtureSender [normal]: ' + 'あ' * 2000
     card = '❯ [Pasted text #1: 1 lines → /private/tmp/fixture-hermes-home/pastes/paste_1_140243.txt]'
     rows = ['☤ fixture · -- · 4s', '─' * width]
@@ -173,7 +175,7 @@ def test_watcher_confirms_a_wrapped_hermes_paste_card(width):
 
 @pytest.mark.parametrize('editor', ['agy', 'claude', 'codex', 'dsh', 'hermes'])
 def test_native_paste_summary_for_each_editor(editor):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     text = 'ORRERY Mail notification: message from Fixture [normal]: ' + '試🧪e\u0301 ⏎ ' * 260
     if editor in ('claude', 'dsh', 'hermes'):
         text += '\nSecond fixture line\nThird fixture line'
@@ -197,7 +199,7 @@ def test_native_paste_summary_for_each_editor(editor):
 
 
 def test_watcher_confirms_a_long_dsh_notice_from_its_visible_end():
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     body = ('Several words wrapped in the dsh editor. ' * 60)[:2000]
     text = ('ORRERY Mail notification: message from FixtureSender [normal]: Ready. '
             'Body (complete; no inbox fetch needed): ' + body)
@@ -213,7 +215,7 @@ def test_watcher_confirms_a_long_dsh_notice_from_its_visible_end():
 
 @pytest.mark.parametrize(('visible_chars', 'accepted'), [(11, False), (20, True)])
 def test_watcher_confirms_a_wide_character_suffix_in_dsh_welcome(visible_chars, accepted):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     body = ('日本語の通知本文と折り返しを確かめます。' * 100)[:2000]
     notice = 'ORRERY Mail notification: message from FixtureSender [normal]: ' + body
     border = '─' * 56
@@ -239,10 +241,10 @@ def test_watcher_confirms_a_wide_character_suffix_in_dsh_welcome(visible_chars, 
     ('codex', 'A plain notice', None, True),
 ])
 def test_watcher_submits_matching_or_picker_free_slash_draft(monkeypatch, editor, editor_text, selection, accepted):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     submit = submission['submit']
     paste = sent = False
-    monkeypatch.setitem(submit.__globals__, 'try_lock', lambda view: os.open(os.devnull, os.O_RDONLY))
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'try_lock', lambda view: os.open(os.devnull, os.O_RDONLY))
 
     def command(*args, input=None):
         nonlocal paste, sent
@@ -277,7 +279,7 @@ def test_watcher_submits_matching_or_picker_free_slash_draft(monkeypatch, editor
         return subprocess.CompletedProcess(args, 0, screen, '')
 
     now = itertools.count()
-    monkeypatch.setitem(submit.__globals__, 'time', SimpleNamespace(
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'time', SimpleNamespace(
         monotonic=lambda: next(now) * .1, sleep=lambda seconds: None))
     result = submit(command, lambda: True, '%1', editor_text, deadline=12)
     assert paste and sent is accepted
@@ -294,7 +296,7 @@ def test_watcher_submits_matching_or_picker_free_slash_draft(monkeypatch, editor
     ('\x1b[39m❯\xa0run\x1b[2m the focused tests again\x1b[0m', 2, False),
 ])
 def test_watcher_treats_claude_prompt_suggestion_as_empty(styled, column, empty):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     border = '─' * 24
     lines = [border, styled, border, '  fixture | Opus | ctx: 22% used']
     metadata = f'/tmp/fixture.sock\t100\t%1\t200\t1\t0\t{column}\t1\tclaude'
@@ -307,13 +309,13 @@ def test_watcher_treats_claude_prompt_suggestion_as_empty(styled, column, empty)
 def test_watcher_retries_its_own_folded_notice_after_a_transient_clear(
     monkeypatch, tmp_path, editor, busy, multiline,
 ):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     submit = submission['submit']
     lock = tmp_path / 'pane.lock'
-    monkeypatch.setitem(submit.__globals__, 'try_lock',
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'try_lock',
                         lambda view: os.open(lock, os.O_RDWR | os.O_CREAT, 0o600))
     now = itertools.count()
-    monkeypatch.setitem(submit.__globals__, 'time', SimpleNamespace(
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'time', SimpleNamespace(
         monotonic=lambda: next(now) * .03, sleep=lambda _: None))
     notice = 'ORRERY Mail notification: message from Fixture [normal]: ' + '日本語🧪' * 300
     if multiline:
@@ -382,9 +384,9 @@ def test_watcher_retries_its_own_folded_notice_after_a_transient_clear(
 
 @pytest.mark.parametrize('editor', ['agy', 'claude', 'codex', 'dsh', 'hermes'])
 def test_watcher_requires_a_stable_clear_after_the_submit_key(monkeypatch, tmp_path, editor):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     submit = submission['submit']
-    scope = submit.__globals__
+    scope = submission['submit_terminal'].__globals__
     monkeypatch.setitem(scope, 'try_lock',
                         lambda view: os.open(tmp_path / 'pane.lock', os.O_RDWR | os.O_CREAT, 0o600))
     ticks = itertools.count()
@@ -431,16 +433,15 @@ def test_watcher_requires_a_stable_clear_after_the_submit_key(monkeypatch, tmp_p
 def test_retry_does_not_paste_again_after_an_operator_clears_the_owned_draft(
     monkeypatch, tmp_path, editor,
 ):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     submit = submission['submit']
-    scope = submit.__globals__
+    scope = submission['submit_terminal'].__globals__
     monkeypatch.setitem(scope, 'try_lock',
                         lambda view: os.open(tmp_path / 'pane.lock', os.O_RDWR | os.O_CREAT, 0o600))
     frames = itertools.count()
     monkeypatch.setitem(scope, 'time', SimpleNamespace(
         monotonic=lambda: next(frames) * .05, sleep=lambda _: None))
-    adapter = runpy.run_path(str(ROOT / 'bin/lib/runtime_tmux_consumer.py'))
-    handoff = adapter['_NotificationHandoff']
+    handoff = runpy.run_path(str(ROOT / 'bin/lib/mail_notice_handoff.py'))['NotificationHandoff']
     monkeypatch.setenv('AGENTSTACK_RUNTIME_DIR', str(tmp_path))
     signal = tmp_path / '41428.signal'
     signal.write_text('{}')
@@ -489,9 +490,26 @@ def test_retry_does_not_paste_again_after_an_operator_clears_the_owned_draft(
     assert not calls
 
 
+def test_native_notice_retry_requires_the_same_durable_terminal_owner(tmp_path):
+    handoff = runpy.run_path(str(ROOT / 'bin/lib/mail_notice_handoff.py'))['NotificationHandoff']
+    signal = tmp_path / 'message.signal'
+    signal.write_text('{}')
+    metadata = signal.stat()
+    identity = f'{metadata.st_dev}:{metadata.st_ino}:{metadata.st_mtime_ns}:{metadata.st_size}'
+    notice = handoff(signal, identity, 'Fixture:17', runtime=tmp_path)
+    terminal = ('Fixture', 'initial-owner-start', 'stable-terminal')
+    replacement = ('Fixture', 'new-owner-start', 'stable-terminal')
+
+    assert not notice.claim(resuming=True, target_identity=terminal)
+    assert notice.claim(resuming=False, target_identity=terminal)
+    assert notice.claim(resuming=True, target_identity=terminal)
+    assert not notice.claim(resuming=True, target_identity=replacement)
+    assert not notice.claim(resuming=False, target_identity=replacement)
+
+
 def test_watcher_reads_the_end_of_a_scrolled_claude_draft():
     # A tall draft scrolls inside Claude's frame and hides the prompt glyph.
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     rows = ['\x1b[38;5;244m───\x1b[39m \x1b[2m↑ 3 more\x1b[0m \x1b[38;5;244m' + '─' * 20,
             '\x1b[39m  the middle of a long notification that wraps',
             '  and ends here. Fetch inbox to read the rest.',
@@ -508,7 +526,7 @@ def test_watcher_reads_the_end_of_a_scrolled_claude_draft():
 
 
 def test_codex_reads_the_terminal_scroll_marker_without_stripping_typed_arrows():
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     footer = ['', '  GPT-6.1-Sol default · ~']
     metadata = '/tmp/fixture.sock\t100\t%1\t200\t2\t0\t30\t1\tzsh'
     text = ('ORRERY Mail notification: message from FixtureSender [normal]: Ready. Body preview: '
@@ -533,7 +551,7 @@ def test_codex_reads_the_terminal_scroll_marker_without_stripping_typed_arrows()
 
 
 def test_codex_resumes_captured_notice_with_one_space_before_scroll_arrow():
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     # Captured Codex layout with the mail body and local path replaced.
     # The right-edge scroll marker has only one space after the inline newline.
     rows = [
@@ -563,7 +581,7 @@ def test_codex_resumes_captured_notice_with_one_space_before_scroll_arrow():
 
 
 def test_codex_resumes_captured_notice_with_scroll_arrow_attached_to_text():
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     # Captured Codex layout with the body replaced. The arrow directly follows
     # the last visible character of the first row.
     rows = [
@@ -592,9 +610,9 @@ def test_codex_resumes_captured_notice_with_scroll_arrow_attached_to_text():
 @pytest.mark.parametrize('editor', ['agy', 'claude', 'codex', 'dsh', 'hermes'])
 @pytest.mark.parametrize('case', ['same', 'changed', 'generic-trailer'])
 def test_watcher_retries_a_scrolled_notice_from_its_visible_tail(monkeypatch, tmp_path, editor, case):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     submit = submission['submit']
-    frames = submit.__globals__
+    frames = submission['submit_terminal'].__globals__
     monkeypatch.setitem(frames, 'try_lock',
                         lambda view: os.open(tmp_path / 'pane.lock', os.O_RDWR | os.O_CREAT, 0o600))
     # A distinct section remains visible before the shared preview trailer.
@@ -635,12 +653,12 @@ def test_watcher_retries_a_scrolled_notice_from_its_visible_tail(monkeypatch, tm
     'fresh', 'retry', 'different', 'typed-marker', 'cursor-inside', 'more-below', 'no-agy-footer',
 ])
 def test_watcher_submits_a_scrolled_agy_mail_notice(monkeypatch, tmp_path, case):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     submit = submission['submit']
-    monkeypatch.setitem(submit.__globals__, 'try_lock',
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'try_lock',
                         lambda view: os.open(tmp_path / 'pane.lock', os.O_RDWR | os.O_CREAT, 0o600))
     ticks = itertools.count()
-    monkeypatch.setitem(submit.__globals__, 'time', SimpleNamespace(
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'time', SimpleNamespace(
         monotonic=lambda: next(ticks) * .01, sleep=lambda _: None))
     border = '\x1b[90m' + '─' * 80
     footer = '\x1b[39mauto · Gemini 4 Neon (XHigh) · xhigh'
@@ -698,11 +716,11 @@ def test_watcher_submits_a_scrolled_agy_mail_notice(monkeypatch, tmp_path, case)
 
 @pytest.mark.parametrize('case', ['fresh', 'retry', 'different', 'cursor-inside'])
 def test_watcher_submits_a_classic_hermes_notice_with_its_prompt_scrolled_off(monkeypatch, case):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     submit = submission['submit']
-    monkeypatch.setitem(submit.__globals__, 'try_lock', lambda view: os.open(os.devnull, os.O_RDONLY))
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'try_lock', lambda view: os.open(os.devnull, os.O_RDONLY))
     ticks = itertools.count()
-    monkeypatch.setitem(submit.__globals__, 'time', SimpleNamespace(
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'time', SimpleNamespace(
         monotonic=lambda: next(ticks) * .01, sleep=lambda _: None))
     border = '─' * 80
     status = ' ☤ fixture-model │ ~18.6K/1M │ [░░░░░░░░░░] ~2% ─ Fetch canonical task'
@@ -757,9 +775,9 @@ def test_watcher_submits_a_classic_hermes_notice_with_its_prompt_scrolled_off(mo
 
 
 def test_expired_submit_after_load_still_deletes_its_buffer(monkeypatch):
-    submission = runpy.run_path(str(ROOT / 'bin/lib/pane_submission.py'))
+    submission = load_submission()
     submit = submission['submit']
-    monkeypatch.setitem(submit.__globals__, 'try_lock', lambda view: os.open(os.devnull, os.O_RDONLY))
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'try_lock', lambda view: os.open(os.devnull, os.O_RDONLY))
     now = 0
     loaded = []
     deleted = []
@@ -778,7 +796,7 @@ def test_expired_submit_after_load_still_deletes_its_buffer(monkeypatch):
             deleted.append(args[2])
         return subprocess.CompletedProcess(args, 0, screen, '')
 
-    monkeypatch.setitem(submit.__globals__, 'time', SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setitem(submission['submit_terminal'].__globals__, 'time', SimpleNamespace(monotonic=lambda: now))
     assert submit(command, lambda: True, '%1', 'Fixture notice', on_wait=reasons.append) == 'refused'
     assert reasons == ['submission_deadline']
     assert len(loaded) == 1 and loaded == deleted

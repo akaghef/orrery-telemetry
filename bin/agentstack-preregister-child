@@ -169,7 +169,7 @@ if declare -F ags_extract_agent_id >/dev/null 2>&1; then
   registered_id="$(ags_extract_agent_id <<<"$register_result")"
 fi
 if [[ "$registered" != "$agent_name" ]]; then
-  printf "%s: ORRERY Mail changed requested identity '%s' to '%s'; the child tmux session must use the server-returned name\n" \
+  printf "%s: ORRERY Mail changed requested identity '%s' to '%s'; the child Herdr binding must use the server-returned name\n" \
     "$PROG" "$agent_name" "$registered" >&2
   # A warning on stderr is read once, by whoever happened to be looking. The
   # child then runs for hours under a name its parent does not know. Record it

@@ -404,8 +404,8 @@ def _read_graph(url: str) -> dict:
 def dashboard_sees(url: str, pair: list[str], report: Reporter) -> None:
     """Does the dashboard read the database ORRERY Mail just wrote to?
 
-    Ask the graph, not the deck. The deck (`/api/agents`) is built from tmux
-    sessions and shows agents that have one; these two were registered over
+    Query the graph. The deck (`/api/agents`) shows agents with Herdr terminal
+    bindings; these two were registered over
     HTTP and have none, so the deck could never list them and this check used
     to fail on every clean run — while blaming the database, which was fine.
     A tester diagnosed that for us.

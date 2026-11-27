@@ -54,6 +54,16 @@ def run(env, body):
         'CHILD_SHELL="$(codex_launch_shell)"\n'
         'CODEX_CHILD_PATH_SETUP="$(codex_launch_path_setup)"\n'
         'CODEX_PROBE_RUNNER=codex_launch_runner\nCODEX_LAUNCHER_CONTEXT_READY=1\n'
+        # Keep the real discovery order but exclude host-wide Codex installs.
+        'codex_launch_search_path() {\n'
+        '  local IFS=: dir search=""\n'
+        '  read -ra dirs <<< "$(codex_launch_path)"\n'
+        '  for dir in "${dirs[@]}"; do\n'
+        '    case "$dir" in /opt/homebrew/bin|/usr/local/bin) continue ;; esac\n'
+        '    search="${search:+$search:}$dir"\n'
+        '  done\n'
+        '  printf "%s\\n" "$search"\n'
+        '}\n'
     )
     return subprocess.run(["/bin/bash", "-c", setup + body], env=env,
                           capture_output=True, text=True, timeout=20)
@@ -65,7 +75,7 @@ def test_nvm_selection_probe_and_actual_launch_share_node_path(tmp_path, layout)
     result = run(env, 'binary="$(codex_find_bin)"\n[[ -n "$binary" ]]\nprintf "%s\\n" "$binary"\ncodex_launch_runner "$binary" --synthetic-launch\n')
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [str(binary), "synthetic-launch-ok"]
-    # Run the exact setup embedded in both tmux launch snippets after a login
+    # Run the exact setup embedded in both Herdr launch snippets after a login
     # profile has replaced PATH, without registering or starting a child.
     result = run(dict(env, AGENTSTACK_CODEX_BIN=str(binary)),
                  '"$CHILD_SHELL" -lc "$CODEX_CHILD_PATH_SETUP"\'; exec "$0" --synthetic-launch\' "$AGENTSTACK_CODEX_BIN"\n')
@@ -101,17 +111,17 @@ def test_no_adjacent_node_keeps_inherited_node_and_does_not_add_search_dirs(tmp_
     assert result.stdout.strip() == f"{env['HOME']}/.local/bin:{env['PATH']}"
 
 
-def test_tmux_outer_shell_preserves_the_shared_path_function(tmp_path):
+def test_herdr_outer_shell_preserves_the_shared_path_function(tmp_path):
     env, binary, _ = fixture(tmp_path, layout="npm")
     env["AGENTSTACK_CODEX_BIN"] = str(binary)
     source = (ROOT / "hooks/spawn_child.sh").read_text()
     quote_line = next(line for line in source.splitlines()
                       if line.startswith('CODEX_CHILD_PATH_SETUP_QUOTED='))
-    # tmux parses this outer command before the child's login shell parses
+    # The Herdr pane runs this outer shell before the child's login shell parses
     # the script. Preserve function strings such as printf '%s\n'.
     result = run(env, quote_line + r'''
 command="$CHILD_SHELL -lc '$CODEX_CHILD_PATH_SETUP_QUOTED; exec \"\$AGENTSTACK_CODEX_BIN\" --synthetic-launch'"
-/bin/sh -c "$command"
+/bin/bash -c "$command"
 ''')
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "synthetic-launch-ok"

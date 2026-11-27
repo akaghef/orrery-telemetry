@@ -1,4 +1,4 @@
-"""Experimental pre-registered Codex child in an exclusively owned tmux server.
+"""Experimental pre-registered Codex child in an exclusively owned Herdr server.
 
 The caller supplies a prepared, private child home. Registration and task Mail
 belong to the caller (PR2); this module never enables Dashboard SPAWN.
@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import ctypes
 import json
 import math
 import os
@@ -27,6 +26,7 @@ from private_state import (
     consume_token,
     create_private_directory,
     require_private,
+    reject_reparse,
     write_private_text,
 )
 
@@ -89,10 +89,55 @@ def stop_owned(records: list[dict]) -> list[int]:
     return stopped
 
 
-def tmux(spec: dict, *arguments: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run([spec['tmux'], '-S', spec['socket'], *arguments],
+def herdr_environment(spec: dict) -> dict[str, str]:
+    inherited = {'SYSTEMROOT', 'SYSTEMDRIVE', 'PATH', 'PATHEXT', 'USERPROFILE', 'APPDATA',
+                 'LOCALAPPDATA', 'TEMP', 'TMP', 'COMSPEC', 'USERNAME', 'USERDOMAIN',
+                 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA', 'TERM'}
+    env = {key: value for key, value in os.environ.items() if key.upper() in inherited}
+    scope = str(Path(spec['state']) / 'herdr')
+    env.update(HERDR_CONFIG_PATH=spec['herdr_config'], HERDR_SOCKET_PATH=spec['socket'],
+               XDG_CONFIG_HOME=scope, XDG_STATE_HOME=scope, XDG_CACHE_HOME=scope)
+    return env
+
+
+def verify_herdr_server(spec: dict) -> str:
+    state = Path(spec['state'])
+    marker = Path(spec['socket'])
+    reject_reparse(marker)
+    record, = json.loads((state / 'server.json').read_text(encoding='utf-8'))['processes']
+    generation = marker.read_text(encoding='utf-8')
+    marker_pid, sep, marker_time = generation.partition(':')
+    if (not sep or not marker_time.isascii() or not marker_time.isdigit()
+            or marker_pid != str(record['pid']) or matching_process(record) is None
+            or not _same_path(Path(record['exe']), Path(spec['herdr']))
+            or spec.get('server_marker', generation) != generation):
+        raise RuntimeError('Owned Herdr server identity changed')
+    return generation
+
+
+def herdr(spec: dict, *arguments: str) -> subprocess.CompletedProcess:
+    before = verify_herdr_server(spec)
+    result = subprocess.run([spec['herdr'], *arguments], env=herdr_environment(spec),
                           capture_output=True, text=True, encoding='utf-8',
-                          errors='replace', timeout=10, check=check)
+                          errors='replace', timeout=10, check=True)
+    if verify_herdr_server(spec) != before:
+        raise RuntimeError('Owned Herdr endpoint generation changed')
+    return result
+
+
+def current_pane(spec: dict) -> str:
+    pane_id = spec['pane_id']
+    pane = json.loads(herdr(spec, 'pane', 'get', pane_id).stdout)['result']['pane']
+    if pane['terminal_id'] != spec['terminal_id']:
+        raise RuntimeError('Owned Herdr terminal identity changed')
+    return pane_id
+
+
+def child_exited(state: Path) -> bool:
+    try:
+        return json.loads((state / 'processes.json').read_text(encoding='utf-8'))['status'] == 'exited'
+    except FileNotFoundError:
+        return False
 
 
 def trust_dialog_present(text: str) -> bool:
@@ -348,6 +393,9 @@ def child_environment(spec: dict, inherited: dict[str, str] | None = None) -> di
     env = (os.environ if inherited is None else inherited).copy()
     for key in _SCRUBBED_CHILD_ENV:
         env.pop(key, None)
+    if spec.get('herdr_config'):
+        for key in ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME'):
+            env.pop(key, None)
     env.update(CODEX_HOME=spec['home'], CODEX_SHARED_CODEX_DIR=spec['home'],
                PATH=spec['path'],
                AGENT_NAME=spec['name'], PARENT_AGENT=spec['parent'],
@@ -386,6 +434,17 @@ def child(spec_path: Path) -> int:
         remove_managed_config(state)
         release_home_lock(state)
         write_json(record_path, {'processes': records, 'status': 'exited'})
+        if spec.get('herdr'):
+            try:
+                verify_herdr_server(spec)
+                subprocess.run([spec['herdr'], 'server', 'stop'], env=herdr_environment(spec),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               check=True, timeout=10)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                # The provider already exited. Keep the exact server record so
+                # the operator can retry cleanup with the normal stop action.
+                print('Could not confirm the owned Herdr server stopped; use the recorded stop action.',
+                      file=sys.stderr)
 
 
 def stop(state: Path) -> dict:
@@ -427,13 +486,14 @@ def trust_required_result(spec: dict, state: Path, pane: str) -> dict:
     result = {
         'ok': False,
         'status': 'trust_required',
-        'error': ('Codex is waiting for directory trust; attach to the recorded tmux session, '
+        'error': ('Codex is waiting for directory trust; attach to the recorded Herdr server, '
                   'choose Yes, continue, then run resume with this state directory'),
         'child_name': spec['name'],
         'registration_retained': True,
         'state_directory': str(state),
-        'tmux_socket': spec['socket'],
-        'session': spec['name'],
+        'herdr_socket': spec['socket'],
+        'herdr_config': spec['herdr_config'],
+        'herdr_bin': spec['herdr'],
     }
     write_json(state / 'result.json', result)
     return result
@@ -445,18 +505,17 @@ def wait_until_ready_and_submit(spec: dict, state: Path, ready_timeout: float) -
     trust_approved_at = None
     pane = ''
     while time.monotonic() < deadline:
-        pane = tmux(spec, 'capture-pane', '-p', '-t', spec['name']).stdout
-        if tmux(spec, 'display-message', '-p', '-t', spec['name'], '#{pane_dead}').stdout.strip() == '1':
+        if child_exited(state):
             write_private_text(state / 'startup-pane.txt', pane)
             raise RuntimeError('Child exited before readiness; see private startup-pane.txt')
+        pane = herdr(spec, 'pane', 'read', current_pane(spec), '--source', 'visible').stdout
         if trust_dialog_present(pane):
             if not console_is_interactive():
                 return trust_required_result(spec, state, pane)
             if trust_approved_at is None:
                 if not request_directory_trust(Path(spec['cwd'])):
                     raise RuntimeError('Directory trust was not granted')
-                tmux(spec, 'send-keys', '-t', spec['name'], '1')
-                tmux(spec, 'send-keys', '-t', spec['name'], 'C-m')
+                herdr(spec, 'pane', 'send-keys', current_pane(spec), '1', 'enter')
                 trust_approved_at = time.monotonic()
             elif time.monotonic() - trust_approved_at >= 10:
                 raise RuntimeError('Codex did not accept the directory-trust confirmation')
@@ -464,14 +523,11 @@ def wait_until_ready_and_submit(spec: dict, state: Path, ready_timeout: float) -
             continue
         if pane_ready(pane):
             time.sleep(2)
-            if not pane_ready(tmux(spec, 'capture-pane', '-p', '-t', spec['name']).stdout):
+            if not pane_ready(herdr(spec, 'pane', 'read', current_pane(spec), '--source', 'visible').stdout):
                 continue
-            tmux(spec, 'set-option', '-w', '-t', spec['name'], 'remain-on-exit', 'off')
-            tmux(spec, 'send-keys', '-t', spec['name'], '-l', task_prompt(spec))
-            time.sleep(0.5)
-            tmux(spec, 'send-keys', '-t', spec['name'], 'C-m')
+            herdr(spec, 'agent', 'prompt', current_pane(spec), task_prompt(spec))
             result = {'ok': True, 'status': 'submitted', 'child_name': spec['name'],
-                      'state_directory': str(state), 'tmux_socket': spec['socket']}
+                      'state_directory': str(state), 'herdr_socket': spec['socket']}
             write_json(state / 'result.json', result)
             return result
         time.sleep(0.5)
@@ -488,6 +544,9 @@ def resume(state: Path, ready_timeout: float) -> dict:
     spec = _state_spec(state)
     if spec is None or not isinstance(spec.get('state'), str) or not _same_path(Path(spec['state']), state):
         raise ValueError('Launch state is missing or does not identify itself')
+    required = ('herdr', 'herdr_config', 'server_marker', 'pane_id', 'terminal_id')
+    if not all(isinstance(spec.get(key), str) and spec[key] for key in required):
+        raise ValueError('Launch state does not identify a Herdr terminal')
     if not isinstance(spec.get('home'), str) or not _state_claims_home(state, Path(spec['home']).absolute()):
         raise ValueError('Launch state has an invalid child home')
     home = Path(spec['home']).absolute()
@@ -534,9 +593,10 @@ def launch(args: argparse.Namespace) -> dict:
         raise ValueError('Project key must be non-empty and contain no control characters')
     if not math.isfinite(args.ready_timeout) or not 1 <= args.ready_timeout <= 300:
         raise ValueError('Ready timeout must be between 1 and 300 seconds')
-    tmux_path = shutil.which('tmux')
-    if not tmux_path:
-        raise RuntimeError('Native tmux is missing; install a tested distribution separately')
+    herdr_path = os.environ.get('AGENTSTACK_HERDR_BIN') or shutil.which('herdr')
+    if not herdr_path:
+        raise RuntimeError('Native Herdr is missing; see https://herdr.dev/tui/docs/install/')
+    herdr_path = executable(herdr_path)
     codex = executable(args.codex)
     python = executable(args.python)
     cwd = Path(args.cwd).resolve(strict=True)
@@ -566,9 +626,13 @@ def launch(args: argparse.Namespace) -> dict:
     require_private(handoff)
     state = parent_state / uuid.uuid4().hex
     create_private_directory(state)
+    herdr_root = state / 'herdr'
+    create_private_directory(herdr_root)
+    powershell = executable(str(Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'))
     spec = {'name': args.name, 'parent': args.parent, 'cwd': str(cwd),
             'project': args.project, 'codex': codex, 'python': python,
-            'tmux': tmux_path, 'socket': 'orrery-' + uuid.uuid4().hex,
+            'herdr': herdr_path, 'socket': str(herdr_root / 'herdr.sock'),
+            'herdr_config': str(herdr_root / 'config.toml'),
             'home': str(home), 'state': str(state), 'model': args.model,
             'effort': args.effort, 'approval': args.approval,
             'mail_url': args.mail_url,
@@ -583,44 +647,52 @@ def launch(args: argparse.Namespace) -> dict:
         consume_token(handoff, state / 'owner.token')
         # Own the server process before any client command: even an unresponsive
         # named pipe leaves an exact PID/create-time record for cleanup.
-        tmux_log = state / 'tmux.log'
-        write_private_text(tmux_log, '', exclusive=True)
-        with tmux_log.open('ab') as log:
-            server = subprocess.Popen([tmux_path, '-D', '-S', spec['socket'], '-f', 'NUL'],
+        config = ('[terminal]\ndefault_shell = ' + json.dumps(powershell) + '\n'
+                  '[session]\nresume_agents_on_restore = false\n'
+                  '[update]\nversion_check = false\nmanifest_check = false\n')
+        write_private_text(Path(spec['herdr_config']), config, exclusive=True)
+        herdr_log = state / 'herdr.log'
+        write_private_text(herdr_log, '', exclusive=True)
+        with herdr_log.open('ab') as log:
+            server = subprocess.Popen([herdr_path, 'server'], env=herdr_environment(spec), cwd=cwd,
                                       stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         write_json(state / 'server.json', {'processes': [process_record(psutil.Process(server.pid))]})
-        # tmux passes one command through a shell. Encode the fixed invocation
-        # after quoting PS literals so $, backticks and quotes in paths stay data.
+        # The newly created private workspace runs PowerShell. Encode the
+        # fixed invocation so $, backticks and quotes in paths stay data.
         literal = lambda value: "'" + str(value).replace("'", "''") + "'"
         script = ('& ' + literal(HERE / 'run-codex-child.ps1')
                   + ' -Python ' + literal(python) + ' -SpecFile ' + literal(spec_path))
         encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
-        command = subprocess.list2cmdline([
-            shutil.which('powershell.exe'), '-NoLogo', '-NoProfile', '-EncodedCommand', encoded])
+        command = f'& {literal(powershell)} -NoLogo -NoProfile -EncodedCommand {encoded}; exit $LASTEXITCODE'
         # Wait for the owned server to publish its endpoint. Clients must never
         # auto-create a second server if initialization failed.
         started = False
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-        kernel.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong]
-        kernel.WaitNamedPipeW.restype = ctypes.c_int
         for _ in range(50):
             if server.poll() is not None:
-                raise RuntimeError('Owned tmux server exited during startup')
-            if kernel.WaitNamedPipeW('\\\\.\\pipe\\' + spec['socket'], 1):
-                started = True
-                break
+                raise RuntimeError('Owned Herdr server exited during startup')
+            try:
+                generation = verify_herdr_server(spec)
+                status = json.loads(herdr(spec, 'status', 'server', '--json').stdout)
+                if (status.get('running') is True and status.get('compatible') is True
+                        and verify_herdr_server(spec) == generation):
+                    spec['server_marker'] = generation
+                    write_json(spec_path, spec)
+                    started = True
+                    break
+            except FileNotFoundError:
+                pass  # Herdr has not yet published its named-pipe marker.
             time.sleep(0.1)
         if not started:
-            raise RuntimeError('Owned tmux server did not expose its endpoint')
-        tmux(spec, 'new-session', '-d', '-s', args.name,
-             '-x', '120', '-y', '35', command,
-             ';', 'set-option', '-w', '-t', args.name, 'remain-on-exit', 'on')
-        pid = int(tmux(spec, 'display-message', '-p', '#{pid}').stdout.strip())
-        if pid != server.pid:
-            raise RuntimeError('tmux server identity changed during startup')
-        tmux(spec, 'set-option', '-s', 'exit-empty', 'on')
+            raise RuntimeError('Owned Herdr server did not expose its endpoint')
+        workspace = json.loads(herdr(spec, 'workspace', 'create', '--cwd', str(cwd),
+                                     '--label', args.name, '--focus').stdout)['result']
+        pane = workspace['root_pane']
+        spec.update(pane_id=pane['pane_id'], terminal_id=pane['terminal_id'])
+        write_json(spec_path, spec)
+        herdr(spec, 'pane', 'run', current_pane(spec), command)
         print(json.dumps({'status': 'starting', 'state_directory': str(state),
-                          'tmux_socket': spec['socket'], 'session': args.name}),
+                          'herdr_socket': spec['socket'], 'herdr_config': spec['herdr_config'],
+                          'herdr_bin': spec['herdr']}),
               file=sys.stderr, flush=True)
         return wait_until_ready_and_submit(spec, state, args.ready_timeout)
     except (Exception, KeyboardInterrupt) as error:  # noqa: BLE001 - CLI boundary must report every launch failure

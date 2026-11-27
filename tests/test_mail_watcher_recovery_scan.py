@@ -10,7 +10,7 @@ macOS.
 The end-to-end cases run the real hooks/watch_agent_mail_signals.sh against a
 fake `uname` (so either OS path runs on any CI host), a fake fswatch that
 writes signals and prints the events it chooses, and a fake delivery helper.
-Nothing touches a real Mail server, tmux or runtime. The last test uses the
+Nothing touches a real Mail server or terminal runtime. The last test uses the
 real fswatch on Linux only.
 """
 from __future__ import annotations
@@ -143,7 +143,6 @@ def _start_watcher(folder: pathlib.Path, system: str, *, fswatch: str | None, sc
     else:
         os.symlink(fswatch, bin_dir / "fswatch")
     _executable(bin_dir / "deliver", FAKE_DELIVER)
-    _executable(bin_dir / "tmux", "#!/bin/sh\nexit 91\n")
     env = {
         **os.environ,
         "HOME": str(folder / "home"),
@@ -298,22 +297,16 @@ STATE_FILE="$1/state.json"
 STATE_DIR="$1"
 TMPDIR="$1"
 PERSISTENT_DELIVER="$1/missing-headless-helper"
-TMUX_TIMEOUT=5
-run_to() { shift; "$@"; }
+HERDR_NOTIFY_TIMEOUT=5
+TERMINAL_NOTIFY=fake_notify
+run_to() { shift 2; "$@"; }
 release_delivery_lease() { :; }
 log() { printf '%s\n' "$*"; }
-tmux() {
-    case "$1" in
-        list-sessions) echo ProbeAgent ;;
-        capture-pane) echo 'Claude Code' ;;
-        display-message) printf '%%1\n' ;;
-        show-environment) : ;;
-        submit-input)
-            if [[ -z "$REASON" ]]; then return 0; fi
-            printf '%s\n' "$REASON" >&2
-            return 3
-            ;;
-    esac
+fake_notify() {
+    [[ "$1" == ProbeAgent && "$3" == --notice ]] || return 2
+    if [[ -z "$REASON" ]]; then return 0; fi
+    printf '%s\n' "$REASON" >&2
+    return 3
 }
 for REASON in editor_not_empty editor_not_empty editor_not_empty editor_not_empty input_not_found; do
     deliver_worker "$1/777.signal" ProbeAgent 777 Sender "fixture" normal 0

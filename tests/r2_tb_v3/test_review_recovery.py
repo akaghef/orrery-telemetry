@@ -26,7 +26,7 @@ def test_absent_standalone_cli_replays_own_release_without_retire(server,monkeyp
     other=foreign.call('file_reservation_paths',{'paths':[str(c.isolation/'foreign.py')]})['granted'][0]['id']
     scope=type(c).record_live.__globals__
     monkeypatch.setitem(scope,'process_start',lambda *a,**kw:'birth')
-    monkeypatch.delenv('TMUX_PANE',raising=False)
+    monkeypatch.delenv('HERDR_PANE_ID',raising=False)
     c.record_live({'session_id':'standalone','provider_pid':123})
     if old_launch:
         monkeypatch.setenv('AGENTSTACK_CLAUDE_BIN','/usr/bin/true')
@@ -109,7 +109,7 @@ def test_global_parent_receipt_normalization_controls_terminal_report(ending_chi
 def test_standalone_recovery_preserves_other_live_unknown_and_other_intent(server,monkeypatch,capsys,state):
     c=context(server,window=False);scope=type(c).record_live.__globals__
     monkeypatch.setitem(scope,'process_start',lambda *a,**kw:'birth')
-    monkeypatch.delenv('TMUX_PANE',raising=False)
+    monkeypatch.delenv('HERDR_PANE_ID',raising=False)
     c.record_live({'session_id':'standalone','provider_pid':123})
     owned=c.call('file_reservation_paths',{'paths':[str(c.isolation/'owned.py')]})['granted'][0]['id']
     if state=='unrelated-pending':
@@ -134,22 +134,34 @@ def test_standalone_recovery_preserves_other_live_unknown_and_other_intent(serve
     assert not api['read_json'](c.runtime_dir/'live-sessions/standalone.json')['ended']
 
 
-def test_inventory_carries_the_actual_launch_to_legacy_runner_admission(ending_child):
-    import subprocess,types
+def test_inventory_carries_the_actual_launch_to_legacy_runner_admission(ending_child,monkeypatch):
+    from _herdr_fixture import running_herdr
+    from legacy_herdr_targets import LegacyTargets
+    from herdr_agent_bindings import BindingError
+    from types import SimpleNamespace
+
     parent,c,d,payload=ending_child
     row=d.launch();row['execution']={'runner':{'pid':310,'process_start':'runner-birth'},'outcome':{'state':'pending','returncode':None}}
     d.save(c.outputs['launch'],row,'launch_intent')
     slot=c.runtime_dir/'live-sessions/tb-ended.json'
-    api['atomic_json'](slot,{**api['read_json'](slot),'pane_id':'%4'})
-    tmux=api['runtime_tmux_api']()
-    inventory=tmux['global_inventory'](Path(c.config['agentstack_home']),api=api)
+    reference={'terminal_id':'term_global_fixture','socket_identity':[1,2,3,4],
+               'server_pid':300,'server_start':'server-birth'}
+    api['atomic_json'](slot,{**api['read_json'](slot),'terminal':reference})
+    herdr=api['runtime_herdr_api']()
+    home=Path(c.config['agentstack_home'])
+    inventory=herdr['global_inventory'](home,api=api)
     assert inventory['global_complete'],inventory['diagnostics']
     proof=next(x for x in inventory['proofs'] if x['agent_id']==c.identity['agent_id'])
     assert proof['launch']['execution']['runner']==row['execution']['runner']
-    # The inventory is real; only the OS command boundary is synthetic.
-    channel=types.SimpleNamespace(path=Path('/fixture/socket'),argv=['tmux','-S','/fixture/socket'],
-        command=lambda *a,**kw:subprocess.CompletedProcess(a,0,'$1\tChildAlpha\t%4\t310\n',''))
-    with pytest.raises(tmux['TargetError'],match='^LEGACY_TARGET_IS_GLOBAL$'):
-        tmux['legacy_admission'](channel,Path(c.config['agentstack_home']),pane='%4',operation='input',
-            api={'process_start':lambda pid,**kw:'runner-birth' if pid==310 else 'absent'},
-            proof_reader=lambda *a,**kw:inventory['proofs'])
+    assert proof['live']['terminal']==reference
+
+    monkeypatch.setenv('AGENTSTACK_RUNTIME_MODE','legacy')
+    monkeypatch.setenv('AGENTSTACK_HOME',str(home))
+    monkeypatch.delenv('AGENTSTACK_FRESH_CLIENT_CONTEXT',raising=False)
+    endpoint=herdr['global_socket'](home,c.binding['expected_server_instance_id'])
+    with pytest.raises(BindingError,match='protected Herdr endpoint'):
+        LegacyTargets(client=SimpleNamespace(path=endpoint),runtime=c.runtime_dir)
+    with running_herdr() as (runtime,channel):
+        legacy=LegacyTargets(client=channel,runtime=runtime)
+        assert legacy.lookup(c.identity['name']) is None
+        assert not legacy.proven_absent(c.identity['name']), 'legacy Mail must retain signals for protected names'

@@ -34,8 +34,4 @@ esac
 
 reservation_release_request "$AGENT" "$RESERVATION_PROJECT_KEY" >/dev/null 2>&1 || true
 
-if [ -n "${TMUX_PANE:-}" ] && command -v agentstack_pane_name >/dev/null 2>&1; then
-    agentstack_pane_name remove "$RUNTIME_DIR" "$TMUX_PANE" "$AGENT" || true
-fi
-
 exit 0

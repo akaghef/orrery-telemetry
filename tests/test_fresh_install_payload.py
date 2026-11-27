@@ -57,7 +57,7 @@ def test_fresh_manifest_owns_exact_four_files_and_private_uninstall_keeps_neighb
     install = tmp_path / 'installed-core'
     payload = _run_install_payload(install)
     assert payload.returncode == 0, payload.stdout + payload.stderr
-    for name in ('dashboard/fresh_host.py', 'bin/lib/runtime_tmux.py'):
+    for name in ('dashboard/fresh_host.py', 'bin/lib/runtime_herdr.py', 'bin/lib/herdr_runtime.py', 'bin/agentstack-herdr'):
         assert (install / name).read_bytes() == (ROOT / name).read_bytes()
     neighbors = {'templates/fresh/operator-notes.md': b'keep personal notes',
                  'scripts/operator-helper.py': b'keep personal helper'}
@@ -100,6 +100,33 @@ def test_fresh_manifest_owns_exact_four_files_and_private_uninstall_keeps_neighb
         unrelated_neighbors_preserved=True, services=[], real_install_or_uninstall=False)))
 
 
+def test_purge_retains_install_state_while_an_owned_herdr_is_live(tmp_path):
+    from _herdr_fixture import running_herdr
+
+    install = tmp_path / "installed"
+    payload = _run_install_payload(install)
+    assert payload.returncode == 0, payload.stderr
+    ownership = install / "install-state.json"
+    retained = install / "runtime" / "hold.txt"
+    retained.parent.mkdir(exist_ok=True)
+    retained.write_text("keep until terminal stop\n")
+    home = tmp_path / "isolated-home"
+    home.mkdir()
+    with running_herdr() as (_, herdr):
+        ownership.write_text(json.dumps({
+            "install_dir": str(install),
+            "terminal_runtime": {"backend": "herdr", "interpreter": sys.executable, "sockets": [str(herdr.path)]},
+            "purge_paths": [str(retained.parent)],
+        }))
+        result = subprocess.run(
+            ["/bin/bash", str(ROOT / "scripts/uninstall.sh"), "--install-dir", str(install), "--purge-data"],
+            env={**os.environ, "HOME": str(home)}, capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode != 0 and "Herdr runtime is running" in result.stderr
+        assert ownership.is_file() and retained.read_text() == "keep until terminal stop\n"
+        assert herdr.status()["status"] == "running"
+
+
 def test_real_payload_to_setup_builder_and_regular_fake_claude_launch(tmp_path):
     # These are shared isolated HTTP/native fixtures, not production sources.
     sys.path.insert(0, str(ROOT / 'packages/agentstack_mail/tests'))
@@ -114,7 +141,7 @@ def test_real_payload_to_setup_builder_and_regular_fake_claude_launch(tmp_path):
             for name, raw in saved.items():(install / name).write_bytes(raw)
             first = await asyncio.to_thread(_run_install_payload, install)
             assert first.returncode == 0, first.stdout + first.stderr
-            for name in ('dashboard/fresh_host.py', 'bin/lib/runtime_tmux.py'):
+            for name in ('dashboard/fresh_host.py', 'bin/lib/runtime_herdr.py', 'bin/lib/herdr_runtime.py', 'bin/agentstack-herdr'):
                 assert (install / name).read_bytes() == (ROOT / name).read_bytes()
             for name in FRESH_FILES:
                 assert (install / name).read_bytes() == (ROOT / name).read_bytes(), name

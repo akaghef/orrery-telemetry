@@ -1,5 +1,7 @@
 # Shared boundary for tmux consumers
 
+For current setup and cutover, see [Herdr terminal runtime and target verification](runtime-herdr.en.md). This page records the older runtime for recovery.
+
 This draft shares legacy transport resolution and target protection. It adds no public Mail tool or dashboard API. Legacy remains the default and activation remains false. New global launches on a dedicated server are not enabled yet; global cockpit terminal/protocol migration remains a later step.
 
 ## CLI and schema

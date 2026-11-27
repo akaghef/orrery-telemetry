@@ -15,7 +15,23 @@ from hooks import child_resume, gemini_interactive as agy, screen_state
 NAME = "FixtureAgent"
 PROJECT = "fixture-project"
 SID = "75cea738-579c-4531-bebb-61dca40ab59f"
-IDENTITY = f"{NAME}|$8|1000|123"
+IDENTITY = f"{NAME}|term_fixture_terminal|1000|123"
+TERMINAL = {
+    "terminal_id": "term_fixture_terminal", "pane_id": "w1:p4",
+    "workspace_id": "w1", "tab_id": "w1:t1",
+    "pid": 123, "process_start": "owner-start",
+    "shell_pid": 123, "shell_start": "owner-start",
+    "server_pid": 189, "server_start": "server-start",
+    "socket_identity": (1, 2, 3, 4),
+}
+BINDING = {"name": NAME, "created_at": 1000, "owner_pid": 123,
+           "project_key": PROJECT, "target": TERMINAL}
+
+
+def install_current_binding(monkeypatch):
+    monkeypatch.setattr(agy, "AgentBindings", lambda *_: SimpleNamespace(current=lambda: BINDING))
+    monkeypatch.setattr(agy, "HerdrClient", SimpleNamespace(from_env=lambda: None))
+
 REGISTRATION = {"agent_id": 52, "agent_name": NAME, "project_key": PROJECT, "program": "antigravity"}
 
 
@@ -261,10 +277,10 @@ def test_guard_protects_installation_and_runtime_and_allows_the_managed_worktree
 
 
 @pytest.mark.parametrize("managed", [False, True], indirect=True, ids=["delegated", "standalone"])
-def test_roster_status_is_bound_to_this_tmux_generation(managed, monkeypatch, capsys):
+def test_roster_status_is_bound_to_this_herdr_generation(managed, monkeypatch, capsys):
     runtime, _, state = managed
     monkeypatch.setenv("AGENTSTACK_AGY_HISTORY_LAUNCH", "fixture")
-    monkeypatch.setenv("AGENTSTACK_GEMINI_TMUX_IDENTITY", IDENTITY)
+    monkeypatch.setenv("AGENTSTACK_GEMINI_TERMINAL_IDENTITY", IDENTITY)
     agy.status(runtime, NAME, {"agent_state": "idle", "cycle_mode": "auto", "model": {
         "id": "gemini-current", "display_name": "Gemini", "effort": "medium"},
         "email": "unrelated-fixture", "context_window": {
@@ -276,7 +292,7 @@ def test_roster_status_is_bound_to_this_tmux_generation(managed, monkeypatch, ca
     assert agy.read_status(runtime, NAME, IDENTITY + "0") == {}
     monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
     row = {"name": NAME, "program": "antigravity", "running": True}
-    session = {"session_id": "$8", "created": 1000, "tmux_pid": 123}
+    session = {"session_id": "term_fixture_terminal", "created": 1000, "identity_pid": 123}
     observed = server._agent_card_fields(row, session, {}, REGISTRATION, ())
     assert (observed["model_id"], observed["effort"], observed["act_state"]) == ("gemini-current", "medium", "wait")
     assert observed["parent_state"] == ("child" if agy.launch_parent(state) else "top")
@@ -341,10 +357,10 @@ def test_delegated_first_task_names_the_configured_mcp_tools(managed, monkeypatc
     monkeypatch.setattr(agy.child_tools, "_browser_mcp", lambda mode: (
         "chrome-devtools", {"command": "/fixture/chrome", "args": [mode]}))
     monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
-    monkeypatch.setenv("TMUX_PANE", "%4")
+    install_current_binding(monkeypatch)
     monkeypatch.chdir(cwd)
     monkeypatch.setattr(agy.subprocess, "check_output",
-                        lambda argv, **_: IDENTITY if argv[0] == "tmux" else "history-fixture")
+                        lambda _argv, **_: "history-fixture")
     launches = []
 
     def launch(argv, *, env, **_):
@@ -392,7 +408,8 @@ def test_first_task_waits_for_same_panes_mcp_tools(monkeypatch, tmp_path, browse
         "\n".join(ready_menu + ([browser_row] if browser_ready else [])),
         "working",
     ])
-    pane = "%4"
+    menu.write_text("/mcp")
+    task.write_text("Fixture first task")
     actions = []
     now = 0
 
@@ -400,42 +417,55 @@ def test_first_task_waits_for_same_panes_mcp_tools(monkeypatch, tmp_path, browse
         nonlocal now
         now += seconds
 
-    def tmux(argv, **kwargs):
-        operation = argv[1] if argv[0] == "tmux" else argv[2]
-        if operation == "display-message":
-            assert argv[-2] == pane
-            return SimpleNamespace(returncode=0, stdout=IDENTITY)
-        if operation == "capture-pane":
-            return SimpleNamespace(returncode=0, stdout=next(states, "\n".join(ready_menu)))
-        actions.append((operation, argv[-1]))
-        if operation == "submit-input" and argv[-1] == str(task):
+    def screen(target, **kwargs):
+        assert target.terminal_id == TERMINAL["terminal_id"]
+        return SimpleNamespace(
+            lines=next(states, "\n".join(ready_menu)).splitlines(),
+            revision=1, foreground_process_group_id=123,
+        )
+
+    def close_menu(target, keys, *, revision, foreground_process_group_id, **_):
+        assert target.terminal_id == TERMINAL["terminal_id"]
+        assert revision == 1 and foreground_process_group_id == 123
+        actions.append(("key", keys))
+        return True
+
+    def submit(editor, admit, value, **kwargs):
+        assert admit()
+        assert editor.target.terminal_id == TERMINAL["terminal_id"]
+        actions.append(("submit", value))
+        if value == task.read_text():
             if acknowledged:
                 receipt.touch()
-            return SimpleNamespace(returncode=4 if startup_screen.startswith(">") else 0)
-        return SimpleNamespace(returncode=0)
+            return "unknown" if startup_screen.startswith(">") else "accepted"
+        return "accepted"
 
     monkeypatch.setattr(agy.time, "monotonic", lambda: now)
     monkeypatch.setattr(agy.time, "sleep", count_sleep)
-    monkeypatch.setattr(agy.subprocess, "run", tmux)
+    monkeypatch.setattr(agy, "submit_terminal", submit)
     process = SimpleNamespace(poll=lambda: None)
-    positional = (process, pane, IDENTITY, task, menu, receipt, {"orrery-mail", "chrome-devtools"}, 1)
+    client = SimpleNamespace(editor_snapshot=screen, send_keys_guarded=close_menu)
+    bindings = SimpleNamespace(client=client, resolve=lambda name: BINDING if name == NAME else None,
+                               same_owner=lambda binding: binding == BINDING)
+    positional = (process, bindings, NAME, IDENTITY, task, menu, receipt,
+                  {"orrery-mail", "chrome-devtools"}, 1)
     if browser_ready:
         if acknowledged:
             agy._deliver_first_task(*positional)
         else:
             with pytest.raises(ValueError, match="did not acknowledge its first task"):
                 agy._deliver_first_task(*positional)
-        assert actions == [("submit-input", str(menu)), ("send-keys", "Escape"), ("submit-input", str(task))]
+        assert actions == [("submit", "/mcp"), ("key", ("esc",)), ("submit", "Fixture first task")]
     else:
         with pytest.raises(ValueError, match="MCP tools did not become ready"):
             agy._deliver_first_task(*positional)
-        assert actions == [("submit-input", str(menu))]
+        assert actions == [("submit", "/mcp")]
 
 
 def test_startup_marker_applies_only_to_current_launch(managed):
     runtime, _, _ = managed
     startup = agy._startup_path(runtime, NAME)
-    child_resume._atomic_json(startup, {"tmux": IDENTITY, "error": "fixture error"})
+    child_resume._atomic_json(startup, {"terminal": IDENTITY, "error": "fixture error"})
     assert agy._startup_state(runtime, NAME, IDENTITY)["error"] == "fixture error"
     assert agy._startup_state(runtime, NAME, IDENTITY + "-old") == {}
 
@@ -454,7 +484,7 @@ def test_standalone_runs_and_rebuilds_configuration_without_touching_selected_fo
     monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
     monkeypatch.setenv("PARENT_AGENT", "Unrelated")
     monkeypatch.setenv("AGENTSTACK_PROXY_PARENT_AGENT", "Unrelated")
-    monkeypatch.setenv("TMUX_PANE", "%4")
+    install_current_binding(monkeypatch)
     monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
     monkeypatch.chdir(cwd)
     agy.prepare(runtime, NAME, PROJECT, "", source=source, cwd=cwd,
@@ -468,8 +498,6 @@ def test_standalone_runs_and_rebuilds_configuration_without_touching_selected_fo
     assert own_hooks.read_text() == '{"existing":{}}'
 
     def check_output(argv, **_kwargs):
-        if argv[0] == "tmux":
-            return IDENTITY
         assert argv[-3:] == ["prepare", "52", IDENTITY]
         return "fixture-nonce"
 
@@ -535,13 +563,13 @@ def test_standalone_resume_rotates_the_screen_binding_and_keeps_a_lower_operator
     monkeypatch.setattr(screen_state, "_python", lambda _: sys.executable)
     monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
     monkeypatch.setenv("AGENTSTACK_PORT", "+53162")
-    monkeypatch.setenv("TMUX_PANE", "%4")
+    install_current_binding(monkeypatch)
     monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
     agy.prepare(runtime, NAME, PROJECT, "",
                 source=source, cwd=cwd, binary=sys.executable, model="gemini-fixture",
                 effort="high", standalone=True, tools=["screen:operate"])
     monkeypatch.setattr(agy.subprocess, "check_output",
-                        lambda argv, **_: IDENTITY if argv[0] == "tmux" else "history-fixture")
+                        lambda _argv, **_: "history-fixture")
     launches = []
 
     def launch(argv, **_):
@@ -569,7 +597,7 @@ def test_standalone_resume_rotates_the_screen_binding_and_keeps_a_lower_operator
 
     store.change(target, lowered)
     row = {"name": NAME, "program": "antigravity", "running": True}
-    session = {"session_id": "$8", "created": 1000, "tmux_pid": 123}
+    session = {"session_id": "term_fixture_terminal", "created": 1000, "identity_pid": 123}
     live = server._card_screen_launches()[NAME]
     card = server._agent_card_fields(row, session, {}, REGISTRATION, (), screen_launch=live)
     assert (card["computer_use"], card["computer_use_source"]) == (lowered, "relay")
@@ -622,9 +650,9 @@ def test_delegated_resume_preserves_the_workspace_mcp_and_adds_no_screen_grants(
     monkeypatch.chdir(cwd)
     monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
     monkeypatch.setenv("AGENTSTACK_PORT", "53163")
-    monkeypatch.setenv("TMUX_PANE", "%4")
+    install_current_binding(monkeypatch)
     monkeypatch.setattr(agy.subprocess, "check_output",
-                        lambda argv, **_: IDENTITY if argv[0] == "tmux" else "history-fixture")
+                        lambda _argv, **_: "history-fixture")
     invocations = []
 
     def launch(argv, **_):
@@ -728,7 +756,7 @@ def test_standalone_resume_reports_new_incompatible_mcp_before_start(standalone_
     monkeypatch.setattr(server, "_resume_registration", lambda *_: REGISTRATION)
     monkeypatch.setattr(server, "_child_tools_module", lambda: agy.child_tools)
     monkeypatch.setattr(server, "_mcp_call", lambda *_: pytest.fail("resume touched Mail"))
-    monkeypatch.setattr(server, "_launch_claude_resume_tmux", lambda *_a, **_k: pytest.fail("resume started tmux"))
+    monkeypatch.setattr(server, "_launch_terminal_resume", lambda *_a, **_k: pytest.fail("resume started Herdr"))
     server._gemini_interactive_module.cache_clear()
     try:
         result = server._do_resume_gemini(NAME, open_terminal=False)
@@ -761,20 +789,18 @@ def test_dashboard_resumes_exact_id_and_owner(managed, monkeypatch, standalone):
     monkeypatch.setattr(server, "_mcp_call", mail)
     monkeypatch.setattr(server, "_set_claude_mail_retired", lambda *a, **kw: calls.append(("retired", kw)))
 
-    def launch(argv, **kwargs):
-        assert argv[-3:-1] == ["/bin/bash", "-c"]
-        assert "AGENTSTACK_GEMINI_INTERACTIVE=1" in argv
-        assert f"AGENTSTACK_RUNTIME_DIR={runtime}" in argv
-        ports = [arg for arg in argv if arg.startswith("AGENTSTACK_PORT=")]
-        assert ports == (["AGENTSTACK_PORT=53163"] if standalone else [])
-        assert argv[-1].split("; ", 1)[0].endswith(" || exit $?")
-        assert " wait-for agentstack-resume-" in argv[-1]
+    def launch(working_directory, argv, environment, **kwargs):
+        assert working_directory == str(cwd)
+        assert argv[:2] == ["/bin/bash", "-c"]
+        assert environment["AGENTSTACK_GEMINI_INTERACTIVE"] == "1"
+        assert environment["AGENTSTACK_RUNTIME_DIR"] == str(runtime)
+        assert environment.get("AGENTSTACK_PORT") == ("53163" if standalone else None)
+        assert 'agentstack_apply_workspace_context "$PWD" "$AGENTSTACK_PROJECT_KEY" && exec ' in argv[-1]
         assert f"--conversation {SID}" in argv[-1]
-        assert "fixture-credential" not in str(argv)
-        return SimpleNamespace(returncode=0, stdout="$1\n")
+        assert "fixture-credential" not in str(argv) + str(environment)
+        return {"ok": True, "adapter": "detached"}
 
-    monkeypatch.setattr(server.subprocess, "run", launch)
-    monkeypatch.setattr(server, "_tmux_run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout=""))
+    monkeypatch.setattr(server, "_launch_terminal_resume", launch)
     assert server._do_resume_gemini(NAME, open_terminal=False)["ok"]
     assert calls[0][1]["existing_agent_id"] == 52
     assert calls[1] == ("retired", {"retired": False})
@@ -803,7 +829,7 @@ def test_permission_restart_uses_bound_conversation_and_projects_only_selected_t
     monkeypatch.chdir(cwd)
     monkeypatch.setenv("AGENTSTACK_PROJECT_KEY", PROJECT)
     monkeypatch.setenv("AGENTSTACK_PORT", "53163")
-    monkeypatch.setenv("TMUX_PANE", "%4")
+    install_current_binding(monkeypatch)
     monkeypatch.setattr(server, "RUNTIME_DIR", str(runtime))
     monkeypatch.setattr(server, "PORT", 53163)
     monkeypatch.setattr(server, "_child_resume_module", lambda: child_resume)
@@ -814,8 +840,8 @@ def test_permission_restart_uses_bound_conversation_and_projects_only_selected_t
     monkeypatch.setattr(server, "_persistent_profiles", lambda: {})
     monkeypatch.setattr(server, "_mcp_tool_parameters", lambda _: {"existing_agent_id"})
     monkeypatch.setattr(agy, "saved_conversation", lambda *args: SID)
-    live = {"session_id": "$8", "created": 1000, "server_pid": 123, "tmux_pid": 123}
-    monkeypatch.setattr(server, "tmux_state", lambda: {NAME: live})
+    live = {"session_id": "term_fixture_terminal", "created": 1000, "server_pid": 29, "identity_pid": 123}
+    monkeypatch.setattr(server, "terminal_sessions", lambda: {NAME: live})
     monkeypatch.setattr(server, "_child_session_live", lambda *args: True)
 
     def bound(runtime_dir, name, registration, session):
@@ -843,7 +869,7 @@ def test_permission_restart_uses_bound_conversation_and_projects_only_selected_t
         "data": {"id": payload["existing_agent_id"], "name": NAME, "program": "antigravity"}})
     monkeypatch.setattr(server, "_set_claude_mail_retired", lambda *args, **kwargs: None)
     monkeypatch.setattr(agy.subprocess, "check_output",
-                        lambda argv, **_: IDENTITY if argv[0] == "tmux" else "history-fixture")
+                        lambda _argv, **_: "history-fixture")
     observed = []
 
     def run(argv, *, env, **kwargs):
@@ -867,18 +893,19 @@ def test_permission_restart_uses_bound_conversation_and_projects_only_selected_t
         observed.append(argv[-1])
         return SimpleNamespace(returncode=0)
 
-    def launch(argv, **kwargs):
+    def launch(working_directory, argv, environment, **kwargs):
+        assert working_directory == str(cwd)
         assert kwargs["include_identity"] and f"--conversation {SID}" in argv[-1]
-        assert any(arg.startswith("AGENTSTACK_TOOLS_CHANGE_GENERATION=") for arg in argv)
+        assert environment["AGENTSTACK_TOOLS_CHANGE_GENERATION"]
         assert agy.run(runtime, NAME, conversation=SID) == 0
         child_resume._atomic_json(runtime / "child-agents" / f"{NAME}.agy-status.json",
-                                  {"tmux": IDENTITY, "activity": "wait"})
-        return {"ok": True, "adapter": "detached", "tmux_identity": IDENTITY.split("|", 1)[1]}
+                                  {"terminal": IDENTITY, "activity": "wait"})
+        return {"ok": True, "adapter": "detached", "terminal_identity": IDENTITY.split("|", 1)[1]}
 
     fixture_subprocess = SimpleNamespace(run=run, check_output=agy.subprocess.check_output)
     monkeypatch.setattr(agy, "subprocess", fixture_subprocess)
-    monkeypatch.setattr(server, "_launch_claude_resume_tmux", launch)
-    monkeypatch.setattr(server, "_tmux", lambda *args: IDENTITY)
+    monkeypatch.setattr(server, "_launch_terminal_resume", launch)
+    monkeypatch.setattr(server, "_current_terminal_identity", lambda name: IDENTITY.split("|", 1)[1] if name == NAME else None)
     result = server.do_jump(NAME, open_terminal=False, permission=permission)
     assert result["ok"] and result["tools_changed"], result
     assert observed == [SID]

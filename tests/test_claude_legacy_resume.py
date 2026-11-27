@@ -11,7 +11,7 @@ import pytest
 
 from dashboard import server
 from hooks import child_resume
-from test_claude_resume_mail import NAME, TOKEN, private, resume, tmux_resume
+from test_claude_resume_mail import NAME, TOKEN, private, resume, herdr_resume
 
 REAL_MCP_CALL = server._mcp_call
 
@@ -283,7 +283,7 @@ def test_migration_failure_restores_exact_old_material_and_mail(legacy, monkeypa
     elif failure == 'config':
         monkeypatch.setattr(server, '_write_claude_resume_mcp_config', lambda *args: (_ for _ in ()).throw(OSError('fixture')))
     elif failure == 'launch':
-        monkeypatch.setattr(server, '_launch_claude_resume_tmux', lambda *args,**kwargs: {'ok': False, 'error': 'fixture launch failure'})
+        monkeypatch.setattr(server, '_launch_terminal_resume', lambda *args,**kwargs: {'ok': False, 'error': 'fixture launch failure'})
     else:
         module = server._child_resume_module()
         original_write = module._atomic_json
@@ -323,8 +323,8 @@ def test_superseded_migration_undo_never_restores_a_purged_or_retried_identity(l
 
 
 @pytest.fixture
-def legacy_tmux(tmux_resume, monkeypatch, tmp_path):
-    runtime, registration, calls, sessions, status = tmux_resume
+def legacy_terminal(herdr_resume, monkeypatch, tmp_path):
+    runtime, registration, calls, sessions, status = herdr_resume
     registration['project_id'] = 5
     state, config = legacy_files(runtime, registration)
     db = tmp_path / 'owned.sqlite3'
@@ -337,25 +337,25 @@ def legacy_tmux(tmux_resume, monkeypatch, tmp_path):
             result['data'].update(program=registration['program'], project_id=5)
         return result
     monkeypatch.setattr(server, '_mcp_call', call)
-    sessions['$99'] = NAME + 'Sibling'
+    sessions['term_sibling'] = NAME + 'Sibling'
     private(runtime / ('agent_token_' + NAME + 'Sibling'), 'another-owner')
     return runtime, registration, calls, sessions, status, state, config
 
 
-@pytest.mark.parametrize('failure', [None, 'unretire', 'create', 'window', 'rename', 'release'])
+@pytest.mark.parametrize('failure', [None, 'unretire', 'create', 'window', 'publish', 'release'])
 @pytest.mark.parametrize('was_active', [False, True])
-def test_legacy_migration_keeps_husk_original_mail_and_other_agent_on_failure(legacy_tmux, failure, was_active):
-    runtime, _, calls, sessions, status, state, _ = legacy_tmux
+def test_legacy_migration_keeps_husk_original_mail_and_other_agent_on_failure(legacy_terminal, failure, was_active):
+    runtime, _, calls, sessions, status, state, _ = legacy_terminal
     before = snapshot(runtime)
     status.update(fail=failure, active=was_active)
     result = server.do_jump(NAME, open_terminal=True)
     assert result['ok'] is (failure is None), result
     assert status['started'] is (failure is None)
     assert status['active'] is (True if failure is None else was_active)
-    assert sessions['$99'] == NAME + 'Sibling'
-    assert all('$99' not in argv for argv in status['commands'])
+    assert sessions['term_sibling'] == NAME + 'Sibling'
+    assert 'term_sibling' not in status['closed'] + status['windows']
     if failure is not None:
-        assert sessions['$1'] == NAME and len(sessions) == 2
+        assert sessions['term_old'] == NAME and len(sessions) == 2
         same_material(before)
     assert not list(state.parent.glob('*.legacy-migration.json'))
     assert ('retire_agent' in [method for method, _ in calls]) is (failure is not None and not was_active)
@@ -395,7 +395,7 @@ def test_missing_old_mcp_is_regenerated_only_for_the_authenticated_attempt(legac
     config.unlink()
     before = snapshot(runtime)
     if not success:
-        monkeypatch.setattr(server, '_launch_claude_resume_tmux', lambda *a,**k: {'ok':False,'error':'fixture failed'})
+        monkeypatch.setattr(server, '_launch_terminal_resume', lambda *a,**k: {'ok':False,'error':'fixture failed'})
     result = server.do_resume(NAME)
     assert result['ok'] is success
     if success:
@@ -459,7 +459,7 @@ def test_superseded_failed_migration_does_not_retire_the_new_attempt(legacy, mon
         module.begin_legacy_claude_migration(runtime, NAME, registration=registration, legacy=candidate, generation='b'*32, retention_days=30)
         newer.update(snapshot(runtime))
         return {'ok': False, 'error': 'old fixture launch failed'}
-    monkeypatch.setattr(server, '_launch_claude_resume_tmux', launch)
+    monkeypatch.setattr(server, '_launch_terminal_resume', launch)
     assert not server.do_resume(NAME)['ok']
     same_material(newer)
     assert [method for method, _ in calls] == ['register_agent','unretire_agent']

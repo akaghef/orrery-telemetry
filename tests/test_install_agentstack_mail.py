@@ -591,10 +591,13 @@ def test_default_installer_owns_serves_updates_and_removes_gemini(tmp_path):
     home.mkdir()
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    # Use the host's platform logic without talking to its service manager
-    # or tmux server. Dashboard and Mail use only this test's free ports.
-    for command in ("launchctl", "systemctl", "tmux"):
+    # Use the host's platform logic without talking to its service manager.
+    # Dashboard and Mail use only this test's free ports and isolated HOME.
+    for command in ("launchctl", "systemctl"):
         _write_command(fake_bin, command, "#!/bin/sh\nexit 1\n")
+    herdr = shutil.which("herdr")
+    assert herdr, "the real Herdr runtime is required for installer tests"
+    (fake_bin / "herdr").symlink_to(herdr)
     env = _base_env(tmp_path, home, fake_bin)
     mail_port, dashboard_port = _free_port(), _free_port()
     assert mail_port != dashboard_port
@@ -609,8 +612,6 @@ def test_default_installer_owns_serves_updates_and_removes_gemini(tmp_path):
         CODEX_HOME=str(home / ".codex"),
         CLAUDE_CONFIG_DIR=str(home / ".claude"),
     )
-    env.pop("TMUX", None)
-    env.pop("TMUX_PANE", None)
     payload = _provider_installer_files()
     mcp_config = home / ".gemini/config/mcp_config.json"
     mcp_config.parent.mkdir(parents=True)
@@ -1053,127 +1054,105 @@ def test_persistent_launcher_fails_closed_when_installed_python_is_unavailable(
 
 
 def test_bundled_watcher_reads_agentstack_per_message_signal(tmp_path):
-    """Exercise the producer-shaped per-message layout through the real watcher."""
+    """Real watcher and Herdr delivery to a deterministic interactive editor."""
+    from _herdr_fixture import running_herdr, wait_until
 
-    fake_bin = tmp_path / "fake-bin"
-    fake_bin.mkdir()
-    tmux_log = tmp_path / "tmux.log"
-    _write_command(
-        fake_bin,
-        "tmux",
-        """#!/bin/bash
-printf '%s\n' "$*" >> "$FAKE_TMUX_LOG"
-buffer="$FAKE_TMUX_LOG.buffer"
-draft="$FAKE_TMUX_LOG.draft"
-case "$1" in
-  list-sessions) cat "$FAKE_TMUX_SESSION_FILE"; printf '\n'; exit 0 ;;
-  has-session) exit 0 ;;
-  capture-pane) printf '%s\n' 'Claude Code' ;;
-  display-message)
-    [[ "$4" == '%1' && "$5" == *'#{bracket_paste_flag}'* &&
-       "$*" == *' ; capture-pane -e -p -t %1' ]] || exit 1
-    text=''
-    if [[ -f "$draft" ]]; then text=$(cat "$draft"); fi
-    printf '%s\t300\t%%1\t400\t0\t0\t%s\t1\tclaude\n' "$FAKE_TMUX_SOCKET" "$((2 + ${#text}))"
-    printf '❯ %s\n' "$text"
-    ;;
-  load-buffer)
-    [[ "$4" == '-' ]] || exit 1
-    cat > "$buffer"
-    cat "$buffer" >> "$FAKE_TMUX_LOG"
-    printf '\n' >> "$FAKE_TMUX_LOG"
-    ;;
-  paste-buffer)
-    [[ "${!#}" == '%1' ]] || exit 1
-    mv "$buffer" "$draft"
-    ;;
-  send-keys)
-    [[ "$3" == '%1' && "$4" == C-m && -s "$draft" ]] || exit 1
-    rm "$draft"
-    ;;
-  delete-buffer) rm -f "$buffer" ;;
-  *) exit 1 ;;
-esac
-""",
-    )
+    node = shutil.which("node")
+    assert node, "the real Herdr editor fixture requires Node"
+    name, project = "BreezyMaxwell", "isolated-project"
+    state_dir = tmp_path / "runtime"
     signals = tmp_path / "signals"
-    runtime = tmp_path / "runtime"
-    lock = tmp_path / "watcher.lock"
-    signal_file = (
-        signals
-        / "projects"
-        / "isolated-project"
-        / "agents"
-        / "BreezyMaxwell"
-        / "42.signal"
-    )
+    signal_file = signals / "projects" / project / "agents" / name / "42.signal"
     signal_file.parent.mkdir(parents=True)
-    signal_file.write_text(
-        json.dumps(
-            {
-                "timestamp": "2026-08-15T00:00:00+00:00",
-                "project": "isolated-project",
-                "agent": "BreezyMaxwell",
-                "message": {
-                    "id": 42,
-                    "from": "ProOpus",
-                    "subject": "per-message verification",
-                    "importance": "high",
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    env = os.environ.copy()
-    env.update(
-        {
-            "PATH": f"{fake_bin}:{pathlib.Path(sys.executable).parent}:/usr/bin:/bin:/usr/sbin:/sbin",
-            "FAKE_TMUX_LOG": str(tmux_log),
-            "HOME": str(tmp_path / "home"),
-            "AGENTSTACK_HOME": str(tmp_path / "home" / ".agentstack"),
-            "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.bundled-watcher",
-            "AGENTSTACK_MAIL_HOME": str(tmp_path / "mail-home"),
-            "AGENTSTACK_SIGNALS_DIR": str(signals),
-            "AGENTSTACK_RUNTIME_DIR": str(runtime),
-            "AGENTSTACK_MAIL_WATCHER_LOCK_DIR": str(lock),
-            "TMUX_TIMEOUT": "2",
+    signal_file.write_text(json.dumps({
+        "timestamp": "2026-08-15T00:00:00+00:00",
+        "project": project,
+        "agent": name,
+        "message": {
+            "id": 42,
+            "from": "ProOpus",
+            "subject": "per-message verification",
+            "importance": "high",
+        },
+    }))
+    submitted = tmp_path / "submitted.txt"
+    editor = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+    editor.parent.mkdir(parents=True)
+    editor.write_text(r"""
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const [python, bindingHelper, name, submitted] = process.argv.slice(2);
+const bind = spawnSync(python, [bindingHelper, 'bind-current', name, '--owner-pid', String(process.pid)],
+                       {stdio: 'inherit'});
+if (bind.status !== 0) process.exit(1);
+process.stdin.setRawMode(true);
+process.stdin.setEncoding('utf8');
+process.stdout.write('\x1b[?2004h');
+let draft = '';
+let input = '';
+function redraw() {
+    process.stdout.write('\x1b[2J\x1b[HClaude Code\r\n❯ ' + draft);
+}
+redraw();
+process.stdin.on('data', chunk => {
+    input += chunk;
+    while (input) {
+        if (input.startsWith('\x1b[200~')) {
+            const end = input.indexOf('\x1b[201~', 6);
+            if (end === -1) return;
+            draft += input.slice(6, end);
+            input = input.slice(end + 6);
+        } else if (input[0] === '\r') {
+            fs.appendFileSync(submitted, draft + '\n');
+            draft = '';
+            input = input.slice(1);
+        } else if (input[0] === '\x1b') {
+            return; // Wait for a complete paste sequence.
+        } else {
+            throw Error('an unexpected unguarded input byte reached the editor');
         }
-    )
-    from _fake_tmux_transport import add_transport_evidence
-    add_transport_evidence(fake_bin, env)
-    pathlib.Path(env['FAKE_TMUX_SESSION_FILE']).write_text(json.loads(signal_file.read_text())['agent'])
-    watcher = subprocess.Popen(
-        ["/bin/bash", str(ROOT / "hooks" / "watch_agent_mail_signals.sh")],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        state_file = runtime / "notify-state.json"
-        deadline = time.monotonic() + 10
-        state: dict[str, dict[str, object]] = {}
-        while time.monotonic() < deadline:
+        redraw();
+    }
+});
+""", encoding="utf-8")
+    with running_herdr() as (_, herdr):
+        env = {**os.environ,
+               "HOME": str(tmp_path / "home"),
+               "AGENTSTACK_HOME": str(tmp_path / "home" / ".agentstack"),
+               "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.bundled-watcher",
+               "AGENTSTACK_MAIL_HOME": str(tmp_path / "mail-home"),
+               "AGENTSTACK_SIGNALS_DIR": str(signals),
+               "AGENTSTACK_RUNTIME_DIR": str(state_dir),
+               "AGENTSTACK_PROJECT_KEY": project,
+               "AGENTSTACK_HERDR_SOCKET": str(herdr.path),
+               "AGENTSTACK_MAIL_WATCHER_LOCK_DIR": str(tmp_path / "watcher.lock"),
+               "AGENTSTACK_PYTHON": sys.executable}
+        target = herdr.launch(
+            name, tmp_path, [node, str(editor), sys.executable,
+            str(ROOT / "bin/lib/herdr_agent_bindings.py"), name, str(submitted)], env,
+        )
+        wait_until(lambda: "Claude Code" in herdr.read(target))
+        watcher = subprocess.Popen(
+            ["/bin/bash", str(ROOT / "hooks/watch_agent_mail_signals.sh")],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            state_file = state_dir / "notify-state.json"
+
+            def outcome():
+                try:
+                    return json.loads(state_file.read_text()).get(f"{name}:42", {})
+                except (OSError, json.JSONDecodeError):
+                    return {}
+
             try:
-                state = json.loads(state_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                state = {}
-            if (
-                state.get("BreezyMaxwell:42", {}).get("last_result") == "success"
-                and not signal_file.exists()
-            ):
-                break
-            time.sleep(0.1)
-        assert state.get("BreezyMaxwell:42", {}).get("last_result") == "success"
-        assert not signal_file.exists()
-        calls = tmux_log.read_text(encoding="utf-8")
-        assert "list-sessions -F #{session_name}" in calls
-        assert "capture-pane -t %1" in calls  # admitted pane ID from the fixture
-        assert "message from ProOpus [high]: per-message verification" in calls
-        assert [line.split()[0] for line in calls.splitlines()
-                if line.startswith(('load-buffer ', 'paste-buffer ', 'send-keys '))] == [
-            'load-buffer', 'paste-buffer', 'send-keys',
-        ]
-    finally:
-        watcher.terminate()
-        watcher.wait(timeout=10)
+                wait_until(lambda: outcome().get("last_result") == "success"
+                           and not signal_file.exists(), timeout=10)
+            except AssertionError as error:
+                raise AssertionError(f"expected one verified delivery; watcher state: {outcome()}") from error
+            lines = submitted.read_text().splitlines()
+            assert len(lines) == 1
+            assert "message from ProOpus [high]: per-message verification" in lines[0]
+        finally:
+            watcher.terminate()
+            watcher.wait(timeout=10)

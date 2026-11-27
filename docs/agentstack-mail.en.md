@@ -214,18 +214,20 @@ will not evict a listener it does not own. Immediate recovery is
 
 ### The watcher is a service too
 
-Delivery into tmux is done by `hooks/watch_agent_mail_signals.sh`, a separate
-long-running process from the Mail server. Since 2026-09-07 the installer
-registers it as `org.agentstack.mail-watcher` (launchd, `KeepAlive`) or
-`org.agentstack.mail-watcher.service` (systemd user unit, `Restart=always`),
-logging to `~/.agentstack/runtime/mail-watcher.log`. Before that, only
-`agent-start` and the Codex bootstrap started it, as a detached tmux session, so
-a host whose agents were all spawned from the dashboard accumulated signals and
-delivered none (observed on WSL2 after `wsl --shutdown`). The watcher holds a
-single-instance lock, so the `agent-start` tmux fallback now stands down when
-the service already runs; the installer also retires a leftover `mail-watcher`
-tmux session when it registers the unit. `/api/mail-watcher-health` reports
-`watcher_mode` as `launchd`, `systemd-user` or `pidfile`.
+The watcher runs independently of the Mail server. The installer registers
+`hooks/watch_agent_mail_signals.sh` as `org.agentstack.mail-watcher` (launchd,
+`KeepAlive`) or `org.agentstack.mail-watcher.service` (systemd user unit,
+`Restart=always`), with logs in `~/.agentstack/runtime/mail-watcher.log`. The
+legacy launcher can start the same watcher as a detached process. Both paths
+share the same per-install PID file and singleton lock. During upgrade, an
+existing managed watcher is restarted through its service manager. A standalone
+watcher holding the lock must exit before installation can proceed.
+
+The legacy watcher resolves the exact project and live Herdr terminal binding.
+It uses Herdr's editor snapshot and guarded paste and Enter operations. It removes
+a signal after confirming that the same editor accepted the notification.
+`/api/mail-watcher-health` reports `watcher_mode` as `launchd`, `systemd-user` or
+`pidfile`.
 
 ## Manual migration from upstream
 
@@ -274,7 +276,7 @@ ORRERY Mail writes one signal per message at
 the nested `message` metadata, injects the notification, and removes only the
 successfully delivered per-message signal. The repository installer regression
 test exercises that exact producer-shaped path in an isolated signals/runtime
-root with a fake tmux boundary; it never touches the live watcher or ports.
+root with a private Herdr server and a deterministic terminal editor.
 
 File-reservation activity probes converge on upstream #240's one-pathspec Git
 walk, then add a process-global concurrency limit of eight, a three-second

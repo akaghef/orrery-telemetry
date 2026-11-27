@@ -79,7 +79,35 @@ else
   echo "missing: Python 3.11+ interpreter" >&2
   status=1
 fi
-check_cmd tmux
+HERDR_BIN="${AGENTSTACK_HERDR_BIN:-$(type -P herdr || true)}"
+HERDR_COMMAND="$INSTALL_DIR/bin/agentstack-herdr"
+HERDR_BINDINGS="$INSTALL_DIR/bin/lib/herdr_agent_bindings.py"
+if [[ -z "$HERDR_BIN" || ! -x "$HERDR_BIN" ]]; then
+  echo "missing: the supported Herdr runtime. See docs/runtime-herdr.en.md in ORRERY Telemetry." >&2
+  status=1
+else
+  HERDR_DEPENDENCY_PROBE="$SCRIPT_DIR/lib/herdr_dependency.py"
+  if [[ -x "$PYTHON_BIN" && -f "$HERDR_DEPENDENCY_PROBE" ]]; then
+    if herdr_problem="$("$PYTHON_BIN" "$HERDR_DEPENDENCY_PROBE" "$HERDR_BIN")"; then
+      echo "ok: Herdr terminal API ($HERDR_BIN)"
+    else
+      echo "warn: installed Herdr is incompatible: ${herdr_problem:-dependency probe failed}" >&2
+      status=1
+    fi
+  fi
+fi
+if [[ -x "$HERDR_COMMAND" ]]; then
+  herdr_status=0
+  "$PYTHON_BIN" "$HERDR_COMMAND" status >/dev/null 2>&1 || herdr_status=$?
+  case "$herdr_status" in
+    0) echo "ok: managed Herdr server is running" ;;
+    3) echo "info: managed Herdr server will start on first launch" ;;
+    *) echo "warn: configured Herdr endpoint could not be verified" >&2; status=1 ;;
+  esac
+else
+  echo "missing: installed Herdr runtime helper $HERDR_COMMAND" >&2
+  status=1
+fi
 check_cmd git
 check_cmd uv
 
@@ -773,7 +801,7 @@ check_managed_block "Claude CLAUDE.md" agentstack-claude-setup \
   AGENTSTACK_PROJECT_KEY="$PROJECT_KEY"
 
 report_orphan_worktrees() {
-  local root="$WORKTREE_ROOT" registered_names worktree name orphan_count=0
+  local root="$WORKTREE_ROOT" registered_names live_names worktree name orphan_count=0
   if [[ "$root" == "~" ]]; then
     root="$HOME"
   elif [[ "$root" == "~/"* ]]; then
@@ -784,9 +812,17 @@ report_orphan_worktrees() {
     return 0
   fi
   if [[ ! -x "$PYTHON_BIN" || ! -f "$MAIL_DB_PATH" || -z "$PROJECT_KEY" ]] || \
-     ! command -v tmux >/dev/null 2>&1
+     [[ ! -f "$HERDR_BINDINGS" ]]
   then
-    echo "warn: cannot classify worktrees under $root; Python, tmux, Mail DB, and project key are required" >&2
+    echo "warn: cannot classify worktrees under $root; Python, the Herdr runtime helper, Mail DB, and project key are required" >&2
+    return 0
+  fi
+  if ! live_names="$(
+    set -o pipefail
+    "$PYTHON_BIN" "$HERDR_BINDINGS" --runtime-dir "${AGENTSTACK_RUNTIME_DIR:-$INSTALL_DIR/runtime}" list |
+      "$PYTHON_BIN" -c 'import json, sys; print("\n".join(row["name"] for row in json.load(sys.stdin) if row["project_key"] == sys.argv[1]))' "$PROJECT_KEY"
+  )"; then
+    echo "warn: cannot verify current Herdr sessions; worktrees under $root were not classified" >&2
     return 0
   fi
   if ! registered_names="$("$PYTHON_BIN" - "$MAIL_DB_PATH" "$PROJECT_KEY" <<'PY' 2>/dev/null
@@ -819,7 +855,7 @@ PY
   for worktree in "$root"/*; do
     [[ -d "$worktree" ]] || continue
     name="${worktree##*/}"
-    if tmux has-session -t "=$name" >/dev/null 2>&1 || \
+    if printf '%s\n' "$live_names" | grep -Fqx -- "$name" || \
        printf '%s\n' "$registered_names" | grep -Fqx -- "$name"
     then
       continue
@@ -926,39 +962,6 @@ else
   echo "warn: cannot check scientist suffixes; missing $SCIENTISTS_LIB"
 fi
 
-# Non-fatal hint: agents run inside tmux, so wheel-scroll only reaches an
-# agent's scrollback when tmux mouse mode is on. Check the live server first,
-# then fall back to ~/.tmux.conf.
-mouse_on=""
-if tmux info >/dev/null 2>&1; then
-  mouse_on="$(tmux show -gv mouse 2>/dev/null || true)"
-elif [[ -f "$HOME/.tmux.conf" ]] && \
-  grep -Eq '^[[:space:]]*set(-option)?[[:space:]]+-g[[:space:]]+mouse[[:space:]]+on' "$HOME/.tmux.conf"; then
-  mouse_on="on"
-fi
-if [[ "$mouse_on" != "on" ]]; then
-  echo "hint: tmux mouse mode is off — wheel-scroll won't reach agent scrollback."
-  echo "      add 'set -g mouse on' to ~/.tmux.conf (see README Troubleshooting)."
-fi
-
-# A live tmux server created by an older launcher may retain another session's
-# identity in its global environment. Report variable names only; never print an
-# owner token value.
-if tmux info >/dev/null 2>&1; then
-  STALE_IDENTITY_VARS=()
-  for identity_var in AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY; do
-    if tmux show-environment -g "$identity_var" 2>/dev/null | grep -q "^${identity_var}="; then
-      STALE_IDENTITY_VARS+=("$identity_var")
-    fi
-  done
-  if [[ ${#STALE_IDENTITY_VARS[@]} -gt 0 ]]; then
-    echo "warn: tmux global environment contains session identity variables: ${STALE_IDENTITY_VARS[*]}"
-    echo "      restart the tmux server or remove those global variables before creating new sessions."
-  else
-    echo "ok: tmux global environment has no session identity variables"
-  fi
-fi
-
 # --- WSL anchor (tests extract from here to the end marker) ---
 # Under WSL the dashboard keeps the distro running while agents work and lets
 # it stop by itself afterwards (dashboard/wsl_anchor.py). Doctor shows what it
@@ -996,7 +999,7 @@ elif state == "failed":
 elif state == "error":
     print(f"warn: WSL anchor: the hold check fails: {s.get('error') or 'unknown error'}; the anchor keeps its last hold")
 elif state == "unknown":
-    print("warn: WSL anchor: cannot tell which agents run (tmux or ps did not answer); keeping WSL for the agents last seen")
+    print("warn: WSL anchor: cannot tell which agents run (Herdr or ps did not answer); keeping WSL for the agents last seen")
 elif state == "holding":
     print(f"ok: WSL anchor: keeping WSL running for {reasons} (Windows wsl.exe PID {s.get('windows_pid') or '?'}); the dashboard releases its hold after 60 idle seconds")
 elif state == "releasing":
@@ -1042,7 +1045,7 @@ report_wsl_anchor
 # rounds asked for. Values only: no tokens, no Authorization headers, no
 # database contents.
 report_tool() {
-  ags_report_path="$(command -v "$1" 2>/dev/null || true)"
+  ags_report_path="$(command -v "${3:-$1}" 2>/dev/null || true)"
   if [[ -z "$ags_report_path" ]]; then
     printf -- '- %s: not found\n' "$1"
     return 0
@@ -1072,7 +1075,7 @@ if [[ "$REPORT" == "1" ]]; then
   echo '## Tools'
   echo
   report_tool python3
-  report_tool tmux -V
+  report_tool herdr --version "$HERDR_BIN"
   report_tool git
   report_tool uv
   report_tool claude

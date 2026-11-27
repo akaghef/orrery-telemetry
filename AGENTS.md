@@ -45,11 +45,17 @@ has already broken a real install.
 
 ```sh
 python3 --version                     # must be 3.11 or newer
-command -v tmux git uv                # all three are required
+command -v git uv                     # both are required
+"${AGENTSTACK_HERDR_BIN:-herdr}" --version
 lsof -i :8770                         # dashboard port; must be free
 lsof -i :18765                        # ORRERY Mail (default port; see below)
 uname -s                              # macOS is the primary target
 ```
+
+Build the pinned Herdr runtime on macOS or inside the target WSL distribution.
+The installer checks the binary's API schema and saves the resolved path for
+the dashboard and watcher services. See [the Herdr runtime boundary](docs/runtime-herdr.en.md)
+for the build and the cutover from an existing installation.
 
 **If something is already listening on 18765** (or on the port named by an
 existing `AGENTSTACK_MCP_URL`), the user likely has ORRERY Mail running. That is

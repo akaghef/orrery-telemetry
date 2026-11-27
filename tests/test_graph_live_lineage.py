@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -60,20 +61,6 @@ def _make_db(path: pathlib.Path) -> pathlib.Path:
     finally:
         connection.close()
     return path
-
-
-def _fake_tmux(directory: pathlib.Path, show_environment_case: str) -> pathlib.Path:
-    fake = directory / "tmux"
-    fake.write_text(
-        "#!/bin/sh\n"
-        'case "$1" in\n'
-        '  list-sessions) printf "child\\n" ;;\n'
-        f"{show_environment_case}"
-        "esac\n",
-        encoding="utf-8",
-    )
-    fake.chmod(0o755)
-    return fake
 
 
 def _build(monkeypatch, database: pathlib.Path, live: dict[str, str]) -> dict:
@@ -133,54 +120,55 @@ def test_unknown_and_self_referential_sessions_are_ignored(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize(
-    "stdout, expected",
+    "project, env, expected",
     [
-        ("PARENT_AGENT=Parent\n", {"child": "Parent"}),
-        ("-PARENT_AGENT\n", {}),          # tmux marks a removed variable this way
-        ("PARENT_AGENT=\n", {}),
-        ("", {}),
+        (PROJECT, {"PARENT_AGENT": "Parent"}, {"child": "Parent"}),
+        (PROJECT, {}, {}),
+        (PROJECT, {"PARENT_AGENT": ""}, {}),
+        ("/different-project", {"PARENT_AGENT": "Parent"}, {}),
     ],
 )
-def test_live_parents_parses_tmux_environment(tmp_path, monkeypatch, stdout, expected):
-    env_output = tmp_path / "env-output"
-    env_output.write_text(stdout, encoding="utf-8")
-    _fake_tmux(
-        tmp_path,
-        f'  show-environment) cat "{env_output}" ;;\n',
-    )
-    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
-    monkeypatch.setattr(
-        graph_data, "_LIVE_PARENT_CACHE", {"ts": 0.0, "value": None}
-    )
+def test_live_parents_only_uses_verified_binding_metadata(monkeypatch, project, env, expected):
+    rows = [{"name": "child", "project_key": project, "launch_env": env}]
+    monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", PROJECT)
+    inventory = {"panes": []}
+    herdr = SimpleNamespace(snapshot=lambda: inventory)
+
+    def bindings(**options):
+        assert options["snapshot"] is inventory
+        assert options["exclude_prefix"] == "pending-orrery-resume-"
+        return [row for row in rows if row["project_key"] == options["project_key"]]
+
+    monkeypatch.setattr(graph_data.herdr_state, "client", lambda: herdr)
+    monkeypatch.setattr(graph_data.herdr_state, "configured_bindings",
+                        lambda client: SimpleNamespace(list=bindings))
+    monkeypatch.setattr(graph_data, "_LIVE_PARENT_CACHE", {"ts": 0.0, "value": None})
 
     assert graph_data._live_parents() == expected
 
 
-def test_live_parents_does_not_cache_a_missing_tmux_server(tmp_path, monkeypatch):
-    """A failed listing must not be remembered as "no lineage exists".
+def test_live_parents_does_not_cache_an_unreachable_herdr_server(monkeypatch):
+    from _herdr_fixture import HerdrError
 
-    A tmux server that is briefly unreachable would otherwise pin an empty
-    lineage for the whole TTL, which looks exactly like the bug being fixed.
-    """
-    marker = tmp_path / "first-call-done"
-    fake = tmp_path / "tmux"
-    fake.write_text(
-        "#!/bin/sh\n"
-        'case "$1" in\n'
-        "  list-sessions)\n"
-        f'    if [ -e "{marker}" ]; then printf "child\\n"\n'
-        f'    else : > "{marker}"; exit 1; fi ;;\n'
-        '  show-environment) printf "PARENT_AGENT=Parent\\n" ;;\n'
-        "esac\n",
-        encoding="utf-8",
-    )
-    fake.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
-    monkeypatch.setattr(
-        graph_data, "_LIVE_PARENT_CACHE", {"ts": 0.0, "value": None}
-    )
+    results = iter([
+        HerdrError("HERDR_TRANSPORT_TIMEOUT"),
+        [{"name": "child", "project_key": PROJECT, "launch_env": {"PARENT_AGENT": "Parent"}}],
+    ])
+
+    def snapshot():
+        result = next(results)
+        if isinstance(result, Exception):
+            raise result
+        return {"panes": [], "bindings": result}
+
+    monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", PROJECT)
+    monkeypatch.setattr(graph_data.herdr_state, "client", lambda: SimpleNamespace(snapshot=snapshot))
+    monkeypatch.setattr(graph_data.herdr_state, "configured_bindings",
+                        lambda client: SimpleNamespace(list=lambda *, snapshot, **_: snapshot["bindings"]))
+    monkeypatch.setattr(graph_data, "_LIVE_PARENT_CACHE", {"ts": 0.0, "value": None})
 
     assert graph_data._live_parents() == {}
+    assert graph_data._LIVE_PARENT_CACHE["value"] is None
     assert graph_data._live_parents() == {"child": "Parent"}
 
 

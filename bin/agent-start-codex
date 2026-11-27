@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# agent-start-codex — launch a Codex CLI agent inside a named tmux session in the
-# current terminal tab, registered with ORRERY Mail so it shows up in the dashboard
+# agent-start-codex — launch a Codex CLI agent inside an ORRERY Herdr terminal, registered with ORRERY Mail so it shows up in the dashboard
 # and is click-to-jump-able. The Codex counterpart of `agent-start`.
 #
 # Unlike Claude Code, Codex has no hook system, so this launcher runs
@@ -42,9 +41,7 @@ SANDBOX="${AGENTSTACK_CODEX_SANDBOX:-workspace-write}"
 APPROVAL="${AGENTSTACK_CODEX_APPROVAL:-on-request}"
 [[ "$SANDBOX" == danger-full-access ]] && APPROVAL=never
 
-TMUX_BIN="$(ags_resolve_tmux)"
-[[ -n "$TMUX_BIN" ]] || ags_die "tmux not found (install tmux first)"
-command -v "$CODEX_BIN" >/dev/null 2>&1 || ags_die "Codex CLI (codex) not found on PATH (set AGENTSTACK_CODEX_BIN for an existing install). See https://github.com/gyroid-eth/orrery/blob/master/docs/install.md"
+CODEX_BIN="$(command -v "$CODEX_BIN")" || ags_die "Codex CLI (codex) not found on PATH (set AGENTSTACK_CODEX_BIN for an existing install). See https://github.com/gyroid-eth/orrery/blob/master/docs/install.md"
 [[ -f "$BOOTSTRAP" ]] || ags_die "missing $BOOTSTRAP"
 
 DIR="$(ags_choose_dir "$@")" || { echo "$AGS_PROG: cancelled" >&2; exit 0; }
@@ -59,61 +56,26 @@ unset AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENT
   AGENTSTACK_CODEX_LAUNCH_BINDING AGENTSTACK_CODEX_LAUNCH_ID \
   AGENTSTACK_CODEX_LAUNCH_KIND 2>/dev/null || true
 
-SESSION="codex-pending-$$"
+SESSION="Codex"
 declare -F ags_wsl_reserve_launch >/dev/null && ags_wsl_reserve_launch agent-start
 
-# Assemble codex flags. OPENAI_API_KEY is stripped because Codex uses ChatGPT
-# OAuth; an API key present in the environment overrides and breaks it.
-# --add-dir AGENTSTACK_VAULT only when set, so non-Obsidian users aren't forced.
-build_codex_cmd() {
-  local d="$1" out
-  out="env -u OPENAI_API_KEY $(printf '%q' "$CODEX_BIN") -C $(printf '%q' "$d")"
-  out+=" --sandbox $(printf '%q' "$SANDBOX") --ask-for-approval $(printf '%q' "$APPROVAL")"
-  # Same as every product-launched Codex: no startup update screen, whose
-  # default choice runs `npm install -g` (#60). Update Codex yourself.
-  out+=" -c check_for_update_on_startup=false"
-  [[ -n "${AGENTSTACK_VAULT:-}" && -d "${AGENTSTACK_VAULT:-/nonexistent}" ]] \
-    && out+=" --add-dir $(printf '%q' "$AGENTSTACK_VAULT")"
-  printf '%s' "$out"
-}
-
-# Already inside a real tmux pane: register + run codex in place.
-if [[ -n "${TMUX:-}" ]]; then
+# Keep ChatGPT sign-in and the complete provider argv across the terminal
+# transport. An inherited API key would make Codex use the wrong account.
+CODEX_ARGS=(-C "$DIR" --sandbox "$SANDBOX" --ask-for-approval "$APPROVAL" -c check_for_update_on_startup=false)
+if [[ -n "${AGENTSTACK_VAULT:-}" && -d "$AGENTSTACK_VAULT" ]]; then
+  CODEX_ARGS+=(--add-dir "$AGENTSTACK_VAULT")
+fi
+RUN_CODEX='
+export CLAUDECODE=1
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR AGENTSTACK_PROJECT_CONTEXT AGENTSTACK_LOOKUP_PROJECT_KEY
+source "$1" "$2" || exit $?
+shift 2
+exec env -u OPENAI_API_KEY "$@"
+'
+if [[ -n "${HERDR_PANE_ID:-}" ]] && ags_herdr_bindings current-available; then
   cd "$DIR"
-  export CLAUDECODE=1
-  # shellcheck disable=SC1090
-  source "$BOOTSTRAP" "$DIR"
-  eval "exec $(build_codex_cmd "$DIR")"
+  exec /bin/bash -c "$RUN_CODEX" _ "$BOOTSTRAP" "$DIR" "$CODEX_BIN" "${CODEX_ARGS[@]}"
 fi
 
-# Otherwise replace the current terminal tab with a fresh tmux session that runs
-# the bootstrap (registration + Adjective-Scientist name) and then codex. The temp script
-# keeps the tab alive after codex exits, then self-deletes.
-CODEX_CMD="$(build_codex_cmd "$DIR")"
-TMUX_PROJECT_OPTIONS="$(ags_tmux_project_options)"
-TMUX_CLEAR_GIT_COMMAND="$(ags_tmux_clear_git_command "$SESSION")"
-TMUX_RESTORE_WORKSPACE_COMMAND="$(ags_tmux_restore_workspace_command)"
-ags_clear_client_project_context
-INNER="$(mktemp -t agent-start-codex.XXXXXX)"
-cat > "$INNER" <<EOF
-#!/usr/bin/env bash
-cd $(printf '%q' "$DIR") || exit 1
-unset AGENT_NAME PARENT_AGENT CHILD_REGISTRATION_TOKEN AGENTSTACK_RESERVED_IDENTITY \
-  AGENTSTACK_CODEX_LAUNCH_BINDING AGENTSTACK_CODEX_LAUNCH_ID \
-  AGENTSTACK_CODEX_LAUNCH_KIND 2>/dev/null || true
-$(printf '%q' "$TMUX_BIN") new-session -s $(printf '%q' "$SESSION") -c $(printf '%q' "$DIR") \
-  $TMUX_PROJECT_OPTIONS \
-  -e AGENT_NAME= -e PARENT_AGENT= -e CHILD_REGISTRATION_TOKEN= -e AGENTSTACK_RESERVED_IDENTITY= \
-  -e $(printf '%q' "AGENTSTACK_RUNTIME_MODE=$AGENTSTACK_RUNTIME_MODE") \
-  -e $(printf '%q' "AGENTSTACK_GLOBAL_SERVER_CONFIG=${AGENTSTACK_GLOBAL_SERVER_CONFIG:-}") \
-  -e $(printf '%q' "AGENTSTACK_CLIENT_CONFIG=${AGENTSTACK_CLIENT_CONFIG:-}") \
-  -e AGENTSTACK_CODEX_LAUNCH_BINDING= -e AGENTSTACK_CODEX_LAUNCH_ID= -e AGENTSTACK_CODEX_LAUNCH_KIND= \
-  -e CLAUDECODE=1 \
-  "$TMUX_RESTORE_WORKSPACE_COMMAND unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; $TMUX_CLEAR_GIT_COMMAND || exit 1; source $(printf '%q' "$BOOTSTRAP") $(printf '%q' "$DIR") && $CODEX_CMD; exec \"\$SHELL\" -l"
-rm -f -- "\$0"
-exec "\$SHELL" -l
-EOF
-chmod +x "$INNER"
-
-echo "$AGS_PROG: launching Codex agent in tmux session '$SESSION' ($DIR)"
-exec "$INNER"
+echo "$AGS_PROG: launching Codex agent in Herdr ($DIR)"
+ags_herdr_start "$SESSION" "$DIR" /bin/bash -c "$RUN_CODEX" _ "$BOOTSTRAP" "$DIR" "$CODEX_BIN" "${CODEX_ARGS[@]}"
