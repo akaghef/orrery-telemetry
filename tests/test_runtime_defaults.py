@@ -313,7 +313,7 @@ def test_runtime_code_has_no_legacy_claude_fallback():
             for item in catalog:
                 assert set(item) == {"provider", "template_id", "renderer_id", "template"}
                 assert item["provider"] in {"claude", "codex"}
-                assert item["renderer_id"] == "legacy-sed-v1"
+                assert item["renderer_id"] in {"legacy-sed-v1", "literal-v2"}
                 assert isinstance(item["template"], str)
                 assert hashlib.sha256(item["template"].encode()).hexdigest() == item["template_id"]
             continue

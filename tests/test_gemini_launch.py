@@ -106,8 +106,8 @@ def test_top_level_launcher_runs_inside_herdr_without_replacing_its_invoking_she
     text = _LAUNCHER.read_text(encoding="utf-8")
     in_herdr = text.split(
         "# The invoking interactive shell remains", 1
-    )[1].split("fi", 1)[0]
-    assert "ags_herdr current" in in_herdr
+    )[1].split("\nfi\n", 1)[0]
+    assert "ags_herdr_bindings current-available" in in_herdr
     assert '/bin/bash -c "$RUN_GEMINI"' in in_herdr
     assert 'exec /bin/bash' not in in_herdr
 

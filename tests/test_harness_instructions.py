@@ -99,8 +99,8 @@ def test_shared_boundary_changes_fail_instead_of_silently_dropping_rules(mutatio
 
 
 @pytest.mark.parametrize('provider,name,digest', [
-    ('claude', 'CLAUDE.md', 'e651116910def167d59c3cb92581b90bc230166acadfd7daa062c032b924648b'),
-    ('codex', 'AGENTS.md', 'fc142f2243581ad3b8ff8c5cc1742bd0b1a83fa359d74a9750ad4a53e9ebc589'),
+    ('claude', 'CLAUDE.md', '6ac4762fb76aa83299e83a1ed788c815914dd42f012b0a8069e04357e8eba288'),
+    ('codex', 'AGENTS.md', '7b9ee682629d470d14781f5f6a2c9039b4f76a072f623df79aac95a2cdc41fe1'),
 ])
 def test_program_output_matches_scope_adjusted_baseline(provider, name, digest):
     # Reviewed against af1e33d0: each provider template adds exactly four lines
@@ -109,7 +109,8 @@ def test_program_output_matches_scope_adjusted_baseline(provider, name, digest):
     # inferred cwd. Then each adds the eight-line "## Showing Files" section
     # (show_files before the final message). #607 adds the shared tool-refusal
     # rule, and #611 tells agents to end their turn after a completion report
-    # or a blocking question.
+    # or a blocking question. Herdr replaces the tmux examples and recovery
+    # references with the exact existing ORRERY binding and terminal guidance.
     output = renderer.render(provider, (ROOT / provider / name).read_bytes(), '/fixture/install', '/fixture/project')
     assert hashlib.sha256(output).hexdigest() == digest
 

@@ -688,6 +688,8 @@ def test_normal_startup_external_setup_uses_actual_payload_render_and_saved_load
     c=Path(os.environ.get('ORRERY_TEST_COCKPIT_ROOT',''))
     if not os.environ.get('ORRERY_TEST_COCKPIT_ROOT') or not (c/'bridge/runtime_target.py').is_file():
         pytest.skip('ORRERY_TEST_COCKPIT_ROOT must name a cockpit checkout')
+    monkeypatch.syspath_prepend(str(c/'bridge'))
+    import herdr_target
     async def scenario():
         with _normal_herdr_endpoint() as path:
             layout=await _normal_startup_layout(tmp_path,path,[19876,19877,19879])
@@ -699,7 +701,7 @@ def test_normal_startup_external_setup_uses_actual_payload_render_and_saved_load
                     context=next(row for row in layout['contexts'] if row['context_path']==kw['environ']['AGENTSTACK_FRESH_CLIENT_CONTEXT'])
                     self.instance=layout['instance'];self.host_pin=dict(context_digest=context['context_digest'],epoch='e'*64)
                 def call(self,value):assert value=={'operation':'catalog'}
-            monkeypatch.setattr(module,'FreshTargetBoundary',Host)
+            monkeypatch.setattr(herdr_target,'FreshHerdrTargets',Host)
             env={k:v for k,v in layout['env'].items() if not k.startswith(('AGENTSTACK_','ORRERY_'))}
             env['HOME']=str(tmp_path)
             config=dict(telemetry_home=str(layout['target']))
