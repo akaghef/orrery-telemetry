@@ -746,7 +746,6 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
     for name, body in {
         "systemctl": _fake_systemctl(),
         "busctl": DASHBOARD_BUSCTL,
-        "tmux": "#!/bin/sh\nexit 0\n",
         "uname": "#!/bin/sh\necho Linux\n",
         "uv": "#!/bin/sh\nexit 0\n",
     }.items():
@@ -1056,6 +1055,10 @@ def test_isolated_installer_migrates_annotations_and_matches_manifest_sample(tmp
     assert normalized_env == sample["env"]
     for key in ("retained_paths", "purge_paths", "notes", "skill_links"):
         assert _normalize_sample_paths(manifest[key], manifest) == sample[key]
+    assert manifest["terminal_runtime"]["interpreter"] == unit_python
+    terminal_runtime = _normalize_sample_paths(manifest["terminal_runtime"], manifest)
+    terminal_runtime["interpreter"] = "/usr/bin/python3"
+    assert terminal_runtime == sample["terminal_runtime"]
     services = _normalize_sample_paths(manifest["services"], manifest)
     services[0]["interpreter"] = "/usr/bin/python3"
     assert services == sample["services"]

@@ -6,14 +6,22 @@ from pathlib import Path
 import sys
 
 
-def editor(received, *, framed=False):
+def editor(received, *, framed=False, provider="claude", record_events=False):
     import tty
 
     begin, end = b'\x1b[200~', b'\x1b[201~'
     prompt = b'\x1b[2J\x1b[H' + '❯ '.encode()
     tty.setraw(0)
+
+    def record(value):
+        with received.open('a', encoding='utf-8') as output:
+            output.write(json.dumps(value) + '\n')
+
     def render(draft=''):
-        if framed:
+        if provider == 'codex':
+            screen=f'\x1b[2J\x1b[H› {draft}\r\ngpt-fixture default · Context 86% left'
+            os.write(1,(screen+f'\x1b[1;{len(draft)+3}H').encode())
+        elif framed:
             border='──────────────'
             screen=f'\x1b[2J\x1b[H{border}\r\n❯ {draft}\r\n{border}\r\nctx: 14% used'
             os.write(1,(screen+f'\x1b[2;{len(draft)+3}H').encode())
@@ -33,10 +41,11 @@ def editor(received, *, framed=False):
         pasted, _, early = raw.partition(end)
         assert pasted.startswith(begin) and not early, 'Enter must wait for the visible draft'
         text = pasted[len(begin):].decode()
+        if record_events:
+            record(['paste', text])
         render(text)
         assert os.read(0, 1) == b'\r', 'Expected Enter after the completed paste'
-        with received.open('a', encoding='utf-8') as output:
-            output.write(json.dumps(text) + '\n')
+        record(['submitted', text] if record_events else text)
         render()
 
 

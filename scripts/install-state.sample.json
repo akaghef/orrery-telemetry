@@ -419,6 +419,13 @@
       "target": "/home/alice/.agentstack/skills/log"
     }
   ],
+  "terminal_runtime": {
+    "backend": "herdr",
+    "interpreter": "/usr/bin/python3",
+    "sockets": [
+      "/home/alice/.agentstack/runtime/herdr/herdr.sock"
+    ]
+  },
   "tier": "tier1",
   "tool": "claude-agent-stack"
 }

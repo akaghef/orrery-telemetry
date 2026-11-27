@@ -235,6 +235,8 @@ class ReservationHookTests(unittest.TestCase):
         env.update(
             {
                 "AGENTSTACK_HOME": str(root),
+                "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.file-reservation",
+                "AGENTSTACK_MAIL_LAUNCHD_LABEL": "org.agentstack.test.file-reservation.mail",
                 "AGENTSTACK_PROJECT_KEY": str(root),
                 "AGENTSTACK_PROTECTED_ROOTS": str(root),
                 "AGENTSTACK_HOOKS_DIR": str(hooks),

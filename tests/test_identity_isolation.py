@@ -263,6 +263,8 @@ time.sleep(120)
         env = {
             "PATH": os.environ["PATH"], "HOME": str(root),
             "AGENTSTACK_HOME": str(root), "AGENTSTACK_HOOKS_DIR": str(root / "hooks"),
+            "AGENTSTACK_LABEL_PREFIX": "org.agentstack.test.identity-isolation",
+            "AGENTSTACK_MAIL_LAUNCHD_LABEL": "org.agentstack.test.identity-isolation.mail",
             "AGENTSTACK_RUNTIME_DIR": str(root / "runtime"),
             "AGENTSTACK_HERDR_SOCKET": str(client.path),
             "AGENTSTACK_PROJECT_KEY": "test-identity",

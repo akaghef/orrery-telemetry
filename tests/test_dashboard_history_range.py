@@ -6,6 +6,7 @@ and read as a search bug. The range is now explicit (live / 7d / 30d / all).
 """
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -53,7 +54,14 @@ def test_by_name_lookups_search_the_whole_history():
     # its own buttons refuse to act on.
     # They look up that one agent (lookup_agent has no history cutoff; its
     # behaviour is tested in test_agent_lookup.py), never the windowed roster.
-    assert src.count("lookup_agent(session)") == 5
+    functions = {node.name: node for node in ast.parse(src).body if isinstance(node, ast.FunctionDef)}
+    for name in ("_do_jump", "_jump_with_tools", "do_kill", "_do_exit", "_launch_claude_conversation"):
+        calls = [node for node in ast.walk(functions[name]) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "lookup_agent"]
+        assert calls, name
+        for call in calls:
+            assert len(call.args) == 1 and ast.unparse(call.args[0]) == "session", name
+            assert all(keyword.arg == "sessions" for keyword in call.keywords), name
     assert "for r in build_agents():" not in src
     assert "for r in build_agents(None)" not in src
 

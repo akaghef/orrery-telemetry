@@ -18,8 +18,8 @@ REGISTRATION = dict(agent_id=5, project_key="fixture", program="antigravity")
 def launch(tmp_path):
     root = tmp_path.resolve()
     runtime, home, workspace = (root / key for key in ("runtime", "home", "work"))
-    generation = dict(session_id="$3", created=int(time.time()) - 1, tmux_pid=42)
-    proof = "|".join([NAME, *(str(generation[key]) for key in ("session_id", "created", "tmux_pid"))])
+    generation = dict(session_id="term_fixture_3", created=int(time.time()) - 1, identity_pid=42)
+    proof = "|".join([NAME, *(str(generation[key]) for key in ("session_id", "created", "identity_pid"))])
     nonce = agy_history.prepare(runtime, home, NAME, 5, "fixture", workspace, proof)
     transcript = home / ".gemini/antigravity-cli/brain" / SID / ".system_generated/logs/transcript.jsonl"
     transcript.parent.mkdir(parents=True)
@@ -39,7 +39,7 @@ def test_exact_receipt_binds_id_path_and_registration(launch):
     agy_history.record(runtime, NAME, nonce, payload)
     assert agy_history.binding(runtime, NAME, REGISTRATION, generation) == bound
     assert agy_history.binding(runtime, NAME, dict(REGISTRATION, agent_id=6), generation)["transcript_path"] is None
-    assert agy_history.binding(runtime, NAME, REGISTRATION, dict(generation, tmux_pid=13))["history_binding"] == "stale"
+    assert agy_history.binding(runtime, NAME, REGISTRATION, dict(generation, identity_pid=13))["history_binding"] == "stale"
 
 
 def test_accepts_the_full_transcript_path_issued_by_agy(launch):

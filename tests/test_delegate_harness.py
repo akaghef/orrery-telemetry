@@ -21,11 +21,11 @@ def native_section():
 
 
 def test_claude_codex_procedure_matches_reviewed_text():
-    # Protect the reviewed procedure, including show_files and the macOS screen options.
+    # The reviewed scope includes the guarded Herdr compaction procedure.
     before, remainder = SKILL.read_bytes().split(START.encode(), 1)
     _, after = remainder.split(END.encode(), 1)
     assert hashlib.sha256(before + after).hexdigest() == (
-        'ad38b858c31d332271c424c90a9f600dc486ef730c315bafb6d14d64473c8b28')
+        'a687cfd52a34102675e3c3867466f83f338729fdde694d8f212a2b809a87005b')
 
 
 def test_child_completion_instructions_agree_across_harnesses():
