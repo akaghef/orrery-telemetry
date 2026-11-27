@@ -2,7 +2,7 @@
 
 The D11 and D12 probes encode selected upstream-parity requirements. They pin
 the measured behavior for this release; they do not claim that best-effort
-notification can provide exactly-once delivery across an external tmux side
+notification can provide exactly-once delivery across an external terminal side
 effect.
 
 D11 runs the frozen, authenticated live source and ORRERY Mail Core in
@@ -11,10 +11,10 @@ The injected barriers alter scheduling only; production retirement, reservation,
 send, persistence, and notification code remains unchanged.
 
 D12 executes the checked-in watcher delivery state machine without starting its
-watch loop.  ``run_to`` is replaced with a recorder, so no real tmux command can
-run.  SIGKILL probes observe the durable boundaries around the recorded external
-command, success state, lease release, and signal unlink.  A tmux-like external
-system applying bytes and then losing the process before returning is inherently
+watch loop.  ``run_to`` records the Herdr notification helper invocation without
+running a real terminal.  SIGKILL probes observe the durable boundaries around
+the recorded external command, success state, lease release, and signal unlink.
+An external terminal applying bytes and then losing the process before returning is
 outside this process's transactional observation; the source-order assertion
 below deliberately records that remaining unobservable seam.
 """
@@ -1194,8 +1194,14 @@ _WATCHER_FUNCTIONS = (
     "state_mark_result",
     "acquire_delivery_lease",
     "release_delivery_lease",
+    "discard_absent_signal",
     "deliver_worker",
 )
+_NOTIFY_CALL = (
+    'AGENTSTACK_RUNTIME_DIR="$STATE_DIR" run_to "$HERDR_NOTIFY_TIMEOUT" '
+    '"${AGENTSTACK_PYTHON:-python3}" "$TERMINAL_NOTIFY"'
+)
+_SIGNAL_DISCARD = '        discard_absent_signal "$signal_file" "$signal_identity"'
 
 
 def _extract_shell_function(source: str, name: str) -> str:
@@ -1218,7 +1224,7 @@ def _instrumented_watcher_functions() -> tuple[str, str]:
     release = (
         '    release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"'
     )
-    unlink = '        rm -f "$signal_file" 2>/dev/null || true'
+    unlink = _SIGNAL_DISCARD
     assert delivery.count(success) == 1
     success_at = delivery.index(success)
     release_at = delivery.index(release, success_at)
@@ -1253,7 +1259,7 @@ def _watcher_shell(functions: str, *, deliver: bool) -> str:
         'lease_owner=$(acquire_delivery_lease "$TEST_AGENT" "$TEST_MSG_KEY")\n'
         'deliver_worker "$TEST_SIGNAL" "$TEST_AGENT" "$TEST_MSG_KEY" '
         '"GreenCastle" "D12 completion delivery" "high" "1" "" "0" '
-        '"$lease_owner"\n'
+        '"$lease_owner" "$TEST_SIGNAL_IDENTITY"\n'
         if deliver
         else 'state_should_attempt "$TEST_AGENT" "$TEST_MSG_KEY"\n'
     )
@@ -1264,7 +1270,7 @@ LEASE_DIR="$TEST_LEASE_DIR"
 RETRY_COOLDOWN=30
 HEADLESS_REPLY_TIMEOUT=300
 LEASE_TTL=$((HEADLESS_REPLY_TIMEOUT + 30))
-TMUX_TIMEOUT=1
+HERDR_NOTIFY_TIMEOUT=8
 PERSISTENT_DELIVER=/nonexistent/agentstack-persistent-deliver
 mkdir -p "$LEASE_DIR"
 log() {{ :; }}
@@ -1274,32 +1280,15 @@ crash_if() {{
     fi
 }}
 run_to() {{
-    local _timeout="$1"
-    shift
-    if [[ "$1" != "tmux" ]]; then
-        return 97
+    [[ "$#" == 9 && "$1" == "$HERDR_NOTIFY_TIMEOUT" && "$2" == "$AGENTSTACK_PYTHON" &&
+       "$3" == "$TERMINAL_NOTIFY" && "$AGENTSTACK_RUNTIME_DIR" == "$STATE_DIR" ]] || return 97
+    [[ "$4" == "$TEST_AGENT" && -s "$5" && "$6" == --notice && "$7" == "$TEST_SIGNAL" &&
+       "$8" == "$TEST_SIGNAL_IDENTITY" && "$9" == "$TEST_AGENT:$TEST_MSG_KEY" ]] || return 98
+    if [[ "${{FAIL_SESSION_LOOKUP:-0}}" == "1" ]]; then
+        return 8
     fi
-    printf '%s\n' "$*" >> "$FAKE_COMMAND_LOG"
-    case "$2" in
-        list-sessions)
-            if [[ "${{FAIL_SESSION_LOOKUP:-0}}" == "1" ]]; then
-                return 1
-            fi
-            printf '%s\n' "$TEST_AGENT"
-            return 0
-            ;;
-        capture-pane) printf 'Claude ❯\n'; return 0 ;;
-        show-environment) return 0 ;;
-        display-message)
-            [[ "$*" == "tmux display-message -p -t =$TEST_AGENT #{{pane_id}}" ]] || return 98
-            printf '%%1\n'
-            ;;
-        submit-input)
-            [[ "$3" == '%1' && -s "$4" ]] || return 98
-            printf 'submitted %s %s\n' "$3" "$(cat "$4")" >> "$FAKE_COMMAND_LOG"
-            ;;
-        *) return 98 ;;
-    esac
+    printf 'herdr-notify %s %s\n' "$4" "$9" >> "$FAKE_COMMAND_LOG"
+    printf 'submitted %s %s\n' "$4" "$(cat "$5")" >> "$FAKE_COMMAND_LOG"
 }}
 {functions}
 {action}"""
@@ -1320,6 +1309,8 @@ def _run_watcher_state_machine(
     signal_path.parent.mkdir(parents=True, exist_ok=True)
     if not signal_path.exists():
         signal_path.write_text(json.dumps(signal_payload), encoding="utf-8")
+    info = signal_path.stat()
+    signal_identity = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
     state_file = root / "runtime" / "notify-state.json"
     lease_dir = root / "runtime" / "notify-locks"
     command_log = command_log or root / "fake-external-commands.log"
@@ -1328,8 +1319,11 @@ def _run_watcher_state_machine(
         "TEST_AGENT": agent,
         "TEST_MSG_KEY": msg_key,
         "TEST_SIGNAL": str(signal_path),
+        "TEST_SIGNAL_IDENTITY": signal_identity,
         "TEST_STATE_FILE": str(state_file),
         "TEST_LEASE_DIR": str(lease_dir),
+        "AGENTSTACK_PYTHON": sys.executable,
+        "TERMINAL_NOTIFY": str(REPOSITORY_ROOT / "bin" / "agentstack-herdr-notify"),
         "FAKE_COMMAND_LOG": str(command_log),
         "CRASH_POINT": crash_point,
         "FAIL_SESSION_LOOKUP": "1" if fail_session_lookup else "0",
@@ -1370,12 +1364,12 @@ def _state_should_attempt(
 
 
 def _assert_injection_commands(commands: list[str], *, expected_count: int) -> None:
-    attempts = [command for command in commands if command.startswith("tmux submit-input ")]
+    attempts = [command for command in commands if command.startswith("herdr-notify ")]
     submitted = [command for command in commands if command.startswith("submitted ")]
     assert len(attempts) == len(submitted) == expected_count
-    assert all(command.startswith("tmux submit-input %1 ") for command in attempts)
+    assert all(re.fullmatch(r"herdr-notify BlueLake BlueLake:[0-9]+", command) for command in attempts)
     assert submitted == [
-        "submitted %1 ORRERY Mail notification: message from GreenCastle [high]: "
+        "submitted BlueLake ORRERY Mail notification: message from GreenCastle [high]: "
         "D12 completion delivery. Please call fetch_inbox to read it."
     ] * expected_count
 
@@ -1507,7 +1501,7 @@ def test_d12_selected_parity_watcher_failure_cooldown_retries_without_loss(
 def test_d12_selected_parity_source_order_exposes_external_application_seam() -> None:
     """The fake-command return is observable; external application is not.
 
-    No local state can prove whether tmux applied the submitted bytes immediately
+    No local state can prove whether Herdr applied the submitted bytes immediately
     before a process died.  The executable crash test therefore stops at the
     strongest non-invasive boundary: successful return from the exact ``run_to``
     call, followed by the production success/lease/unlink ordering asserted here.
@@ -1549,14 +1543,17 @@ def test_d12_selected_parity_source_order_exposes_external_application_seam() ->
         < should_attempts[2] < worker
     )
     delivery = _extract_shell_function(source, "deliver_worker")
-    args = delivery.index('submit_args=(submit-input "$pane_id" "$paste_file")')
-    submit = delivery.index('run_to "$((TMUX_TIMEOUT + 2))" tmux "${submit_args[@]}"', args)
+    submit = delivery.index(_NOTIFY_CALL)
+    notice = delivery.index(
+        '"$agent_name" "$paste_file" --notice "$signal_file" "$signal_identity" "$agent_name:$msg_key"',
+        submit,
+    )
     failure = delivery.index('if (( submit_rc != 0 )); then', submit)
     success = delivery.index(
         'state_mark_result "$agent_name" "$msg_key" "success" "watcher"', failure
     )
     assert 'return 0' in delivery[failure:success]
-    assert 'rm -f "$signal_file"' not in delivery[failure:success]
+    assert 'discard_absent_signal "$signal_file"' not in delivery[failure:success]
     release = delivery.index('release_delivery_lease "$agent_name" "$msg_key"', success)
-    unlink = delivery.index('rm -f "$signal_file"', release)
-    assert args < submit < failure < success < release < unlink
+    unlink = delivery.index(_SIGNAL_DISCARD, release)
+    assert submit < notice < failure < success < release < unlink
