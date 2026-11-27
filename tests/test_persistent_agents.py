@@ -2145,10 +2145,9 @@ def test_expired_lease_old_owner_cannot_release_successor(tmp_path: Path):
 
 
 def test_worker_saturation_waits_before_lease_and_rechecks_completed_state(tmp_path: Path):
-    source = (ROOT / "hooks" / "watch_agent_mail_signals.sh").read_text(encoding="utf-8")
-    handler = source[
-        source.index("handle_signal_file() {") : source.index("# deliver_worker:")
-    ]
+    from test_mail_watcher_stale_signals import function
+
+    handler = function("handle_signal_file")
     signal_file = (
         tmp_path / "signals" / "projects" / "fixture" / "agents" / "PersistentBot" / "12.signal"
     )

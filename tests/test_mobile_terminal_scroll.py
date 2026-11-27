@@ -45,7 +45,7 @@ const context={document:doc,console,TextEncoder,AbortController,MutationObserver
   const op=url.split('/').pop(),payload=options.body?JSON.parse(options.body):null;
   calls.push({op,payload});
   let value={contract:'orrery-mobile-pane-v1',epoch:'b'.repeat(32)};
-  if(!payload)value={...value,api:31,supported:'legacy-managed-pane',enabled:true,ack:'tmux-command-accepted'};
+  if(!payload)value={...value,api:31,supported:'legacy-managed-pane',enabled:true,ack:'terminal-command-accepted'};
   else if(op==='targets')value={...value,targets:[target(1),target(2)],truncated:false};
   else if(op==='preview'){
    if(failPreview)throw Error('fixture offline');

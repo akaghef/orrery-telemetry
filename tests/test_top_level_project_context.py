@@ -230,7 +230,13 @@ raise SystemExit(int(os.environ.get("TEST_PROVIDER_EXIT", "0")))
                         terminal = pane["terminal_id"]
                         if terminal not in existing:
                             try:
-                                evidence.append(self.herdr.read(self.herdr.target(terminal)))
+                                target = self.herdr.target(terminal)
+                                process = self.herdr.process_info(target.pane_id)
+                                evidence.append({
+                                    "label": pane.get("label"),
+                                    "processes": [row.get("name") for row in process.get("foreground_processes", ())],
+                                    "screen": self.herdr.read(target, source="recent", lines=40),
+                                })
                             except HerdrError as error:
                                 evidence.append(str(error))
                     self.fail(f"Native provider never started: {result.stderr} {evidence!r}")

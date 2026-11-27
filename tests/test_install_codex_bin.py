@@ -6,8 +6,8 @@ and saved it as AGENTSTACK_CODEX_BIN; run by the Linux node it died with
 "Missing optional dependency @openai/codex-linux-x64", so every Codex child the
 dashboard spawned ended before its prompt arrived.
 
-The resolution block of scripts/install.sh is extracted and run with the WSL
-check and the Windows mount root stubbed, since /mnt/c cannot exist on macOS CI.
+The resolution block of scripts/install.sh is extracted and run with an
+isolated Windows mount and machine-wide fallback directories.
 """
 
 from __future__ import annotations
@@ -172,12 +172,23 @@ def _resolve(tmp_path, *, path_dirs, wsl=False, explicit="", installed="", timeo
     """
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
+    checkout = tmp_path / "checkout"
+    helper = checkout / "hooks" / "codex-bin.sh"
+    helper.parent.mkdir(parents=True)
+    source = (ROOT / "hooks" / "codex-bin.sh").read_text(encoding="utf-8")
+    # PATH isolation alone does not cover the discovery helper's fixed system
+    # prefixes. Keep the real discovery and probe order but relocate these
+    # prefixes so a developer's installed Codex cannot satisfy the fixture.
+    for prefix in ("/opt/homebrew/bin", "/usr/local/bin"):
+        source = source.replace(prefix, "${CODEX_FIXTURE_MACHINE}" + prefix)
+    helper.write_text(source, encoding="utf-8")
     text = INSTALL.read_text(encoding="utf-8")
     stubs = (
         "set -euo pipefail\n"
         'PATH_VALUE="$PATH"\n'
         f". {shlex.quote(str(INSTALL.parents[1] / 'hooks' / 'project-context.sh'))}\n"
-        f"REPO_ROOT={shlex.quote(str(INSTALL.parents[1]))}\n"
+        f"REPO_ROOT={shlex.quote(str(checkout))}\n"
+        f"CODEX_FIXTURE_MACHINE={shlex.quote(str(tmp_path / 'machine'))}\n"
         f"INSTALL_DIR={shlex.quote(str(tmp_path / 'install'))}\n"
         # The resolution block now only wraps hooks/codex-bin.sh's shared
         # functions (#242); the helper-load block (which it depends on) sets

@@ -128,7 +128,7 @@ def phone(request):
                 return self.send(dict(ok=True, agent=agent, provider=state.get('provider',''),
                                       limited=False, tail_only=False, **page))
             if path == '/view/terminal':
-                return self.send(dict(terminal_contract(), api=31, supported='legacy-managed-pane', enabled=True, ack='tmux-command-accepted'))
+                return self.send(dict(terminal_contract(), api=31, supported='legacy-managed-pane', enabled=True, ack='terminal-command-accepted'))
             if path == '/view/conversation/preview':
                 preview=state.get('file_preview',dict(ok=True, kind='text', text='File contents', notice='Current file, not a recorded snapshot.'))
                 if 'thumbnail=1' in self.path and preview.get('kind')=='image':

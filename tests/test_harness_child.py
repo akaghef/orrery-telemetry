@@ -335,21 +335,23 @@ def test_hermes_ca_evidence_is_required_without_running_native_code(tmp_path, mo
 
 
 def test_real_shell_passes_dynamic_url_selection_to_real_prepare(tmp_path):
-    import subprocess
+    from _herdr_fixture import running_herdr
     from test_spawn_child_harness import fixture, SPAWN
     env, work, token = fixture(tmp_path)
     helper = tmp_path / 'harness-fixture.py'
-    code = helper.read_text().replace('if sys.argv[1]=="validate":',
-        'if sys.argv[1]=="command":print("/usr/bin/true");raise SystemExit(0)\nif sys.argv[1]=="validate":')
+    code = helper.read_text().replace('raise SystemExit(m["main"]())',
+        'g["dynamic_prelaunch"] = lambda source: None\nraise SystemExit(m["main"]())')
     code = code.replace('{"python":sys.executable}',
         '{"python":sys.executable,"connection_kind":"strata","url_index":a[5],"url_key":a[7],"server_url":"https://selected.invalid/v1"}')
     helper.write_text(code)
     env['AGENTSTACK_CHILD_RESUME_RETENTION_DAYS'] = '0'
     fingerprint = 'a' * 64
-    result = subprocess.run(['/bin/bash', str(SPAWN), '--pre-registered', 'HarnessChild',
-        '--child-token-file', str(token), '--harness', 'dsh', '--backend', 'strata',
-        '--url-index', '2', '--url-key', fingerprint, '--model', 'same-model',
-        '--standalone', '', str(work)], env=env, cwd=ROOT, text=True, capture_output=True, timeout=25)
+    with running_herdr() as (_, terminal):
+        env['AGENTSTACK_HERDR_SOCKET'] = str(terminal.path)
+        result = subprocess.run(['/bin/bash', str(SPAWN), '--pre-registered', 'HarnessChild',
+            '--child-token-file', str(token), '--harness', 'dsh', '--backend', 'strata',
+            '--url-index', '2', '--url-key', fingerprint, '--model', 'same-model',
+            '--standalone', '', str(work)], env=env, cwd=ROOT, text=True, capture_output=True, timeout=25)
     assert result.returncode == 0, result.stderr
     state = child.read(Path(env['AGENTSTACK_RUNTIME_DIR']) / 'child-agents/HarnessChild.json')
     document = child.read(Path(state['harness_state_dir']) / 'input.json')

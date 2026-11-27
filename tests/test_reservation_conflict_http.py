@@ -31,7 +31,7 @@ def call(service,tool_name,**arguments):
 
 
 def clean_env():
-    return {k:v for k,v in os.environ.items() if not k.startswith(('AGENTSTACK_','MCP_AGENT_'))
+    return {k:v for k,v in os.environ.items() if not k.startswith(('AGENTSTACK_','MCP_AGENT_','HERDR_'))
         and k not in ('TMUX','TMUX_PANE','CODEX_HOME','CLAUDE_CONFIG_DIR')}
 
 

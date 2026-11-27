@@ -17,14 +17,15 @@ def _read(path: str) -> str:
 def test_claude_and_codex_blocks_state_the_general_fail_closed_rule():
     for path in ("claude/CLAUDE.md", "codex/AGENTS.md"):
         text = _read(path)
+        prose = " ".join(text.split())
         assert "Canonical Coordination Paths Are Fail-Closed".casefold() in text.casefold()
         assert "report the exact failure and stop" in text
         assert "Do not invent a substitute" in text
         for example in (
             "mailbox directories", "storage.sqlite3", "find", "while true",
-            "direct database queries", "tmux",
+            "direct database queries", "direct terminal prompt",
         ):
-            assert example in text, (path, example)
+            assert example in prose, (path, example)
 
 
 def test_delegation_is_an_example_of_the_general_rule_not_an_exception():
