@@ -34,7 +34,7 @@ def deliver(targets, name, text, notice):
     if not notice.current():
         return _reason('signal_changed', 3)
     try:
-        pinned = targets.lookup(name)
+        pinned = targets.lookup(name, notice=True)
         if pinned is None:
             if targets.proven_absent(name):
                 return _reason('session_not_found', 5)

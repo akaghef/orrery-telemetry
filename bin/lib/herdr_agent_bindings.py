@@ -233,6 +233,21 @@ class AgentBindings:
         row = self._get(name)
         return self._verify(row)[0] if row else "absent"
 
+    def resolve_notice(self, name):
+        """Join the live pane to the registered shell and its child once per notice."""
+        row = self._get(name)
+        if not row:
+            return None
+        if row["launch_env"].get("AGENTSTACK_RESERVED_IDENTITY") != "1":
+            return self.resolve(name)
+        address = row["target"]
+        processes = _ancestry_processes(row["owner_pid"], address["pid"])
+        if processes is None:
+            raise BindingError("cannot verify the ORRERY agent processes")
+        pane = self.client.resolve(address["terminal_id"], pane_hint=row.get("pane_hint"))
+        matches = self._observed_bindings([row], processes, {"panes": [pane]}, set())
+        return matches[0] if matches else None
+
     def resolve(self, name):
         """Return the exact current binding or None for a proven absence."""
         row = self._get(name)

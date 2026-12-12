@@ -24,7 +24,7 @@ def route():
                    created_at=1, target=target.as_dict(), pane_hint=target.pane_id,
                    launch_env={"AGENTSTACK_RESERVED_IDENTITY": "1", "AGENTSTACK_HERDR_WORKSPACE_ID": "w3"})
     pinned = LegacyTarget(target, binding)
-    return SimpleNamespace(client=client, lookup=lambda name: pinned), binding, Mock()
+    return SimpleNamespace(client=client, lookup=lambda name, notice: pinned), binding, Mock()
 
 
 def test_single_native_operation_for_mail_and_task(route, tmp_path):
@@ -58,3 +58,21 @@ def test_no_terminal_fallback_after_native_error(route, error, code):
     targets.client.call.side_effect = HerdrError("HERDR_API_REFUSED", remote_code=error)
     assert deliver(targets, "Child", "通知", notice) == code
     targets.client.call.assert_called_once_with("agent.prompt", {"target": "w3:p2", "text": "通知"})
+
+
+def test_notice_uses_one_live_pane_and_bound_processes(route, tmp_path, monkeypatch):
+    import os
+    targets, row, _ = route
+    bindings = AgentBindings(tmp_path, targets.client)
+    bindings._get = lambda name: row
+    targets.client._epoch = ((1, 2, 3, 4), 2, "b")
+    row["target"]["socket_identity"] = [1, 2, 3, 4]
+    targets.client.resolve = Mock(return_value=dict(terminal_id="child", pane_id="w3:p2",
+                                                     workspace_id="w3", tab_id="w3:t1"))
+    monkeypatch.setattr("herdr_agent_bindings._ancestry_processes",
+                        lambda *args: {1: (0, os.getuid(), "a")})
+    assert bindings.resolve_notice("Child")["target"]["pane_id"] == "w3:p2"
+    targets.client.resolve.assert_called_once_with("child", pane_hint="w3:p2")
+    targets.client.call.assert_not_called()
+    row["owner_process_start"] = "replaced"
+    assert bindings.resolve_notice("Child") is None

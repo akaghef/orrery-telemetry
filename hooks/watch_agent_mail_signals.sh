@@ -192,7 +192,7 @@ except Exception:
 if not isinstance(data, dict) or not isinstance(data.get("message") or {}, dict):
     # Still print every line the caller reads: a short read would fail under
     # the watcher's set -e and end the whole watcher.
-    print("invalid" + "\n" * 8, end="")
+    print("invalid" + "\n" * 9, end="")
     raise SystemExit(0)
 msg = data.get("message") or {}
 print("ok")
@@ -200,7 +200,7 @@ print(msg.get("id") or "")
 print(msg.get("from") or "unknown")
 subject = " ".join((msg.get("subject") or "(no subject)")[:80].splitlines())
 topic = " ".join(str(msg.get("topic") or "").splitlines())
-print(f"[topic={topic}] {subject}" if topic else subject)
+print(subject)
 print(msg.get("importance") or "normal")
 print(int(st.st_mtime))
 # Use the same source-character limit as the server and proxy. Flatten after
@@ -211,6 +211,7 @@ body_limit = 2000
 print(body[:body_limit].replace("\r", " ").replace("\n", " ⏎ "))
 print("1" if msg.get("body_truncated") or len(body) > body_limit else "0")
 print(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}")
+print(topic)
 PY
 }
 
@@ -573,7 +574,7 @@ handle_signal_file() {
     # Retry state and leases distinguish delivery from a transient failure.
     # 重複処理防止は state_should_attempt + acquire_delivery_lease で行う。
     # bash 3.2 (macOS system) 互換: mapfile を使わず逐次 read する。
-    local meta_status msg_id from subject importance mtime body_snippet body_truncated msg_key signal_identity
+    local meta_status msg_id from subject topic importance mtime body_snippet body_truncated msg_key signal_identity
     {
         IFS= read -r meta_status
         IFS= read -r msg_id
@@ -583,7 +584,8 @@ handle_signal_file() {
         IFS= read -r mtime
         IFS= read -r body_snippet
         IFS= read -r body_truncated
-        IFS= read -r signal_identity || signal_identity=""
+        IFS= read -r signal_identity
+        IFS= read -r topic || topic=""
     } < <(read_signal_meta "$signal_file")
     if [[ "${meta_status:-}" != "ok" ]]; then
         # 書きかけか壊れた signal。記録も削除もせず、次の scan に回す。
@@ -627,9 +629,9 @@ handle_signal_file() {
         return 0
     fi
 
-    log "Signal: ${agent_name} ← ${from} [${importance}]: ${subject}"
+    log "Signal: ${agent_name} ← ${from} [${importance}]${topic:+ (topic: $topic)}: ${subject}"
 
-    deliver_worker "$signal_file" "$agent_name" "$msg_key" "$from" "$subject" "$importance" "$per_msg_file" "$body_snippet" "$body_truncated" "$lease_owner" "$signal_identity" &
+    deliver_worker "$signal_file" "$agent_name" "$msg_key" "$from" "$subject" "$importance" "$per_msg_file" "$body_snippet" "$body_truncated" "$lease_owner" "$signal_identity" "$topic" &
 }
 
 # Deliver one signal using either the registered headless bridge or the exact
@@ -639,7 +641,7 @@ deliver_worker() {
     local from="$4" subject="$5" importance="$6" per_msg_file="$7"
     local body_snippet="${8:-}" body_truncated="${9:-0}"
     local lease_owner="${10:-}"
-    local signal_identity="${11:-}"
+    local signal_identity="${11:-}" topic="${12:-}"
 
     # A persistent headless profile has no REPL pane to inject. Its wrapper
     # publishes a mode-0600 runtime manifest and execs a bridge that owns the
@@ -679,11 +681,11 @@ deliver_worker() {
 
     local prompt
     if [[ -n "$body_snippet" && "$body_truncated" == "0" ]]; then
-        prompt="ORRERY Mail notification: message from ${from} [${importance}]: ${subject}. Body (complete; no inbox fetch needed): ${body_snippet}"
+        prompt="ORRERY Mail notification: message from ${from} [${importance}]${topic:+ (topic: $topic)}: ${subject}. Body (complete; no inbox fetch needed): ${body_snippet}"
     elif [[ -n "$body_snippet" ]]; then
-        prompt="ORRERY Mail notification: message from ${from} [${importance}]: ${subject}. Body preview: ${body_snippet} ... Fetch inbox to read the rest."
+        prompt="ORRERY Mail notification: message from ${from} [${importance}]${topic:+ (topic: $topic)}: ${subject}. Body preview: ${body_snippet} ... Fetch inbox to read the rest."
     else
-        prompt="ORRERY Mail notification: message from ${from} [${importance}]: ${subject}. Please call fetch_inbox to read it."
+        prompt="ORRERY Mail notification: message from ${from} [${importance}]${topic:+ (topic: $topic)}: ${subject}. Please call fetch_inbox to read it."
     fi
 
     local paste_file submit_rc=0 diagnostic_file submit_reason=""

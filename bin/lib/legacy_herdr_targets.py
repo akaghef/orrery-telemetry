@@ -58,8 +58,8 @@ class LegacyTargets:
     def catalog(self):
         return self.bindings.list()
 
-    def lookup(self, name, *, terminal_id=None):
-        row = self.bindings.resolve(name)
+    def lookup(self, name, *, terminal_id=None, notice=False):
+        row = self.bindings.resolve_notice(name) if notice else self.bindings.resolve(name)
         if row is None or (terminal_id is not None and terminal_id != row['target']['terminal_id']):
             return None
         stored = row['target']
