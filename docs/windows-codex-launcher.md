@@ -149,3 +149,5 @@ installer 全体、Codex App Bridge、Dashboard SPAWN、Mail history、native Wi
 最初の招待で参加者全員に同じ Mail `topic` と `名前@端末` 形式の宛先を渡します。各参加者が招待、着手、終局確認に同じ `topic` を使えば、受信箱を対局単位で取得できます。最終手の参加者は完成列を他の2台に送り、両方の受領返信を確認して終局を通知します。
 
 2026年12月12日の実機対局では3台とも `gpt-6-luna` を使用し、各手と終局確認を ORRERY Mail の MCP 経由で交換しました。Windows 宛ての peer HTTPS 接続には SSH ポート転送を使い、Windows の受信通知には対局中だけ起動する監視プロセスを使いました。
+
+この Windows 実機の Herdr 0.9.5 で `herdr api schema --json` を確認すると、`agent.prompt` は利用できました。Telemetry の標準通知が入力途中の編集を保護するために使う `pane.editor_snapshot`、`pane.paste_guarded`、`pane.send_keys_guarded` は未実装です。標準通知を Windows で使うには、この3操作を備えたネイティブ Herdr と Windows 用の通知接続が必要です。

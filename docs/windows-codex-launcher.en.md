@@ -143,3 +143,5 @@ It does not establish full installer, Codex App Bridge, Dashboard SPAWN, Mail-hi
 Give every participant the same Mail `topic` and the `Name@machine` addresses in the initial invitation. Using that topic for invitations, moves, and receipts lets participants fetch the game from their inboxes. The final player sends the completed sequence to both peers and announces the end after receiving both replies.
 
 On December 12, 2026, all three devices used `gpt-6-luna` and exchanged the moves and final acknowledgements through ORRERY Mail MCP. Inbound peer HTTPS to Windows used SSH port forwarding. Windows received inbox notifications from a watcher started for the game.
+
+On the Windows host, `herdr api schema --json` for Herdr 0.9.5 exposed `agent.prompt`. Its schema lacked `pane.editor_snapshot`, `pane.paste_guarded`, and `pane.send_keys_guarded`, which Telemetry uses to protect edits in progress. Standard Windows notifications require a native Herdr build with those operations and a Windows notification adapter.
