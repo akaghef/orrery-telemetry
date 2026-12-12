@@ -650,7 +650,12 @@ deliver_worker() {
     # headless manifest claims this identity, failure is retained for retry;
     # falling through to interactive delivery could wake an unrelated agent.
     local headless_rc=10
-    if [[ -x "$PERSISTENT_DELIVER" ]]; then
+    # Without a persistent runtime directory the stock helper only returns 10.
+    # Custom delivery commands may use other registries.
+    if [[ -z "${AGENTSTACK_PERSISTENT_DELIVER:-}" && -x "$STATE_DIR" &&
+          ! -e "$STATE_DIR/persistent" && ! -L "$STATE_DIR/persistent" ]]; then
+        headless_rc=10
+    elif [[ -x "$PERSISTENT_DELIVER" ]]; then
         if "$PERSISTENT_DELIVER" \
             --runtime-dir "$STATE_DIR" \
             --agent-name "$agent_name" \
