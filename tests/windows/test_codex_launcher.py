@@ -331,6 +331,8 @@ def test_pane_ready_rejects_blocked_dialogs_even_with_a_prompt_footer() -> None:
         "Sign in to continue\n› Ask Codex to do anything\n  gpt-5.6-sol",
         ("Do you trust the contents of this directory?\n"
          "› 1. Yes, continue\n  2. No, quit"),
+        ("Trust this folder?\n› 1. Trust and continue\n  2. Quit\n"
+         "› Ask Codex to do anything\n  GPT-6-Luna low\n  ? for shortcuts"),
         "Setup required\n› Ask Codex to do anything\n  gpt-5.6-sol",
         "Would you like to continue?\n› Ask Codex to do anything\n  gpt-5.6-sol",
         "Approve access\n› Ask Codex to do anything\n  gpt-5.6-sol",
@@ -344,6 +346,11 @@ def test_pane_ready_accepts_an_idle_codex_prompt() -> None:
     assert launcher.pane_ready(
         "Codex\n› Ask Codex to do anything\n  gpt-5.6-sol low"
     ) is True
+
+
+@pytest.mark.parametrize("help_line", ["? for shortcuts", "← for agents · ? for shortcuts"])
+def test_luna_ready_with_shortcut_footer(help_line) -> None:
+    assert launcher.pane_ready(f"› Ask Codex to do anything\n  GPT-6-Luna low\n  {help_line}")
 
 
 def test_pane_ready_ignores_old_startup_scrollback() -> None:
@@ -739,12 +746,15 @@ def test_direct_proxy_requires_a_private_owner_token(tmp_path: Path) -> None:
         proxy.verify_direct_token(environment)
 
 
-def test_proxy_config_propagates_child_runtime_environment(tmp_path: Path) -> None:
+@pytest.mark.parametrize("trust_cwd", [False, True])
+def test_proxy_config_propagates_child_runtime_environment(tmp_path: Path, trust_cwd: bool) -> None:
     home = tmp_path / "codex-home"
     private_state.create_private_directory(home)
     state = tmp_path / "state"
     python = tmp_path / "python.exe"
     spec = {
+        "trust_cwd": trust_cwd,
+        "cwd": str(tmp_path / "対局 Folder"),
         "model": "gpt-5.6-sol",
         "effort": "xhigh",
         "python": str(python),
@@ -764,6 +774,8 @@ def test_proxy_config_propagates_child_runtime_environment(tmp_path: Path) -> No
     assert config["model"] == spec["model"]
     assert config["model_reasoning_effort"] == spec["effort"]
     assert config["windows"]["sandbox"] == "elevated"
+    expected_projects = {spec["cwd"].lower(): {"trust_level": "trusted"}} if trust_cwd else {}
+    assert config.get("projects", {}) == expected_projects
     assert proxy["command"] == spec["python"]
     assert proxy["required"] is True
     assert proxy["args"] == ["-X", "utf8", str(PROXY_PATH)]

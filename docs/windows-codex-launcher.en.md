@@ -1,10 +1,10 @@
-Community-maintained / experimental. The Herdr path has not yet been run on native Windows.
+Community-maintained / experimental.
 
 # Windows Codex child launcher (PR1)
 
 PR1 for [Issue #14](https://github.com/gyroid-eth/orrery-telemetry/issues/14) is an experimental boundary for starting a pre-registered Codex child in its own native Windows Herdr server.
 Native Windows is not a supported ORRERY Telemetry environment.
-WSL2 is the Windows path maintained for verification.
+Upstream verifies the Windows path through WSL2. This migration also ran native `herdr.exe` and `codex.exe` on Windows 11 in a five-move shiritori game with two Macs.
 Dashboard NEW AGENT / SPAWN stays disabled, and this launcher does not enable Dashboard SPAWN.
 
 This launcher does not register an identity, establish contact, or deliver a task.
@@ -12,6 +12,7 @@ The parent agent uses ORRERY Mail to pre-register the child identity, prepare co
 
 ## Before launch
 
+- Install Git for Windows. The Codex MCP process uses the registered Git Bash installation to run the common client selection check.
 - Install [native Herdr](https://herdr.dev/tui/docs/windows-beta/) separately. Pass its absolute executable as `AGENTSTACK_HERDR_BIN` when it is outside `PATH`.
 - `--codex-home` must already be an existing child-specific private directory.
   Its ACL must allow access only to the current user SID.
@@ -54,6 +55,7 @@ The main arguments are:
 |---|---|
 | `--name`, `--parent` | The child and parent names already prepared in Mail. PR1 does not accept a parentless launch. |
 | `--cwd` | Existing directory where the child works. |
+| `--trust-cwd` | Explicitly trust the resolved `--cwd` for this launch. Use it for an already approved folder. The child profile records only that absolute path. |
 | `--project` | Project key passed to Mail. |
 | `--codex-home` | ACL-verified child-specific `CODEX_HOME`; a user-owned `config.toml` is rejected. A stopped earlier launcher run is recovered safely. |
 | `--state-directory` | Private root where the launcher creates per-launch state; its parent must already exist. |
@@ -71,10 +73,10 @@ The launcher starts its own Herdr server and records that server's PID, creation
 If the server exits before its named pipe is ready, the launcher fails without creating a second server.
 If the child never reaches a recognized prompt, the pane is saved in private state and no task is sent.
 When Codex asks whether to trust `--cwd`, an interactive PowerShell launch shows that decision in the window which started it.
-Type `yes` to choose Codex's **Yes, continue** option; any other input cancels the launch and cleans up its state.
-The launcher never confirms directory trust by itself.
+Type `yes` to select **Trust and continue** (**Yes, continue** in older versions). Any other input cancels the launch and cleans up its state.
+With `--trust-cwd`, the launcher records the working directory's trust before starting Codex.
 When the caller has no interactive console (for example, a future Dashboard caller), the launcher returns `status=trust_required` with the state, socket, and session instead of waiting on hidden input.
-Open the verified, dedicated Herdr server in a separate PowerShell window. Choose **Yes, continue** there, detach with `Ctrl+B`, then `Q`, and run `resume` with the recorded state directory.
+Open the verified, dedicated Herdr server in a separate PowerShell window. Confirm trust for the working directory, detach with `Ctrl+B`, then `Q`, and run `resume` with the recorded state directory.
 
 ```powershell
 $env:HERDR_CONFIG_PATH = '<herdr_config>'
@@ -135,3 +137,9 @@ The focused regression run covers `tests/windows/test_codex_launcher.py`.
 It exercises native-Windows ACLs, token handoff, proxy bearer environment handling, owned-process cleanup, the kill-on-close job, PID reuse protection, readiness, and runtime environment propagation.
 This result is recorded separately from the real smoke run.
 It does not establish full installer, Codex App Bridge, Dashboard SPAWN, Mail-history, or native-Windows-wide success.
+
+## Three-device Mail game
+
+Give every participant the same Mail `topic` and the `Name@machine` addresses in the initial invitation. Using that topic for invitations, moves, and receipts lets participants fetch the game from their inboxes. The final player sends the completed sequence to both peers and announces the end after receiving both replies.
+
+On December 12, 2026, all three devices used `gpt-6-luna` and exchanged the moves and final acknowledgements through ORRERY Mail MCP. Inbound peer HTTPS to Windows used SSH port forwarding. Windows received inbox notifications from a watcher started for the game.

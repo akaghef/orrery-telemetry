@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -250,6 +251,38 @@ def test_session_bound_surface_needs_no_caller_identity_after_bootstrap(tmp_path
     assert {arguments["agent_name"] for _, arguments in mail.calls} == {
         "Calm-Noether"
     }
+
+
+def test_send_preserves_peer_addresses_and_topic(tmp_path):
+    proxy, mail = _proxy(tmp_path)
+    proxy.bootstrap("session-example")
+    recipients = ["Quiet-Curie@mini", "@Quiet-Curie@win-native"]
+    message = {"subject": "Round", "body_md": "Ready", "topic": "round-1", "to": recipients}
+    _dispatch(proxy, "send_message", message)
+    name, arguments = mail.calls[-1]
+    assert (name, arguments["to"], arguments["topic"]) == ("send_message", recipients, "round-1")
+    for invalid in ("Quiet-Curie@", "@Quiet-Curie@bad..host", "Quiet-Curie@a/b"):
+        with pytest.raises(ProxyError, match="invalid agent name"):
+            _dispatch(proxy, "send_message", {**message, "to": [invalid]})
+
+
+def test_common_admission_works_with_a_private_home_and_reduced_environment(tmp_path, monkeypatch):
+    from agentstack_codex_app import global_runtime
+
+    home = tmp_path / "private home"
+    lib = home / "bin" / "lib"
+    lib.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[3] / "bin" / "lib" / "global-client-loader.sh"
+    shutil.copyfile(source, lib / source.name)
+    monkeypatch.setattr(global_runtime, "__file__", str(tmp_path / "pkg/a/b/c/adapter.py"))
+    monkeypatch.setenv("AGENTSTACK_HOME", str(home))
+    for name in ("ProgramFiles", "AGENTSTACK_CLIENT_CONFIG", "AGENTSTACK_GLOBAL_SERVER_CONFIG",
+                 "AGENTSTACK_RUNTIME_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    assert global_runtime.selected_client() is None
+    monkeypatch.setenv("AGENTSTACK_RUNTIME_MODE", "global")
+    with pytest.raises(RuntimeError, match="GLOBAL_ENTRY_UNAVAILABLE"):
+        global_runtime.selected_client()
 
 
 def test_unbound_status_fails_closed_without_identity_candidates(tmp_path):

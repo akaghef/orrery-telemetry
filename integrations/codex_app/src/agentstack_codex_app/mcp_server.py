@@ -46,6 +46,11 @@ SERVER_NAME = "agentstack"
 SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 _AGENT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,127}")
+_QUALIFIED_NAME = r"[A-Za-z][A-Za-z0-9_-]{0,127}@"
+_PEER_MACHINE = r"(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
+_PEER_ADDRESS = re.compile(rf"@{_QUALIFIED_NAME}{_PEER_MACHINE}")
+# An address without the leading @ may use a legacy project qualifier.
+_QUALIFIED_ADDRESS = re.compile(rf"{_QUALIFIED_NAME}[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}}")
 _IMPORTANCE = frozenset({"low", "normal", "high", "urgent"})
 
 
@@ -771,7 +776,10 @@ def _agent_names(
         raise ProxyError(f"{field} must not be empty")
     normalized: list[str] = []
     for value in values:
-        if not isinstance(value, str) or _AGENT_NAME.fullmatch(value) is None:
+        if not isinstance(value, str):
+            raise ProxyError(f"{field} contains an invalid agent name")
+        if not (_AGENT_NAME.fullmatch(value) or _QUALIFIED_ADDRESS.fullmatch(value)
+                or _PEER_ADDRESS.fullmatch(value)):
             raise ProxyError(f"{field} contains an invalid agent name")
         normalized.append(value)
     return normalized

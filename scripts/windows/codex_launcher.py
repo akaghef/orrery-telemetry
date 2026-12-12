@@ -143,6 +143,8 @@ def child_exited(state: Path) -> bool:
 def trust_dialog_present(text: str) -> bool:
     """Recognize Codex's directory-trust dialog before treating a pane as idle."""
     lower = text.lower()
+    if ('trust this folder?' in lower and '1. trust and continue' in lower and '2. quit' in lower):
+        return True
     return ('do you trust the contents of this directory?' in lower
             and '1. yes, continue' in lower
             and '2. no, quit' in lower)
@@ -154,6 +156,8 @@ def pane_ready(text: str) -> bool:
     # Codex leaves old startup notifications in scrollback; match its current
     # footer like the canonical shell helper rather than blocking on history.
     lines = [line for line in text.splitlines() if line.strip()]
+    if lines and re.match(r'^\s*(?:← for agents · )?\? for shortcuts(?:\s|$)', lines[-1]):
+        lines.pop()
     current = '\n'.join(lines[-2:])
     nearby = '\n'.join(lines[-3:]).lower()
     if trust_dialog_present(text) or any(marker in nearby for marker in (
@@ -161,7 +165,7 @@ def pane_ready(text: str) -> bool:
             'approve', 'usage limit reached')):
         return False
     return bool(re.search(r'^\s*[›❯>]\s+\S', current, re.MULTILINE)
-                and re.search(r'gpt-[\w.\-]+', current))
+                and re.search(r'gpt-[\w.\-]+', current, re.IGNORECASE))
 
 
 def _same_path(left: Path, right: Path) -> bool:
@@ -367,6 +371,9 @@ def configure_proxy(home: Path, spec: dict) -> None:
         'AGENTSTACK_CODEX_APP_RUNTIME_DIR': str(home / 'proxy-runtime'),
     }
     lines.extend(f'{key} = {quote(value)}' for key, value in values.items())
+    if spec.get('trust_cwd'):
+        folder = json.dumps(os.path.normcase(spec['cwd']), ensure_ascii=False)
+        lines.extend([f'[projects.{folder}]', 'trust_level = "trusted"'])
     # Keep in step with TOOL_DEFINITIONS in integrations/codex_app (ten tools
     # since `show_files`); tests/test_child_mcp_config.py pins the same list.
     for tool in ('bootstrap', 'fetch_inbox', 'send_message', 'acknowledge_message',
@@ -635,6 +642,7 @@ def launch(args: argparse.Namespace) -> dict:
             'herdr_config': str(herdr_root / 'config.toml'),
             'home': str(home), 'state': str(state), 'model': args.model,
             'effort': args.effort, 'approval': args.approval,
+            'trust_cwd': getattr(args, 'trust_cwd', False),
             'mail_url': args.mail_url,
             'mail_env': str(mail_env) if mail_env else '',
             'bearer_mode': args.bearer_mode,
@@ -762,6 +770,8 @@ def main() -> int:
     start.add_argument('--python', default=os.environ.get('AGENTSTACK_PYTHON', sys.executable))
     start.add_argument('--effort', choices=('low', 'medium', 'high', 'xhigh', 'max'), default='xhigh')
     start.add_argument('--approval', choices=('never', 'on-request', 'untrusted'), default='never')
+    start.add_argument('--trust-cwd', action='store_true',
+                       help='Record explicit trust for the resolved --cwd in this child profile')
     start.add_argument('--mail-env', default=os.environ.get('AGENTSTACK_MAIL_ENV', ''))
     start.add_argument('--bearer-mode', choices=('enabled', 'disabled'), default='enabled')
     start.add_argument('--ready-timeout', type=float, default=90)

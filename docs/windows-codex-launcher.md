@@ -1,11 +1,10 @@
 Community-maintained / experimental.
-Herdr を使う経路はネイティブ Windows 実機での確認が残っています。
 
 # Windows Codex child launcher（PR1）
 
 [Issue #14](https://github.com/gyroid-eth/orrery-telemetry/issues/14) に対する PR1 は、事前登録済みの Codex child を専用の native Windows Herdr server で起動するための実験的な境界です。
 Native Windows は ORRERY Telemetry の supported environment ではありません。
-Windows で検証する経路は WSL2 です。
+本家が Windows 向けに検証する経路は WSL2 です。この移行版では Windows 11 の `herdr.exe` と `codex.exe` を直接起動し、Mac 2台と5手のしりとりを完走しました。
 Dashboard の NEW AGENT / SPAWN は引き続き無効であり、この launcher も Dashboard SPAWN を有効にしません。
 
 この launcher は identity の登録、contact の確立、task の配信を行いません。
@@ -13,6 +12,7 @@ parent agent は ORRERY Mail で child identity を事前登録し、contact と
 
 ## Launch 前の準備
 
+- Git for Windows をインストールします。Codex の MCP プロセスはレジストリに登録された Git Bash を使い、共通のクライアント選択処理を実行します。
 - [ネイティブ Windows 用の Herdr](https://herdr.dev/tui/docs/windows-beta/) を導入します。`PATH` にない場合は `AGENTSTACK_HERDR_BIN` に実行ファイルの絶対パスを指定します。
 - `--codex-home` には、既存の child 専用 private directory を指定します。
   ACL は current user SID だけに access を許可しなければなりません。
@@ -56,6 +56,7 @@ $Launcher = 'C:\path\to\orrery-telemetry\scripts\windows\codex_launcher.py'
 |---|---|
 | `--name`、`--parent` | Mail で準備済みの child 名と parent 名です。PR1 では parent のない launch を受け付けません。 |
 | `--cwd` | child が作業する既存 directory です。 |
+| `--trust-cwd` | この起動の `--cwd` に対する信頼を明示します。承認済みのフォルダーで使うと、その絶対パスに限って child 専用設定に信頼が記録されます。 |
 | `--project` | Mail に渡す project key です。 |
 | `--codex-home` | ACL を検証した child 専用 `CODEX_HOME` です。利用者自身の `config.toml` は拒否されます。以前の停止済み launcher が所有する設定だけを安全に回収します。 |
 | `--state-directory` | launcher が per-launch state を作る private root です。parent directory は事前に存在しなければなりません。 |
@@ -73,12 +74,12 @@ launcher は専用の Herdr server を起動し、client command を発行する
 server が named pipe の準備前に終了すると、launcher は 2 つ目の server を作らずに失敗します。
 child が recognized prompt に到達しない場合、pane を private state に保存し、task を送信しません。
 Codex が `--cwd` を信頼するか確認した場合、対話型の PowerShell では、launcher を起動した画面に確認を表示します。
-`yes` と入力すると、Codex の **Yes, continue** を選択します。
+`yes` と入力すると、Codex の **Trust and continue**（以前の版では **Yes, continue**）を選択します。
 それ以外を入力すると起動を中止し、launcher が作成した state を回収します。
-launcher がディレクトリを自動で信頼することはありません。
+`--trust-cwd` を指定した起動では、作業フォルダーの信頼を Codex の起動前に記録します。
 
 Dashboard など入力を受け付ける画面がない呼び出し元では、入力を待たずに `status=trust_required` を返します。
-別の PowerShell ウィンドウから記録済みの専用 Herdr server に接続し、**Yes, continue** を選びます。`Ctrl+B`、`Q` の順で切断して、記録済み state directory を使って `resume` を実行します。
+別の PowerShell ウィンドウから記録済みの専用 Herdr server に接続し、フォルダーの信頼を選びます。`Ctrl+B`、`Q` の順で切断して、記録済み state directory を使って `resume` を実行します。
 
 ```powershell
 $env:HERDR_CONFIG_PATH = '<herdr_config>'
@@ -142,3 +143,9 @@ focused regression run は `tests/windows/test_codex_launcher.py` を対象に�
 このテストは native-Windows ACL、token handoff、proxy の bearer environment 処理、owned-process cleanup、kill-on-close job、PID reuse protection、readiness、runtime environment propagation を検証します。
 この結果は real smoke run とは別に記録されます。
 installer 全体、Codex App Bridge、Dashboard SPAWN、Mail history、native Windows 全体の成功を示すものではありません。
+
+## 3端末間の Mail 対局
+
+最初の招待で参加者全員に同じ Mail `topic` と `名前@端末` 形式の宛先を渡します。各参加者が招待、着手、終局確認に同じ `topic` を使えば、受信箱を対局単位で取得できます。最終手の参加者は完成列を他の2台に送り、両方の受領返信を確認して終局を通知します。
+
+2026年12月12日の実機対局では3台とも `gpt-6-luna` を使用し、各手と終局確認を ORRERY Mail の MCP 経由で交換しました。Windows 宛ての peer HTTPS 接続には SSH ポート転送を使い、Windows の受信通知には対局中だけ起動する監視プロセスを使いました。
