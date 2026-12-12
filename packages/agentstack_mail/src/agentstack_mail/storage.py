@@ -3268,6 +3268,8 @@ async def emit_notification_signal(
         # Optional body snippet: lets the notification consumer show the
         # message without a fetch round trip. Absent for legacy callers.
         if message_metadata.get("body_snippet"):
+            if message_metadata.get("topic"):
+                signal_data["message"]["topic"] = message_metadata["topic"]
             signal_data["message"]["body_snippet"] = message_metadata["body_snippet"]
             signal_data["message"]["body_truncated"] = bool(
                 message_metadata.get("body_truncated")

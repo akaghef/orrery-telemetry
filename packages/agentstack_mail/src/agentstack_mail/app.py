@@ -5258,6 +5258,8 @@ def build_mcp_server() -> FastMCP:
                     # Match the proxy notification formatter and the legacy watcher.
                     snippet_limit = 2000
                     message_meta["body_snippet"] = (body_md or "")[:snippet_limit]
+                    if topic:
+                        message_meta["topic"] = topic
                     message_meta["body_truncated"] = len(body_md or "") > snippet_limit
                 # Signal to/cc recipients (not bcc - blind copies shouldn't trigger visible signals)
                 for agent in to_agents + cc_agents:

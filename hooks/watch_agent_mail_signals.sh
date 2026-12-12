@@ -198,7 +198,9 @@ msg = data.get("message") or {}
 print("ok")
 print(msg.get("id") or "")
 print(msg.get("from") or "unknown")
-print((msg.get("subject") or "(no subject)")[:80])
+subject = " ".join((msg.get("subject") or "(no subject)")[:80].splitlines())
+topic = " ".join(str(msg.get("topic") or "").splitlines())
+print(f"[topic={topic}] {subject}" if topic else subject)
 print(msg.get("importance") or "normal")
 print(int(st.st_mtime))
 # Use the same source-character limit as the server and proxy. Flatten after

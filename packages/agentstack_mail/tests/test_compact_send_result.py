@@ -41,7 +41,7 @@ def _configure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **env: str) -> N
     config.clear_settings_cache()
 
 
-async def _send(tmp_path: Path, body_md: str) -> dict[str, Any]:
+async def _send(tmp_path: Path, body_md: str, *, topic=None) -> dict[str, Any]:
     project_key = str(tmp_path / "project")
     async with Client(app.build_mcp_server()) as client:
         await client.call_tool("ensure_project", {"human_key": project_key})
@@ -64,6 +64,7 @@ async def _send(tmp_path: Path, body_md: str) -> dict[str, Any]:
                 "to": ["GreenCastle"],
                 "subject": "probe",
                 "body_md": body_md,
+                **({"topic": topic} if topic else {}),
             },
         )
     return result.structured_content or result.data
@@ -105,8 +106,9 @@ def test_signal_carries_body_by_default(
     _configure(
         monkeypatch, tmp_path, AGENTSTACK_MAIL_NOTIFICATIONS_ENABLED="true"
     )
-    asyncio.run(_send(tmp_path, "しりとり: すいか"))
+    asyncio.run(_send(tmp_path, "しりとり: すいか", topic="relay"))
     message = _read_signal(tmp_path)["message"]
+    assert message["topic"] == "relay"
     assert message["body_snippet"] == "しりとり: すいか"
     assert message["body_truncated"] is False
 
