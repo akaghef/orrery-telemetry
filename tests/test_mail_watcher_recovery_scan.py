@@ -220,6 +220,23 @@ def test_a_half_written_signal_is_left_for_the_next_scan_not_delivered_empty(tmp
     assert [d["subject"] for d in delivered] == ["probe subject"], (tmp_path / "watcher.log").read_text()
 
 
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("fswatch"), reason="macOS FSEvents")
+def test_macos_atomic_signal_arrives_before_recovery_scan(tmp_path):
+    process, log, signals = _start_watcher(tmp_path, "Darwin", fswatch=shutil.which("fswatch"))
+    try:
+        recipient = signals / "projects/p/agents/ProbeAgent"
+        recipient.mkdir(parents=True)
+        _child_fswatch(process.pid, time.monotonic() + 5)
+        time.sleep(0.5)  # let FSEvents subscribe after the startup scan
+        pending = recipient / "pending.tmp"
+        pending.write_text(json.dumps({"message": {"id": 777, "from": "ProbeSender", "subject": "atomic"}}))
+        pending.replace(recipient / "777.signal")
+        delivered = _deliveries(tmp_path, wait=FAST_ENOUGH)
+        assert [d["subject"] for d in delivered] == ["atomic"], (tmp_path / "watcher.log").read_text()
+    finally:
+        _stop(process, log)
+
+
 def test_macos_still_waits_for_its_thirty_second_scan(tmp_path):
     # The same folder-only event on macOS is not picked up within a few
     # seconds: its behaviour is unchanged by this fix.

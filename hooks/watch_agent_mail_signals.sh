@@ -774,7 +774,8 @@ if command -v fswatch &>/dev/null; then
     process_existing_signals
     WATCH_FIFO="$(mktemp -u "/tmp/orrery-mail-fswatch.XXXXXX")"
     mkfifo "$WATCH_FIFO"
-    fswatch -r --event Created --event Updated "$SIGNALS_DIR" > "$WATCH_FIFO" &
+    # Mail publishes with os.replace. FSEvents can report only Renamed for the final path.
+    fswatch -r -l 0.05 --event Created --event Updated --event Renamed "$SIGNALS_DIR" > "$WATCH_FIFO" &
     WATCH_BACKEND_PID=$!
     # fswatch + periodic scan（SCAN_INTERVAL 秒、Linux 2 / macOS 30）の二段構え。
     # fswatch イベント取りこぼし時の救済 + state cooldown 経過後の再試行を担う。
