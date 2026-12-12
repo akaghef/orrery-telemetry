@@ -599,8 +599,6 @@ handle_signal_file() {
     # `set -e` 下で `|| return` だと return が直前の exit code を継承して
     # 関数が non-zero で抜け、呼び出し元の while ループが止まる。
     # 早期スキップは `return 0` を明示してスクリプト継続を保証する。
-    state_should_attempt "$agent_name" "$msg_key" || return 0
-
     # 割り込みの閾値。既定は low = 従来どおり全部通す。
     #
     # 通知は相手の入力欄に直接タイプされるので、人間が親と会話している最中に子の
@@ -609,6 +607,7 @@ handle_signal_file() {
     # 消費しないまま state に記録するだけなので、次に fetch_inbox を呼べば普通に
     # 読める。奪うのは割り込む権利であって、届く権利ではない。
     if ! importance_at_least "$importance" "$NOTIFY_MIN_IMPORTANCE"; then
+        state_should_attempt "$agent_name" "$msg_key" || return 0
         state_mark_result "$agent_name" "$msg_key" "below_min_importance" "watcher"
         return 0
     fi
@@ -618,13 +617,9 @@ handle_signal_file() {
     while [ "$(jobs -p 2>/dev/null | wc -l | tr -d ' ')" -ge "$MAX_WORKERS" ]; do
         sleep 0.1
     done
-    # 枠待ちの間に別配送経路が成功していれば二重配送しない。
-    state_should_attempt "$agent_name" "$msg_key" || return 0
     local lease_owner
     lease_owner=$(acquire_delivery_lease "$agent_name" "$msg_key") || return 0
-    # 直前の確認から lease 取得までの間に、前の worker が success を書いて lease を
-    # 手放していることがある。その lease を取ると同じ msg の worker がもう1つ走るので、
-    # 取った後にもう一度確かめ、不要なら自分の lease を返して終える。
+    # 前の worker が終了した後、lease を保持した状態で一度だけ判定する。
     if ! state_should_attempt "$agent_name" "$msg_key"; then
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
@@ -785,7 +780,6 @@ if command -v fswatch &>/dev/null; then
         write_heartbeat
         if read -r -t 1 filepath <&3; then
             if [[ "$filepath" == *.signal ]]; then
-                sleep 0.1
                 handle_signal_file "$filepath"
             fi
         fi
