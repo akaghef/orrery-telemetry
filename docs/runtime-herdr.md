@@ -26,4 +26,8 @@ AGENTSTACK_HERDR_BIN="$herdr_bin" ./scripts/install.sh --project-key /absolute/p
 
 `uninstall.sh --purge-data` の実行前に、記録済みの Herdr endpoint を停止します。端末での作業を終えたら、このインストールが起動した通常のサーバーは `agentstack-herdr stop-server` で停止します。別管理の fresh サーバーは、そのサービスマネージャーから停止します。
 
-`agentstack-doctor` は実行ファイルと API の対応、現在の接続状態を報告します。初回起動前には管理サーバーがまだない場合があります。通知の送信は、対象の端末に加えて入力欄の状態を検証できるときに実行します。検証できない通知は保留として扱います。Herdr が端末の入力を受理しても、AI agent による ORRERY Mail の受領や処理は別に確認します。
+`agentstack-doctor` は実行ファイルと API の対応、現在の接続状態を報告します。初回起動前には管理サーバーがまだない場合があります。
+
+## 作業スペースの分離
+
+通常の ORRERY では人間の入力端末を子の実行先と分けます。子の起動時に専用 workspace を作り、そこで稼働する子への通知と依頼には Herdr の `agent.prompt` を一度だけ使います。人間の下書き確認や貼り付け後の Enter 操作は挟みません。別の workspace に移動した端末への自動入力は停止します。Herdr の送信受理と AI agent による Mail の受領・処理は別の事象です。

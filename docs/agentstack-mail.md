@@ -232,9 +232,10 @@ watcher は Mail server から独立して動きます。installer は
 managed watcher はサービスマネージャーから再起動します。standalone watcher
 が lock を保持している場合は、そのプロセスを停止してから更新します。
 
-legacy watcher は一致する project と稼働中の Herdr terminal binding を解決し、
-Herdr の editor snapshot と検証付きの paste・Enter を使います。同じ editor が
-通知を受理したと確認してから signal を削除します。
+legacy watcher は project と稼働中の Herdr terminal binding から宛先を解決します。
+ORRERY が起動した子の専用 workspace には `agent.prompt` で通知し、Herdr が
+送信を受理したら signal を削除します。送信結果が不明なときに別の入力操作で
+再送することはありません。人間の端末は自動入力の対象外です。
 `/api/mail-watcher-health` の `watcher_mode` は `launchd`、`systemd-user`、
 `pidfile` のいずれかです。
 

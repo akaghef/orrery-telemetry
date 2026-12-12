@@ -26,4 +26,8 @@ Existing terminal sessions stay on their original terminal server. Finish or sav
 
 `uninstall.sh --purge-data` requires the recorded Herdr endpoints to be stopped. After finishing terminal work, run `agentstack-herdr stop-server` for the ordinary server started by this installation. Stop a separately managed fresh server through its service manager.
 
-`agentstack-doctor` reports executable and API compatibility and the current connection status. The managed server may be absent before the first launch. Submitting a notice requires verification of the target and the state of its input editor. If those checks are unavailable, the notice remains pending. Terminal input acceptance and ORRERY Mail receipt or processing by an AI agent are separate observations.
+`agentstack-doctor` reports executable and API compatibility and the current connection status. The managed server may be absent before the first launch.
+
+## Workspace separation
+
+The ordinary ORRERY launcher creates a dedicated workspace for each child, separate from human input. Notifications and tasks for that child use a single Herdr `agent.prompt` call. No draft inspection or separate Enter operation is needed. Automatic input stops if the terminal moves to another workspace. Herdr accepting input and the AI agent receiving or processing Mail are separate events.

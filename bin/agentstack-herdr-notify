@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deliver one legacy ORRERY Mail notification to the exact registered editor."""
+"""Deliver one legacy ORRERY Mail notification to the registered workspace."""
 
 import argparse
 from pathlib import Path
@@ -10,11 +10,10 @@ import sys
 BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN / 'lib'))
 
-from herdr_agent_bindings import BindingError, configured_runtime_dir
+from herdr_agent_bindings import BindingError, automatic_input_route, configured_runtime_dir
 from herdr_runtime import HerdrError
 from legacy_herdr_targets import LegacyTargets
 from mail_notice_handoff import NotificationHandoff
-from pane_submission import HerdrEditor, submit_terminal
 
 
 def _ready(identity, name):
@@ -31,7 +30,7 @@ def _reason(reason, code):
     return code
 
 
-def deliver(targets, name, text, notice, *, editor_factory=HerdrEditor):
+def deliver(targets, name, text, notice):
     if not notice.current():
         return _reason('signal_changed', 3)
     try:
@@ -44,6 +43,9 @@ def deliver(targets, name, text, notice, *, editor_factory=HerdrEditor):
         return _reason('session_lookup_failed', 8)
     if pinned.mail_disabled:
         return 6
+    route = automatic_input_route(pinned.binding)
+    if route is None:
+        return _reason('pane_changed', 3)
     wake_identity = pinned.gemini_wake_identity
     if not _ready(wake_identity, name):
         return _reason('gemini_not_ready', 7)
@@ -54,7 +56,19 @@ def deliver(targets, name, text, notice, *, editor_factory=HerdrEditor):
     def claim(*, resuming):
         return notice.claim(resuming=resuming, target_identity=pinned.identity)
 
-    editor = editor_factory(targets.client, pinned.target, admit=admit)
+    if route == 'agent':
+        if not claim(resuming=False):
+            return _reason('prior_delivery_unconfirmed', 4)
+        result = targets.client.prompt(pinned.target, text)
+        if result == 'accepted':
+            return 0
+        if result == 'refused':
+            return _reason('agent_not_ready', 3)
+        return _reason('prior_delivery_unconfirmed', 4)
+
+    # Custom terminal integrations have no Herdr agent. Never fall back here after a prompt.
+    from pane_submission import HerdrEditor, submit_terminal
+    editor = HerdrEditor(targets.client, pinned.target, admit=admit)
     result = submit_terminal(editor, admit, text, on_wait=lambda reason: print(reason, file=sys.stderr),
                              claim_handoff=claim)
     return {'accepted': 0, 'refused': 3, 'unknown': 4}[result]

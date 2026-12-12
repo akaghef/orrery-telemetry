@@ -291,7 +291,8 @@ try:
         entry.pop("editor_blocked_since_epoch", None)
     elif reason in {"editor_not_empty", "editor_waiting", "draft_not_confirmed", "enter_not_confirmed", "enter_failed", "prior_delivery_unconfirmed"}:
         entry.setdefault("editor_blocked_since_epoch", now)
-    if result == "success" or entry.get("terminal"):
+    # Herdr rejects a blocked or absent agent before submitting any input.
+    if result == "success" or entry.get("terminal") or reason == "agent_not_ready":
         entry.pop("editor_handoff_epoch", None)
         entry.pop("editor_handoff_target", None)
     waiting = None
@@ -734,6 +735,7 @@ deliver_worker() {
         local result="submit_failed"
         if (( submit_rc == 3 )); then result="submit_deferred"; fi
         case "$submit_reason" in
+            agent_not_ready) ;;
             input_not_found|pane_locked|pane_changed|editor_not_empty|editor_waiting|editor_changed|paste_unavailable|load_buffer_failed|paste_failed|draft_not_confirmed|enter_failed|enter_not_confirmed|prior_delivery_unconfirmed|terminal_unavailable|herdr_editor_unavailable|submission_deadline|completion_mismatch|completion_unverified|signal_changed) ;;
             *) submit_reason="$result" ;;
         esac

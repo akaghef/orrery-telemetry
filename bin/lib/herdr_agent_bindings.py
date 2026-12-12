@@ -31,12 +31,28 @@ VISIBLE_ENV = (
     "AGENTSTACK_CLAUDE_LAUNCH_ID",
     "AGENTSTACK_CLAUDE_CONVERSATION_RECEIPT",
     "AGENTSTACK_RESERVED_IDENTITY",
+    "AGENTSTACK_HERDR_WORKSPACE_ID",
     "AGENTSTACK_HERDR_RETAIN_TERMINAL",
 )
 
 
 class BindingError(RuntimeError):
     pass
+
+
+def automatic_input_route(binding):
+    """Only ORRERY-created workspaces receive input. Interactive launchers retain the terminal."""
+    env = binding["launch_env"]
+    if env.get("AGENTSTACK_HERDR_RETAIN_TERMINAL") == "1":
+        return None
+    workspace = env.get("AGENTSTACK_HERDR_WORKSPACE_ID")
+    child = env.get("AGENTSTACK_RESERVED_IDENTITY") == "1"
+    if child and not workspace:
+        # Children launched before workspace IDs were recorded have a workspace-qualified pane.
+        workspace = binding.get("pane_hint", "").partition(":")[0]
+    if not workspace or workspace != binding["target"]["workspace_id"]:
+        return None
+    return "agent" if child else "terminal"
 
 
 def _target(result):
@@ -465,25 +481,13 @@ class AgentBindings:
         return self.bind_current(name, owner_pid)
 
     def submit_prompt(self, name, prompt):
-        """Use the shared editor admission for a task sent to an existing pane."""
-        from pane_submission import EditorCapabilityUnavailable, HerdrEditor, submit_terminal
-
+        """Send a task to a running child in its own workspace."""
         binding = self.resolve(name)
         if not binding:
             raise BindingError("the ORRERY agent has no live Herdr terminal")
-        target = Target(**binding["target"])
-
-        def admit():
-            return self.same_owner(binding)
-
-        capabilities = self.client.terminal_capabilities()
-        if not capabilities["editor_snapshot"] or not capabilities["guarded_input"]:
-            raise BindingError("safe prompt submission requires the native Herdr editor API")
-        try:
-            editor = HerdrEditor(self.client, target, admit=admit)
-            return submit_terminal(editor, admit, prompt)
-        except EditorCapabilityUnavailable as error:
-            raise BindingError("safe prompt submission requires the native Herdr editor API") from error
+        if automatic_input_route(binding) != "agent":
+            return "refused"
+        return self.client.prompt(Target(**binding["target"]), prompt)
 
     def stop_group(self, name):
         """Freeze only a process group confined to the verified AI agent."""

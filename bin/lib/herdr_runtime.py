@@ -422,6 +422,19 @@ class HerdrClient:
         result = self.call("pane.get", {"pane_id": _pane_id(pane_id)}, deadline=deadline)
         return _validate_pane(_object(result, "pane"))
 
+    def prompt(self, target, text):
+        """Submit once to a resolved AI agent. Herdr owns readiness and submission."""
+        try:
+            result = self.call("agent.prompt", {"target": target.pane_id, "text": text})
+        except HerdrError as error:
+            if error.remote_code in {"agent_blocked", "agent_not_ready", "agent_not_found"}:
+                return "refused"
+            return "unknown"
+        if (result.get("type") == "agent_prompted"
+                and result.get("agent", {}).get("terminal_id") == target.terminal_id):
+            return "accepted"
+        return "unknown"
+
     def resolve(self, terminal_id, *, pane_hint=None, deadline=None):
         _terminal_id(terminal_id)
         if pane_hint is not None:
@@ -724,6 +737,7 @@ class HerdrClient:
         workspace = self.call("workspace.create", {"cwd": str(directory), "label": name},
                               deadline=deadline)
         bootstrap = _validate_pane(_object(workspace, "root_pane"))
+        root["env"]["AGENTSTACK_HERDR_WORKSPACE_ID"] = bootstrap["workspace_id"]
         # layout.apply replaces only the newly created bootstrap tab. It is
         # native argv launch, not typing a shell command into a live editor.
         layout = _object(self.call("layout.apply", {"tab_id": bootstrap["tab_id"], "root": root},

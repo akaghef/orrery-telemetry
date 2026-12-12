@@ -224,8 +224,9 @@ existing managed watcher is restarted through its service manager. A standalone
 watcher holding the lock must exit before installation can proceed.
 
 The legacy watcher resolves the exact project and live Herdr terminal binding.
-It uses Herdr's editor snapshot and guarded paste and Enter operations. It removes
-a signal after confirming that the same editor accepted the notification.
+It notifies a child in its dedicated workspace through `agent.prompt` and removes
+the signal when Herdr accepts the submission. It never retries an uncertain
+submission through another input method. Human terminals receive no automated input.
 `/api/mail-watcher-health` reports `watcher_mode` as `launchd`, `systemd-user` or
 `pidfile`.
 
