@@ -261,7 +261,7 @@ def test_send_preserves_peer_addresses_and_topic(tmp_path):
     _dispatch(proxy, "send_message", message)
     name, arguments = mail.calls[-1]
     assert (name, arguments["to"], arguments["topic"]) == ("send_message", recipients, "round-1")
-    for invalid in ("Quiet-Curie@", "@Quiet-Curie@bad..host", "Quiet-Curie@a/b"):
+    for invalid in ("Quiet-Curie@", "@Quiet-Curie@10..1", "Quiet-Curie@a/b"):
         with pytest.raises(ProxyError, match="invalid agent name"):
             _dispatch(proxy, "send_message", {**message, "to": [invalid]})
 
