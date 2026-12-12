@@ -5,6 +5,7 @@ Community-maintained / experimental.
 [Issue #14](https://github.com/gyroid-eth/orrery-telemetry/issues/14) に対する PR1 は、事前登録済みの Codex child を専用の native Windows Herdr server で起動するための実験的な境界です。
 Native Windows は ORRERY Telemetry の supported environment ではありません。
 本家が Windows 向けに検証する経路は WSL2 です。この移行版では Windows 11 の `herdr.exe` と `codex.exe` を直接起動し、Mac 2台と5手のしりとりを完走しました。
+[3人での対局の参考スクリプトと実測結果](../examples/shiritori/README.md) に開始方法と計測区間をまとめています。
 Dashboard の NEW AGENT / SPAWN は引き続き無効であり、この launcher も Dashboard SPAWN を有効にしません。
 
 この launcher は identity の登録、contact の確立、task の配信を行いません。

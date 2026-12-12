@@ -5,6 +5,7 @@ Community-maintained / experimental.
 PR1 for [Issue #14](https://github.com/gyroid-eth/orrery-telemetry/issues/14) is an experimental boundary for starting a pre-registered Codex child in its own native Windows Herdr server.
 Native Windows is not a supported ORRERY Telemetry environment.
 Upstream verifies the Windows path through WSL2. This migration also ran native `herdr.exe` and `codex.exe` on Windows 11 in a five-move shiritori game with two Macs.
+See the [three-player example and measurements (Japanese)](../examples/shiritori/README.md) for the invitation script and timing boundaries.
 Dashboard NEW AGENT / SPAWN stays disabled, and this launcher does not enable Dashboard SPAWN.
 
 This launcher does not register an identity, establish contact, or deliver a task.
