@@ -55,6 +55,13 @@ The legacy implementation provides:
 
 ## Identity lifecycle
 
+If MCP bootstrap returns `Bridge has not observed this runtime`, run
+`scripts/doctor-codex-app-integration.sh`. It checks plugin registration and
+whether the selected plugin declares the Bridge's `SessionStart` hook. Older
+install manifests record only the installed source. The diagnostic identifies
+which copy it inspected. A missing startup hook can leave a new Desktop chat
+without a Mail identity even while the Bridge service is running.
+
 The Bridge does not maintain an agent-name pool. A fresh root or subagent
 binding starts with a local-only `Pending-<external-id-hash>` label and calls
 `register_agent` without `name`, allowing ORRERY Mail to choose from its

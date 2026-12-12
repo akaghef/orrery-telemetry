@@ -395,6 +395,31 @@ if not any(item.get("pluginId") == plugin_id for item in data.get("installed", [
 ' "$PLUGIN_ID"
   then
     ok "Codex plugin registered"
+    python3 - "$MANIFEST" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+manifest = Path(sys.argv[1])
+selected = json.loads(manifest.read_text(encoding="utf-8"))["plugin"].get("selected_path")
+root = Path(selected) if selected else manifest.parent / "plugin"
+location = "selected plugin cache" if selected else "installed plugin source (cache path unrecorded)"
+try:
+    payload = json.loads((root / "hooks/hooks.json").read_text(encoding="utf-8"))
+    forwards_start = any(
+        hook.get("type") == "command" and "run-hook.sh" in hook.get("command", "")
+        for group in payload["hooks"].get("SessionStart", [])
+        for hook in group["hooks"]
+    )
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    print(f"warn: cannot inspect the Bridge SessionStart hook in {location}", file=sys.stderr)
+else:
+    if forwards_start:
+        print(f"ok: Bridge SessionStart hook declared in {location}")
+    else:
+        print(f"warn: no Bridge SessionStart hook in {location}. "
+              "This plugin cannot report new Desktop sessions at startup.", file=sys.stderr)
+PY
   else
     fail "Codex plugin is not registered"
   fi

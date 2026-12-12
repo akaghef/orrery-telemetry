@@ -865,6 +865,15 @@ def test_clean_home_install_uninstall_reinstall(tmp_path):
         check=True,
     )
     assert "ok: Codex plugin registered" in doctor.stdout
+    assert "ok: Bridge SessionStart hook declared in selected plugin cache" in doctor.stdout
+    hooks = Path(manifest["plugin"]["selected_path"]) / "hooks/hooks.json"
+    original_hooks = hooks.read_bytes()
+    try:
+        hooks.write_text('{"hooks": {}}', encoding="utf-8")
+        missing = subprocess.run(doctor.args, env=environment, capture_output=True, text=True)
+        assert "warn: no Bridge SessionStart hook in selected plugin cache" in missing.stderr
+    finally:
+        hooks.write_bytes(original_hooks)
     assert "example-secret-value" not in doctor.stdout + doctor.stderr
     assert not list((install_dir / "src").rglob("__pycache__"))
 
